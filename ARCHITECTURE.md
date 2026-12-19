@@ -32,12 +32,12 @@ cache over the SSD files plays that role); baking the edit into the weights (§3
 ## 2. The model in plain terms
 | fact | value | mark |
 |---|---|---|
-| parameters | text 27.85B (52 layers 25.16B + embed 1.35B + lm_head 1.35B), vision tower 1.85B, adapter + projection 0.14B = **29.84B** (card: 29.6B) | [v: headers] |
+| parameters | text 27.85B (52 layers 25.17B + embed 1.34B + lm_head 1.34B), vision tower 1.85B, adapter + projection 0.07B (0.14 GB in BF16) = **29.78B** (card: 29.6B) (fixed in phase 0 level 0: tests/test_level0_checkpoint.py) | [v: headers] |
 | layers | 52, hidden 6656, `[sliding, sliding, sliding, full]` × 13; full ("global") layers 3, 7, ..., 51 | [v: config `layer_types`] |
 | attention | 32 Q / 2 KV heads, head_dim 128; q/k get a **weightless** RMSNorm (eps 1e-5), then q × `qk_scale_factor` 3.87, on top of 1/√128 | [v: config, modeling] |
 | gate | `attn_out *= sigmoid(gate_proj(x))`, elementwise over 4,096 (32 × 128), input = the same normed x as q/k/v, applied before o_proj | [v: modeling] |
 | positions | 1-D positions for every token (text, image and video pads alike). RoPE θ 500k, NEOX half-split, on the 39 sliding layers only; global layers are NoPE (`layer_rope_theta` 0) | [v: config, modeling; NEOX: vLLM docs] |
-| sliding window | 2048: key t visible to query p iff p − t < 2048 | [v: config; mask rule: llama.cpp/tensorsharp notes, recheck phase 0] |
+| sliding window | 2048: key t visible to query p iff p − t < 2048 | [v: config; mask rule == transformers' sliding mask at T = 3000, phase 0 L1] |
 | norms | sandwich: input / pre-FFN RMSNorm eps 1e-5, post-attention / post-FFN eps **1e-8**, all gain `1 + w`; final norm is **plain** gain `w`; token embeddings get a weightless RMSNorm after lookup (no √d scale) | [v: modeling] |
 | MLP | SwiGLU, 6656 → 19,968 → 6656 | [v: headers] |
 | logits | `20 · tanh(lm_head(h) · 0.19612 / 20)` (`output_multiplier` = 1/√26, softcap 20), untied lm_head | [v: config, modeling] |
@@ -64,22 +64,26 @@ native to the template. Media parts: `image`/`input_image`/`image_url` → `<|pa
 → `<|video|>`, expanded by the processor.
 
 **Video** [v: processor_config, HF processor, llama.cpp PR #35153]. Sample at 2 fps, at most 600 frames (longer clips
-are sampled uniformly to 600), rounded down to an even count. Frames are grouped in temporal pairs. 1.5 adds
+are sampled uniformly to 600), rounded down to an even count (indices = float64 linspace truncated, as all three 1.5
+references; transformers' 1.0 code uses float32 and picks a neighbouring frame now and then [v: phase 0 L0]). Frames are grouped in temporal pairs. 1.5 adds
 `video_compression_ratio` 4 = a 2×2 average pool of the ViT output before the pixel shuffle, so each frame pair is
 resized to fit ≤ 256 cells of 56×56 px (e.g. 896×896 → 64×64 = 4,096 ViT patches → pool 32×32 → shuffle 16×16).
-- **Tokens: 256 per frame pair = 128 per sampled frame**, plus a text stamp per pair ("Time: 12.5s", ~6 tokens) and a
+- **Tokens: at most 256 per frame pair = 128 per sampled frame** (= the pair's cell count; 16:9 at ≥ 720p gives
+  12 × 21 = 252, and small videos are not upscaled: 640×360 gives 66) [fixed in phase 0 L0], plus a text stamp per pair ("Time: 12.5s", ~6 tokens) and a
   `<|vid_frame_separator|>` between pairs, inside `<|vid_start|>...<|vid_end|>`. A 5-minute clip at the cap = 300
-  pairs = 76,800 video tokens + ~2.1k stamp/separator tokens ≈ **79k tokens**. A 30 s clip ≈ 7.9k tokens.
+  pairs = 76,800 video tokens + ~2.1k stamp/separator tokens ≈ **79k tokens** (measured: 79,201 square, 78,001 for 16:9 1080p). A 30 s clip ≈ 7.9k tokens.
 - The ViT sees 4,096 patches per pair, with full attention inside each pair only (`get_vision_cu_seqlens`,
   `merge_temporal=False`) [v]. The pooling step is not in transformers 35e0f8a (it is 1.0 code); its exact form
-  (contiguous 2×2 pool of the raster grid) is from llama.cpp's port [?: confirm against vLLM PR #75696 in phase 0].
+  (contiguous 2×2 pool of the raster grid) is from llama.cpp's port, and vLLM PR #75696 and SGLang PR #59492 do the same (fp32 mean, cast back)
+  [v: phase 0 L0, tests/test_level0_media.py].
 
 **NVFP4 checkpoint** (17.40 GB, [v: headers + qat_quantization_spec.json]):
 - Every text weight is NVFP4: e2m1 codes (2 per byte, low nibble first), one e4m3 scale per 16, one fp32
   `weight_scale_2` per tensor, **shared across the fused [q, k, v, gate] and [gate, up] groups**, so those fuse into one
   GEMM each. A code × e4m3 product has ≤ 6 significant bits, so dequantizing to bf16 is exact (qwengine, kernels/moe.py).
 - MLP gate/up/down are **W4A4**: activations are NVFP4 too. Training used dynamic per-token global scales
-  (2688 / row amax); the serving package ships static `input_scale` scalars. §10 level 2 picks one.
+  (2688 / row amax); the serving package ships static `input_scale` scalars. §10 level 2 picks one: **dynamic** (phase 0
+  L2 fix, text positions: mean KL vs BF16 0.295 dynamic vs 0.305 static on the 7 short prompts; data/level2.json).
 - Attention q/k/v/gate/o, `embed_tokens` and `lm_head` are **W4A16** (NVFP4 weights, bf16 activations).
 - Vision: q/k/v/proj and fc2 are MXFP8 (e4m3 + e8m0 scale per 32, no input scales); fc1 is W4A16 NVFP4; patch
   embedding, adapter and projection are BF16.
@@ -91,13 +95,14 @@ resized to fit ≤ 256 cells of 56×56 px (e.g. 896×896 → 64×64 = 4,096 ViT 
 1. "Attention projections and lm_head stay BF16": only their *activations* are bf16. Their weights, and the embedding
    table's, are NVFP4 (W4A16).
 2. "~17 GB read per decode step": a text decode step reads **14.91 GB** (52 layers 14.16 GB + lm_head 0.76 GB). 17.4 GB
-   is the whole checkpoint including vision (1.72 GB) and the embedding table (0.76 GB, one row per token).
+   is the whole checkpoint including vision (1.73 GB with the BF16 patch embedder; fixed in phase 0 level 0) and the embedding table (0.76 GB, one row per token).
 3. "256 tokens per frame": it is 256 per frame *pair* (128 per sampled frame), after a 2×2 pool.
 4. "KV cache NVFP4 on global layers": that is the trained recipe, but the package doesn't enable it.
-5. 29.6B parameters: the headers add up to 29.84B.
+5. 29.6B parameters: the headers add up to 29.78B (fixed in phase 0 level 0: tests/test_level0_checkpoint.py).
 6. The edit: the brief says it is applied "after the sandwich post-norm gain". The file's `V` vectors are
    `±(1+w)⊙r / |(1+w)⊙r|` (cosine −1.0000 with `gain⊙r` on layers 0, 28 and 51, both kinds) and are applied to the raw
-   writer output **before** the post-norm, which is exactly the BF16 model's `W' = (I − s v vᵀ) W` (§3.4). The file
+   writer output **before** the post-norm, which is exactly the BF16 model's `W' = (I − s v vᵀ) W` (§3.4) [v: phase 0
+   L3a: OpenUncensored's o_proj/down_proj of layers 0, 28, 51 == bf16-RTNE((I − s v vᵀ) W_meta) bit for bit]. The file
    also carries `layers.N.B` = `r` itself (s = 1); used as an output projection that would be a different model, so it
    is never loaded.
 7. transformers' `MuseGlimmerTextConfig` defaults to 131,072 positions (Glimmer 1.0); the 1.5 config says 1,048,576.
@@ -110,7 +115,8 @@ the embedding norm) and lm_head. ~2.77B parameters.
 
 **Uncensored edit** (6.8 MB, [v: file]): per layer i ∈ 0..51 and kind ∈ {attn, mlp}: `V.layers.i.kind.V` (6656, fp32,
 unit norm), `s` = 1.0 everywhere, plus `direction` r (from layer 28) and the gains it used (`gain.i.kind` ≈ 1 + w of
-the post-norm, within 0.04 of the checkpoint's bf16 norm weights).
+the post-norm; phase 0 L3a: within 0.021 of 1 + w of Meta's BF16 release, within 0.043 of the NVFP4 package's norms on
+layers 0/28/51 [m]).
 
 ## 3. Decisions that shape everything else
 1. **Language and runtime: Python host; every GPU kernel in CUDA C++; no Triton** (user decision 14.1).
@@ -159,6 +165,9 @@ the post-norm, within 0.04 of the checkpoint's bf16 norm weights).
      `rᵀz ∝ ((1+w)⊙r)ᵀ y' ∝ vᵀy' = (1 − s) vᵀy = 0`. The rms is taken **after** the projection.
    - v already contains the post-norm gain; never recompute it from the checkpoint's norm weights (they differ from the
      file's gains by up to 0.04).
+   - Measured (phase 0 L3c, fp32, every post-norm output): BF16 path |rᵀz|/|z| ≤ 1.5e-7. NVFP4 path ≤ 1.5e-4, because the
+     package's post-norm gains differ from the BF16 ones the edit was built on; there the removed direction is
+     u ∝ v / (1 + w_nvfp4) (|uᵀz|/|z| ≤ 1.6e-7). Unedited, |rᵀz|/|z| reaches 0.13.
    - Fusion. vᵀy is a dot over the whole 6656-wide row, and at decode the writer GEMV is split over ~100+ CTAs by
      output rows, so no single CTA can finish y' in its epilogue. So the writer's epilogue writes y plus fixed-order
      per-tile partials of vᵀy and Σy² (deterministic, no atomics). The post-norm/residual step, which already reduces
@@ -187,7 +196,7 @@ the post-norm, within 0.04 of the checkpoint's bf16 norm weights).
 |---|---|---|---|
 | text layers (NVFP4) | headers: 14.157 GB | 13.18 GiB | 13.18 |
 | embed_tokens + lm_head (NVFP4) | 2 × 0.756 GB | 1.41 | 1.41 |
-| vision tower + adapter/projection | 1.586 + 0.138 GB | 1.61 | 1.61 |
+| vision tower + adapter/projection | 1.592 + 0.138 GB (fixed, phase 0 L0) | 1.61 | 1.61 |
 | DFlash-2 drafter | 1.870 GB | 1.74 | 1.74 |
 | global KV pool, 2M tokens | 13 layers × 2 heads × 128 × (K+V) × 0.5625 B = 3,744 B/token | 7.31 (1M used) | 7.31 (all used) |
 | per running seq: sliding ring + drafter ring | (39 × 1,024 B + 20,480 B) × 2,112 = 127.6 MB | 0.12 | 0.95 |
@@ -327,11 +336,11 @@ in `__host__ __device__` functions so CPU tests cover it. Startup captures every
 | norms × 52 × 4 + final | BF16 | BF16 | GPU | 2.8 MB |
 | lm_head | NVFP4 W4A16 | same | GPU | 0.756 GB |
 | embed_tokens | NVFP4 W4A16 | dequant one row per token, then weightless RMSNorm | GPU (host lever) | 0.756 GB |
-| vision tower | MXFP8 + NVFP4 fc1 + BF16 | exact per-layer dequant to bf16, bf16 activations [?: W8A8 vs weight-only, level 2] | GPU | 1.586 GB |
+| vision tower | MXFP8 + NVFP4 fc1 + BF16 | exact per-layer dequant; MXFP8 linears may run W8A8 (phase 0 L2 fix: text-position KL ties weight-only, 0.212 vs 0.213) | GPU | 1.592 GB (fixed, phase 0 L0: incl. patch embedder) |
 | adapter + projection | BF16 | BF16 | GPU | 0.138 GB |
 | DFlash-2 drafter | NVFP4 W4A16 + BF16 conv/selector | same | GPU | 1.870 GB |
 | edit V, s | fp32 | fp32 | GPU | 2.8 MB |
-| **GPU total** | | | | **19.26 GB = 17.94 GiB** |
+| **GPU total** | | | | **19.27 GB = 17.94 GiB** |
 
 At load, weights are repacked in place on the GPU into the decode kernels' tile order (same bytes), and the
 checkpoint's pages are dropped from the page cache.
@@ -417,6 +426,15 @@ teacher-forced prompt takes ~10 min [e], which is fine offline.
    - Report NVFP4-as-trained vs BF16.
    - Choose: MLP activation global scale, dynamic per-token (trained) vs static `input_scale` (package); global KV
      NVFP4 vs BF16 (expect NVFP4 ≈ BF16, since it was trained that way); ViT MXFP8 as W8A8 vs weight-only.
+   - Phase 0 results [m, data/level2.json] (phase 0 L2 fix: scored at text positions only; positions whose next token
+     is an image/video pad, stamp or media delimiter are never sampled and are excluded, 19,951 of 20,690 kept).
+     NVFP4-as-trained vs BF16: mean KL 0.301, top-1 81.5% (all positions incl. media pads: 0.360 / 79.7%). Per prompt
+     0.13–0.38; image 0.19, video 0.24, in line with text, so the PTQ'd ViT (features 23–29% off BF16's) costs little.
+     Choices: dynamic act scale (short prompts 0.295 vs static 0.305); NVFP4 global KV kept (0.301 vs BF16 KV 0.272,
+     16k prompt 0.303 vs 0.269: a small cost, and BF16 KV can't fit 1M); ViT MXFP8 as W8A8 or weight-only is a tie
+     (media text positions 0.212 vs 0.213), so W8A8 is allowed. Meta's BF16 ViT feeding the NVFP4 text model does not
+     help (0.218 vs 0.213) and would cost +2.11 GB VRAM (vision tower 3.71 GB BF16 vs 1.59 GB), so the package's ViT
+     stays. The BF16 tensors were range-read one layer at a time rather than as whole shards (≤ 2.6 GB on disk).
 3. **The edit.**
    - (a) Range-download o_proj/down_proj of layers 0, 28, 51 from OpenUncensored's BF16 release and Meta's BF16 (~1.3
      GB). Check `W'_theirs == bf16((I − s v vᵀ) W_meta)` within 1 bf16 ulp. This pins the formula and the pre-norm

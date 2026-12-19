@@ -1,0 +1,520 @@
+{
+ "hf_vision_in_chain": false,
+ "notes": {
+  "rope_maxdiff_image": 0.0,
+  "rope_maxdiff_video": 0.0,
+  "embed_rel": 0.0
+ },
+ "vision": {
+  "image": {
+   "tokens": 384,
+   "rel": 2.2621188691118732e-05,
+   "max_abs": 0.0038595199584960938
+  },
+  "video": {
+   "tokens": 320,
+   "rel": 2.8936892704223283e-05,
+   "max_abs": 0.006664276123046875
+  }
+ },
+ "layers": [
+  {
+   "layer": 0,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 1,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 2,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 3,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 4,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 5,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 6,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 7,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 8,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 9,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 10,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 11,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 12,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 13,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 14,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 15,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 16,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 17,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 18,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 19,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 20,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 21,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 22,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 23,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 24,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 25,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 26,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 27,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 28,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 29,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 30,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 31,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 32,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 33,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 34,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 35,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 36,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 37,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 38,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 39,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 40,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 41,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 42,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 43,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 44,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 45,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 46,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 47,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 48,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 49,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 50,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  },
+  {
+   "layer": 51,
+   "per_prompt": {
+    "image": 0.0,
+    "video": 0.0
+   },
+   "update_rel": 0.0,
+   "chain_rel": 0.0
+  }
+ ],
+ "prompts": {
+  "image": 580,
+  "video": 521
+ },
+ "logits": {
+  "image": {
+   "mean_kl": 1.864451482092022e-09,
+   "max_kl": 3.2709110087125737e-07,
+   "top1": 1.0
+  },
+  "video": {
+   "mean_kl": -4.233715600321375e-09,
+   "max_kl": 4.3936961446888745e-07,
+   "top1": 1.0
+  }
+ },
+ "logit_kl_mean": -1.02123909329066e-09,
+ "logit_kl_max": 4.3936961446888745e-07,
+ "top1": 1.0,
+ "window_check": {
+  "layer0": 1.6560571225454623e-07,
+  "layer3": 0.0
+ },
+ "gates": {
+  "layer_update_rel_max": 0.0,
+  "vision_rel_max": 2.8936892704223283e-05,
+  "window_rel_max": 1.6560571225454623e-07,
+  "logit_kl_max": 4.3936961446888745e-07
+ },
+ "pass": true
+}

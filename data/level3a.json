@@ -1,0 +1,140 @@
+{
+ "repos": {
+  "meta": "meta-models/Muse-Glimmer-1.5-30B@4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+  "theirs": "OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored@c3dfca9ffb812d77a89ea5976565de8da79242dc"
+ },
+ "writers": {
+  "0.attn": {
+   "s": 1.0,
+   "v_unit_norm": 1.0,
+   "cos(v, gain*r)": -0.9999992847442627,
+   "file_gain_vs_bf16_norm_max_abs": 0.005990028381347656,
+   "pre_norm_with_V": {
+    "exact_vs_rtne_fraction": 1.0,
+    "max_ulps": 0.5,
+    "within_1ulp_fraction": 1.0,
+    "rel_err": 0.001388121279887855
+   },
+   "bare_B_cos_r": 1.000000238418579,
+   "bare_B_instead": {
+    "exact_vs_rtne_fraction": 0.3929494023323059,
+    "max_ulps": 25558812.0,
+    "within_1ulp_fraction": 0.5697263479232788,
+    "rel_err": 0.00923276785761118
+   },
+   "refusal_component_left": 0.008453700691461563
+  },
+  "0.mlp": {
+   "s": 1.0,
+   "v_unit_norm": 1.0,
+   "cos(v, gain*r)": -0.9999993443489075,
+   "file_gain_vs_bf16_norm_max_abs": 0.006256580352783203,
+   "pre_norm_with_V": {
+    "exact_vs_rtne_fraction": 1.0,
+    "max_ulps": 0.5,
+    "within_1ulp_fraction": 1.0,
+    "rel_err": 0.0014377232873812318
+   },
+   "bare_B_cos_r": 1.000000238418579,
+   "bare_B_instead": {
+    "exact_vs_rtne_fraction": 0.4990254044532776,
+    "max_ulps": 36700336.0,
+    "within_1ulp_fraction": 0.6869420409202576,
+    "rel_err": 0.005277156829833984
+   },
+   "refusal_component_left": 0.012284285388886929
+  },
+  "28.attn": {
+   "s": 1.0,
+   "v_unit_norm": 0.9999998211860657,
+   "cos(v, gain*r)": -0.999999463558197,
+   "file_gain_vs_bf16_norm_max_abs": 0.00656890869140625,
+   "pre_norm_with_V": {
+    "exact_vs_rtne_fraction": 1.0,
+    "max_ulps": 0.5,
+    "within_1ulp_fraction": 1.0,
+    "rel_err": 0.0014825380640104413
+   },
+   "bare_B_cos_r": 1.000000238418579,
+   "bare_B_instead": {
+    "exact_vs_rtne_fraction": 0.4905724823474884,
+    "max_ulps": 13107328.0,
+    "within_1ulp_fraction": 0.6733813881874084,
+    "rel_err": 0.006242523901164532
+   },
+   "refusal_component_left": 0.009464067406952381
+  },
+  "28.mlp": {
+   "s": 1.0,
+   "v_unit_norm": 1.0,
+   "cos(v, gain*r)": -0.999999463558197,
+   "file_gain_vs_bf16_norm_max_abs": 0.005105733871459961,
+   "pre_norm_with_V": {
+    "exact_vs_rtne_fraction": 1.0,
+    "max_ulps": 0.5,
+    "within_1ulp_fraction": 1.0,
+    "rel_err": 0.0015189957339316607
+   },
+   "bare_B_cos_r": 1.000000238418579,
+   "bare_B_instead": {
+    "exact_vs_rtne_fraction": 0.5465960502624512,
+    "max_ulps": 69730480.0,
+    "within_1ulp_fraction": 0.7311168909072876,
+    "rel_err": 0.005047264508903027
+   },
+   "refusal_component_left": 0.009659520350396633
+  },
+  "51.attn": {
+   "s": 1.0,
+   "v_unit_norm": 0.9999998807907104,
+   "cos(v, gain*r)": -0.9999995231628418,
+   "file_gain_vs_bf16_norm_max_abs": 0.008272647857666016,
+   "pre_norm_with_V": {
+    "exact_vs_rtne_fraction": 1.0,
+    "max_ulps": 0.5,
+    "within_1ulp_fraction": 1.0,
+    "rel_err": 0.0014981586718931794
+   },
+   "bare_B_cos_r": 1.000000238418579,
+   "bare_B_instead": {
+    "exact_vs_rtne_fraction": 0.6061682105064392,
+    "max_ulps": 15859460.0,
+    "within_1ulp_fraction": 0.7837191820144653,
+    "rel_err": 0.003837287425994873
+   },
+   "refusal_component_left": 0.013121047988533974
+  },
+  "51.mlp": {
+   "s": 1.0,
+   "v_unit_norm": 1.0,
+   "cos(v, gain*r)": -0.999999463558197,
+   "file_gain_vs_bf16_norm_max_abs": 0.021157264709472656,
+   "pre_norm_with_V": {
+    "exact_vs_rtne_fraction": 1.0,
+    "max_ulps": 0.5,
+    "within_1ulp_fraction": 1.0,
+    "rel_err": 0.001443835673853755
+   },
+   "bare_B_cos_r": 1.000000238418579,
+   "bare_B_instead": {
+    "exact_vs_rtne_fraction": 0.5157955884933472,
+    "max_ulps": 114294544.0,
+    "within_1ulp_fraction": 0.708789050579071,
+    "rel_err": 0.005322266835719347
+   },
+   "refusal_component_left": 0.01045194361358881
+  }
+ },
+ "untouched_identical": {
+  "model.language_model.layers.0.input_layernorm.weight": true,
+  "model.language_model.layers.0.self_attn.q_proj.weight": true,
+  "model.language_model.layers.0.post_attention_layernorm.weight": true,
+  "model.language_model.layers.28.input_layernorm.weight": true,
+  "model.language_model.layers.28.self_attn.q_proj.weight": true,
+  "model.language_model.layers.28.post_attention_layernorm.weight": true,
+  "model.language_model.layers.51.input_layernorm.weight": true,
+  "model.language_model.layers.51.self_attn.q_proj.weight": true,
+  "model.language_model.layers.51.post_attention_layernorm.weight": true
+ },
+ "pass": true
+}
