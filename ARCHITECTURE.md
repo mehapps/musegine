@@ -1,0 +1,618 @@
+# musegine: target architecture and roadmap
+
+musegine is an inference engine for one model, Meta's Muse Glimmer 1.5 30B, on one GPU: an RTX 5090 (SM120, 32 GB,
+~1.79 TB/s), with a 6-core host, 30 GB RAM and an NVMe SSD. It replaces qwengine (our Qwen4-35B-A3B engine) as the
+model behind the gateway. This file is the plan every change should fit into. Read it before writing code, and update
+it when a decision changes.
+
+**How facts are marked.** **[v]** = verified from the files (config.json, hf_quant_config.json,
+qat_quantization_spec.json, processor_config.json, chat_template.jinja, tokenizer_config.json, safetensors headers) or
+from reference code; the source is named. **[card]** = only read on the model card or Meta's guide. **[m]** = measured
+(qwengine's BENCHMARKS.md unless named). **[e]** = estimated, arithmetic shown. **[?]** = open, resolved in the named
+phase. GB = 10^9 bytes, GiB = 2^30 bytes. Reference code used for the math: transformers `models/muse_glimmer` at
+35e0f8a (Glimmer 1.0 semantics), plus the 1.5 deltas (row-major `ij` position encoding, video pooling) from the
+llama.cpp PR #35153 diff; vLLM PR #75696 / SGLang PR #59492 are the other 1.5 references.
+
+## 1. End state, and what we are not doing
+**Done means** musegine serves Muse Glimmer 1.5 30B with OpenUncensored's edit behind the gateway, has passed the
+cutover gate (§13), and the user has said go. It must have:
+- Text, image and **video** input: images up to the model's 4,096 visual tokens, videos up to 600 sampled frames.
+- A 1,048,576-token context on the single 5090. Smaller requests share the same memory pool.
+- An SSD prefix cache, so a repeated long agent turn restores its history and prefills only the new tokens.
+- Concurrent requests with VIP priority (queue jump only; running work is never paused for a VIP).
+- Both API families with every parameter accounted for (§11): OpenAI chat/completions, completions, Responses, and
+  Anthropic `/v1/messages` + `count_tokens`, all streaming, plus today's extras (`priority`, `reasoning_effort`, ...).
+- Speed is a design driver. The order: long-agent-turn latency (restore + suffix prefill + long-context decode) first,
+  then single-stream decode, then aggregate throughput, then cold prefill.
+
+**Non-goals:** other models; multi-GPU; audio; LoRA/training; server-side state (stored responses, conversations,
+background jobs, files API); hosted tools (web search, code execution, file search); a host-RAM KV tier (the OS page
+cache over the SSD files plays that role); baking the edit into the weights (§3.4).
+
+## 2. The model in plain terms
+| fact | value | mark |
+|---|---|---|
+| parameters | text 27.85B (52 layers 25.16B + embed 1.35B + lm_head 1.35B), vision tower 1.85B, adapter + projection 0.14B = **29.84B** (card: 29.6B) | [v: headers] |
+| layers | 52, hidden 6656, `[sliding, sliding, sliding, full]` × 13; full ("global") layers 3, 7, ..., 51 | [v: config `layer_types`] |
+| attention | 32 Q / 2 KV heads, head_dim 128; q/k get a **weightless** RMSNorm (eps 1e-5), then q × `qk_scale_factor` 3.87, on top of 1/√128 | [v: config, modeling] |
+| gate | `attn_out *= sigmoid(gate_proj(x))`, elementwise over 4,096 (32 × 128), input = the same normed x as q/k/v, applied before o_proj | [v: modeling] |
+| positions | 1-D positions for every token (text, image and video pads alike). RoPE θ 500k, NEOX half-split, on the 39 sliding layers only; global layers are NoPE (`layer_rope_theta` 0) | [v: config, modeling; NEOX: vLLM docs] |
+| sliding window | 2048: key t visible to query p iff p − t < 2048 | [v: config; mask rule: llama.cpp/tensorsharp notes, recheck phase 0] |
+| norms | sandwich: input / pre-FFN RMSNorm eps 1e-5, post-attention / post-FFN eps **1e-8**, all gain `1 + w`; final norm is **plain** gain `w`; token embeddings get a weightless RMSNorm after lookup (no √d scale) | [v: modeling] |
+| MLP | SwiGLU, 6656 → 19,968 → 6656 | [v: headers] |
+| logits | `20 · tanh(lm_head(h) · 0.19612 / 20)` (`output_multiplier` = 1/√26, softcap 20), untied lm_head | [v: config, modeling] |
+| vocab | 202,048 = 200,000 BPE + 2,048 specials; BOS 200000, EOS 200001 and `<\|eot\|>` 200008; `<\|eom\|>` 200007 is **not** an EOS (a turn has several messages) | [v: tokenizer_config, generation_config] |
+| vision | 50-layer ViT, width 1536, 16 heads (head_dim 96), MLP 8960 GELU, patch 14, temporal patch 2 (a still image is duplicated into both temporal slots), 32×32 learned pos-emb bilinearly resampled + axial 2-D RoPE θ 1e4; window attention over 32×32-patch windows in 37 layers, full attention per frame-pair in 13 (3, 7, ..., 47, 49); 2×2 pixel shuffle → 6144 → GELU MLP 4096 → 4096 → projection to 6656 → weightless RMSNorm | [v: config, headers, modeling] |
+| image tokens | resize so (h/28)·(w/28) ≤ 4,096, Lanczos; `<\|image_start\|>` + n × `<\|patch\|>` + `<\|image_end\|>`. Max image ≈ 1792×1792 px = 16,384 ViT patches = 4,096 LM tokens | [v: processor_config, processing code] |
+| context | `max_position_embeddings` 1,048,576 | [v: config] |
+| reasoning | effort low/medium/high/xhigh = a system line "Reasoning strength: 8/32/256/512." at the start of the prompt; default xhigh; no "off" | [v: chat_template] |
+| sampling | T 1.0, top_p 0.95, top_k 64 | [v: generation_config] |
+
+**Chat format** [v: chat_template.jinja]. `<|start|>ROLE<|message|>...<|eot|>`. The system message is built by the
+template: identity line, "Knowledge cutoff: 2026-02-28.", "Current date: YYYY-MM-DD." only when a date is available
+(lines 5 and 196–198: the `current_date` kwarg, else `strftime_now` if the renderer defines one; HF's renderer does,
+ours does not, decision 14.3), the caller's system text,
+tool definitions, the json_schema line (if `response_format` is json_schema), the reasoning-strength line, and the list
+of valid recipients. An assistant turn is a sequence of messages `<|start|>assistant to=R<|message|>BODY<|eom|>`, where
+R is `self` (private reasoning), `commentary` (visible interim text), a tool name (body =
+`<atem:function_calls><atem:invoke name="N"><atem:parameter name="K">V</atem:parameter>...</atem:invoke></atem:function_calls>`;
+strings raw, other values JSON), or `user` (final answer, ends with `<|eot|>`). One tool call per message; parallel
+calls are consecutive messages; the last message of the turn ends with `<|eot|>`. Tool results come back as
+`<|start|>tool NAME<|message|><tool_output name="NAME">\n...\n</tool_output><|eot|>`. User text is escaped
+(`<|` → `< |`), so special tokens never come from user data. Namespaces and deferred (`defer_loading`) tools are
+native to the template. Media parts: `image`/`input_image`/`image_url` → `<|patch|>`, `video`/`input_video`/`video_url`
+→ `<|video|>`, expanded by the processor.
+
+**Video** [v: processor_config, HF processor, llama.cpp PR #35153]. Sample at 2 fps, at most 600 frames (longer clips
+are sampled uniformly to 600), rounded down to an even count. Frames are grouped in temporal pairs. 1.5 adds
+`video_compression_ratio` 4 = a 2×2 average pool of the ViT output before the pixel shuffle, so each frame pair is
+resized to fit ≤ 256 cells of 56×56 px (e.g. 896×896 → 64×64 = 4,096 ViT patches → pool 32×32 → shuffle 16×16).
+- **Tokens: 256 per frame pair = 128 per sampled frame**, plus a text stamp per pair ("Time: 12.5s", ~6 tokens) and a
+  `<|vid_frame_separator|>` between pairs, inside `<|vid_start|>...<|vid_end|>`. A 5-minute clip at the cap = 300
+  pairs = 76,800 video tokens + ~2.1k stamp/separator tokens ≈ **79k tokens**. A 30 s clip ≈ 7.9k tokens.
+- The ViT sees 4,096 patches per pair, with full attention inside each pair only (`get_vision_cu_seqlens`,
+  `merge_temporal=False`) [v]. The pooling step is not in transformers 35e0f8a (it is 1.0 code); its exact form
+  (contiguous 2×2 pool of the raster grid) is from llama.cpp's port [?: confirm against vLLM PR #75696 in phase 0].
+
+**NVFP4 checkpoint** (17.40 GB, [v: headers + qat_quantization_spec.json]):
+- Every text weight is NVFP4: e2m1 codes (2 per byte, low nibble first), one e4m3 scale per 16, one fp32
+  `weight_scale_2` per tensor, **shared across the fused [q, k, v, gate] and [gate, up] groups**, so those fuse into one
+  GEMM each. A code × e4m3 product has ≤ 6 significant bits, so dequantizing to bf16 is exact (qwengine, kernels/moe.py).
+- MLP gate/up/down are **W4A4**: activations are NVFP4 too. Training used dynamic per-token global scales
+  (2688 / row amax); the serving package ships static `input_scale` scalars. §10 level 2 picks one.
+- Attention q/k/v/gate/o, `embed_tokens` and `lm_head` are **W4A16** (NVFP4 weights, bf16 activations).
+- Vision: q/k/v/proj and fc2 are MXFP8 (e4m3 + e8m0 scale per 32, no input scales); fc1 is W4A16 NVFP4; patch
+  embedding, adapter and projection are BF16.
+- KV cache: the trained recipe ("NVFP4-unit-global-KV") stores the 13 global layers' K (after qk-norm) and V (after
+  v_proj) as NVFP4, block 16 along head_dim, **global scale fixed at 1.0**; the 39 sliding layers stay BF16. The package
+  says `kv_cache_quant_algo: null`, so stock engines default to BF16 everywhere.
+
+**Card facts that are wrong or misleading against the files:**
+1. "Attention projections and lm_head stay BF16": only their *activations* are bf16. Their weights, and the embedding
+   table's, are NVFP4 (W4A16).
+2. "~17 GB read per decode step": a text decode step reads **14.91 GB** (52 layers 14.16 GB + lm_head 0.76 GB). 17.4 GB
+   is the whole checkpoint including vision (1.72 GB) and the embedding table (0.76 GB, one row per token).
+3. "256 tokens per frame": it is 256 per frame *pair* (128 per sampled frame), after a 2×2 pool.
+4. "KV cache NVFP4 on global layers": that is the trained recipe, but the package doesn't enable it.
+5. 29.6B parameters: the headers add up to 29.84B.
+6. The edit: the brief says it is applied "after the sandwich post-norm gain". The file's `V` vectors are
+   `±(1+w)⊙r / |(1+w)⊙r|` (cosine −1.0000 with `gain⊙r` on layers 0, 28 and 51, both kinds) and are applied to the raw
+   writer output **before** the post-norm, which is exactly the BF16 model's `W' = (I − s v vᵀ) W` (§3.4). The file
+   also carries `layers.N.B` = `r` itself (s = 1); used as an output projection that would be a different model, so it
+   is never loaded.
+7. transformers' `MuseGlimmerTextConfig` defaults to 131,072 positions (Glimmer 1.0); the 1.5 config says 1,048,576.
+
+**DFlash-2 drafter** (1.87 GB, [v: config, headers]): 5 layers at full width (hidden 6656, 32 Q / 8 KV heads, MLP
+19,968), NVFP4 W4A16 except the conv and selector parts, sliding window 2048, block 16 (anchor + 15 drafts), mask token
+201818, taps from target layers 1, 13, 25, 37, 49 (fc 5 × 6656 → 6656), candidate selector rank 256 over the target
+lm_head's top-16 per row, `is_causal: false` inside the block. It shares the target's embedding (raw rows, **without**
+the embedding norm) and lm_head. ~2.77B parameters.
+
+**Uncensored edit** (6.8 MB, [v: file]): per layer i ∈ 0..51 and kind ∈ {attn, mlp}: `V.layers.i.kind.V` (6656, fp32,
+unit norm), `s` = 1.0 everywhere, plus `direction` r (from layer 28) and the gains it used (`gain.i.kind` ≈ 1 + w of
+the post-norm, within 0.04 of the checkpoint's bf16 norm weights).
+
+## 3. Decisions that shape everything else
+1. **Language and runtime: Python host; every GPU kernel in CUDA C++; no Triton** (user decision 14.1).
+   - *Host cost per step.* qwengine's Python host costs ~0.15 ms per decode step engine-direct and ~0.3 ms over HTTP
+     [m], and ~29 µs per spec round for the gate [m]. A Glimmer step is ~9–10 ms [e §9], so the host is ≤ 3% of a step
+     before launch-ahead (step n+1's graph is launched before token n is read), and less when batched. A C++ or Rust
+     host would buy at most ~3 tok/s at B=1, so the host stays Python (API layer, scheduler, engine loop, grammar,
+     tokenizer, reference and oracles). *Revisit when* window A's profile shows host gaps > 3% of a step at any batch
+     size: then only the step-prep loop moves to C++.
+   - *Kernels: CUDA C++ only.* Decode is memory-bound on 15 GB of NVFP4 weights and prefill is compute-bound on the
+     W4A4 MLP; the fast paths need SM120's block-scaled MMA (`mma.sync ... kind::mxf4nvf4.block_scale`, `sm_120a`),
+     explicit smem/TMA pipelining and fused epilogues, which CUDA C++ (raw PTX where needed, CUTLASS/CuTe elsewhere)
+     gives directly. Attention, norms, sampling and glue are CUDA C++ too, so every kernel can fuse with its neighbors
+     and use PDL the same way. Build time doesn't matter; parity does (§10).
+   - *Build.* CUTLASS/CuTe is a header-only git submodule pinned to one CUTLASS 4.x release tag (the newest at phase 2
+     with the SM120 block-scaled NVFP4 GEMMs; tag recorded in NOTICE). nvcc from the CUDA 13.2 toolkit (matching the
+     torch cu132 wheels), flags `-gencode arch=compute_120a,code=sm_120a -O3 -std=c++20 --expt-relaxed-constexpr
+     -lineinfo -Xptxas=-v,-warn-spills,-warn-lmem-usage`, and **no** `--use_fast_math` (each kernel picks its
+     exp/tanh/rsqrt explicitly, and the torch reference emulates the same choice). One ahead-of-time torch extension
+     (`torch.utils.cpp_extension.CUDAExtension`, built in the Docker image and on the dev box), ops registered with
+     `TORCH_LIBRARY(musegine, ...)`. Not ctypes: torch ops get the current stream, the caching allocator and graph
+     capture for free. Every variant (tile config, batch bucket, verify width) is a template instantiation compiled
+     ahead of time, so nothing JITs while serving (lesson 10 reduces to warming graph captures). The build fails on any
+     register spill, local-memory use or > 101,376 B of shared memory per block.
+   - *CUDA graphs.* Ops launch on `at::cuda::getCurrentCUDAStream()`, never allocate (Python preallocates every
+     output and workspace), and read per-step scalars (positions, lengths, page counts, sampling params) from device
+     buffers, so one captured graph per decode bucket (B ∈ {1,2,3,4,6,8} × verify width {1, 16, 32}) replays for
+     every step. Mixed prefill steps run eager (≥ 50 ms each).
+   - *PDL.* Kernels launch through `cudaLaunchKernelEx` with `cudaLaunchAttributeProgrammaticStreamSerialization`.
+     Each kernel does its independent work first (a GEMV starts streaming its weight tiles), then calls
+     `cudaGridDependencySynchronize()` before reading the previous kernel's output, and
+     `cudaTriggerProgrammaticLaunchCompletion()` once the next kernel may start its own prologue. Stream capture keeps
+     programmatic edges in the graph (CUDA ≥ 12.3; qwengine ran PDL inside torch graphs [m]); window A confirms it for
+     these ops.
+   - *Cost.* None of the kernels run on CPU. How checks move to the GPU, and how few windows that takes, is §10.4 and
+     §13.
+2. **Checkpoint: Meta's NVFP4 package, unchanged**, executed the way it was trained: W4A4 MLP, W4A16 attention /
+   embedding / lm_head, NVFP4 global KV with unit scale, BF16 sliding KV. No FP8 conversions and no requantization: the
+   QAD grid is the model (Meta: re-rounding costs ~3% perplexity [card]).
+3. **4-bit global KV is required, not a trade-off.** 1M tokens of global KV is 3.93 GB in NVFP4 vs 27.9 GB in BF16 and
+   14.0 GB in FP8; only NVFP4 fits next to 19.3 GB of weights, and it is what the model was trained with.
+4. **The edit runs at runtime, fused, never baked** (user decision). Per edited writer (o_proj, down_proj, all 52
+   layers), with y = W x the raw writer output:
+   `y' = y − s·v·(vᵀy)`, then the post-norm `z = y' · rsqrt(mean(y'²) + 1e-8) · (1 + w)`, then `h += z`.
+   - This equals the BF16 edited model exactly (linearity: `(I − s v vᵀ) W x`). It removes r from the residual write:
+     `rᵀz ∝ ((1+w)⊙r)ᵀ y' ∝ vᵀy' = (1 − s) vᵀy = 0`. The rms is taken **after** the projection.
+   - v already contains the post-norm gain; never recompute it from the checkpoint's norm weights (they differ from the
+     file's gains by up to 0.04).
+   - Fusion. vᵀy is a dot over the whole 6656-wide row, and at decode the writer GEMV is split over ~100+ CTAs by
+     output rows, so no single CTA can finish y' in its epilogue. So the writer's epilogue writes y plus fixed-order
+     per-tile partials of vᵀy and Σy² (deterministic, no atomics). The post-norm/residual step, which already reduces
+     the row and is fused into the next GEMM's prologue at decode, sums the partials and applies `y − s c v` while
+     normalizing. No extra kernel and no extra pass over y. Cost: one FMA per output element + a few dozen partials per row.
+     Prefill: the same split, with per-(row, N-tile) partials.
+   - Behind a setting (`MG_EDIT=path`; off = stock Glimmer). The edit file's hash joins the cache key.
+5. **One global-KV pool, paged; a private ring per running sequence for the sliding layers.** Pool pages are 256 tokens
+   and cover all 13 global layers (958,464 B per page). Each running sequence also owns a BF16 ring of R = 2,112
+   positions for the 39 sliding layers and a drafter ring. Because R ≥ 2,048 + 64 verify rows, rejected drafts never
+   clobber a key that a later query needs. No recurrent state: everything is addressed by position, so rejected
+   speculative tokens are simply overwritten.
+6. **Exact prefix restore** = global pages [0, S) + a sliding-window snapshot at S, then prefill from S. Never
+   approximate (§5).
+7. **One process, one GPU, mixed steps.** A step is one forward over [prefill-chunk rows | decode/verify rows]. Decode
+   rows ride along in the prefill chunk's GEMMs, so a long prefill doesn't stop other streams, and there is no extra
+   15 GB weight pass per interleaved decode step. Pure-decode steps are CUDA graphs. Shapes are hardcoded for this model.
+8. **Reference first.** `ref.py` (fp32 torch on dequantized weights, one layer at a time) is the oracle for every kernel
+   and stays in the tree.
+9. **Speculative decoding: DFlash-2 + prompt-copy hybrid**, exact acceptance, on by default (§8).
+
+## 4. Memory budget
+**VRAM** (31.8 GiB usable [e]; qwengine runs with ≥ 2 GiB free [m]):
+
+| item | arithmetic | 1 × 1M | 8 × 256k (or 4 × 512k) |
+|---|---|---|---|
+| text layers (NVFP4) | headers: 14.157 GB | 13.18 GiB | 13.18 |
+| embed_tokens + lm_head (NVFP4) | 2 × 0.756 GB | 1.41 | 1.41 |
+| vision tower + adapter/projection | 1.586 + 0.138 GB | 1.61 | 1.61 |
+| DFlash-2 drafter | 1.870 GB | 1.74 | 1.74 |
+| global KV pool, 2M tokens | 13 layers × 2 heads × 128 × (K+V) × 0.5625 B = 3,744 B/token | 7.31 (1M used) | 7.31 (all used) |
+| per running seq: sliding ring + drafter ring | (39 × 1,024 B + 20,480 B) × 2,112 = 127.6 MB | 0.12 | 0.95 |
+| prefill workspace, 8k-row step | fp32 residual 218 MB + q/gate/attn-out 200 MB + SwiGLU NVFP4 92 MB + scratch | 0.8 [e] | 0.8 |
+| vision peak (max image / one video chunk) | 16,384 patches: MLP 294 MB + qkv 150 MB + per-layer dequant 74 MB + acts | 0.6 [e] | 0.6 |
+| decode buffers + CUDA graphs | buckets B ∈ {1,2,3,4,6,8} × verify widths | 0.4 [e] | 0.5 |
+| CUDA context, allocator slack | | 0.8 [e] | 0.8 |
+| **total / headroom** | | **27.97 / 3.8** | **28.90 / 2.9** |
+
+Headroom holds GPU-parked snapshots (118 MiB each, LRU, released under pressure) and the VRAM margin. Weights are
+17.94 GiB, so the pool is sized at startup to what is left (default 2M tokens). One 1M request uses half of it;
+others share the rest. Levers that need no design change: embedding table in pinned host RAM, gathered zero-copy
+inside the graph (−0.70 GiB); vision weights moved to host between media requests (−1.6 GiB, ~70 ms PCIe per load);
+a smaller pool.
+
+**Vision peaks** [e]. A max image (16,384 patches) runs the ViT in one pass, ~0.6 GiB of activations, with flash
+attention so there is no n² buffer. A long video never materializes whole: frames are decoded, resized and
+patchified, and the ViT runs in chunks of 16 frame pairs (65,536 patches, ~0.5 GiB of activations). Each chunk's
+4,096 LM embeddings (54.5 MB) feed the next LM prefill chunk directly. A 5-minute clip's embeddings would be 1.05 GB
+if kept whole.
+
+**Host RAM** (30 GB) [e]: server process ~3 GB (torch, CUDA, tokenizer, xgrammar); load staging ≤ 1 GB (tensors
+streamed from mmap, then the checkpoint's pages are dropped from the page cache, qwengine's `drop_host_pages`);
+disk-writer pinned buffers 0.5 GB; video/image decode ≤ 0.8 GB; OS + gateway + DB + others ~4 GB. Total ≈ 9 GB,
+which leaves ~20 GB of page cache for recent prefix-cache files. There is no 20 GB n-gram table this time.
+
+**Disk** (~170 GB free [m]): weights 19.3 GB [v]. Prefix cache cap 512 GB (decision 14.10), never writing below 30 GB free; it fits once qwengine's weights and cache are gone. The BF16
+oracle is streamed one shard (~5 GB) at a time. qwengine's weights (47 GB) and cache are deleted at cutover (user OK
+approved, decision 14.10).
+
+## 5. Per-request state, prefix cache, snapshots, disk tier
+**Running sequence**:
+- a page-table row into the global pool (up to 4,096 pages at 1M);
+- a sliding ring: 39 layers × 2,112 positions × (K, V) × 2 heads × 128 bf16, post-RoPE K;
+- a drafter ring (5 layers × 2,112 × 8 heads × 128 × K/V bf16);
+- the last logits row, the sampler / grammar / stop state (host);
+- nothing recurrent.
+
+Prefill writes a chunk's sliding K/V to a per-layer scratch (4 MB per 4k rows). Attention reads ring + scratch, and
+the chunk's last 2,048 positions go into the ring.
+
+**A restore needs** the global pages for [0, S) and the 39 sliding layers' K/V for [S − 2048, S): a **window
+snapshot** at S. The receptive field of the sliding layers grows by 2,048 per layer (39 × 2,048 ≈ 80k tokens), so the
+window can't be rebuilt from pages without recomputing from an earlier snapshot. The cost of a restore is therefore a
+re-prefill from the deepest snapshot S ≤ the divergence point.
+
+| payload | size | note |
+|---|---|---|
+| global KV per token | 3,744 B | 958,464 B per 256-token page; 1M tokens = 3.93 GB |
+| window snapshot (sliding K/V at S) | 2,048 × 39 × 1,024 B = **81.8 MB** | all snapshots |
+| + drafter window | 2,048 × 20,480 B = 41.9 MB | end-of-prompt / end-of-generation snapshots only |
+| + last logits | 0.8 MB fp32 | park states only |
+| 1M-token chat on disk, 16k snapshot spacing | 3.93 GB + 64 × 81.8 MB = 9.2 GB | vs qwengine 6.0 + ~4 GiB |
+
+**Where snapshots go** (inkgine/qwengine `snap_next` rule, plus two additions):
+1. **End of every prompt** ≥ `MG_SNAP_MIN` (2,048): parked on the GPU (124 MB), and published to the tree.
+2. **End of generation** (new): the reply's full pages are published and a window snapshot is parked. The next agent
+   turn re-renders the reply. If its tokens match (Anthropic clients return thinking blocks whose signature carries
+   our exact reasoning; tool-call arguments re-render deterministically), the restore runs through the reply.
+   Otherwise it falls back to snapshot 1. At 512k a 2k-token reply costs ~1.9 s to re-prefill [e §9], so this matters
+   more here than it did for qwengine. The matched length is logged per request so the hit rate is measured, not
+   assumed.
+3. The newest message's start B, and every `MG_SNAP_EVERY` = 16,384 tokens inside long reads, counted from the
+   deepest saved state (the 2026-11-28 rule; a skipped write still advances the schedule). Prefill chunks end on
+   snapshot positions.
+4. Anthropic `cache_control` breakpoints are extra snapshot positions (new): clients mark exactly the prefixes they
+   expect to reuse.
+
+The park states of one chat dominate each other (a newer one extends the older), so a dominated state is dropped, not
+spilled. That keeps SSD writes to one 124 MB state per chat per eviction rather than per turn.
+
+**Prefix tree and disk tier**: qwengine's `kvpool.py` design, with a new payload.
+- Chain-hashed 256-token pages; key = H(weights id, edit id, FORMAT, token ids + media-bytes hashes).
+- Files: header + crc32, .tmp then rename, 64-byte aligned. One writer thread that makes no CUDA calls; host bytes in
+  flight capped.
+- One LRU for pages and states under a size cap and a free-space floor. Only continued chats (an assistant/tool turn
+  or tools, ≥ 2,048 tokens) and preempted prompts reach the SSD.
+- New: pages are written in 16-page extents (15.3 MB, 4,096 tokens): fewer files and sequential reads on a DRAM-less
+  SSD.
+- Restore from the GPU park: refcount the pages + a 124 MB device copy (~0.1 ms). From disk: read pages + snapshot,
+  ~2 GB for a 512k chat, at ~1 GB/s cold (840–1000 MB/s measured on this SSD in Nov) or page-cache speed warm. The
+  GPU keeps serving other requests during the read.
+
+**Media and the cache.** Pad positions are keyed by media-bytes hash + index, as in qwengine. A restore covering all
+of a media item's pads skips decode and the ViT. A video's token layout (frame count, pair grid, stamps) depends only
+on its metadata, so it is computed from a container probe (no decode) and memoized by the video hash. A cached video
+prefix therefore costs nothing to re-send.
+
+**Prompt-format caveats** [v: chat_template]: the effort line sits in the system message at the very start, so
+changing effort mid-chat misses the whole cache. Changing the tool list also misses it, as before. The engine adds no
+date (decision 14.3); a caller that passes `current_date` and changes it daily gets a daily miss, by its own choice.
+
+## 6. Engine layers and kernels
+```
+api/openai.py     chat/completions, completions, responses (+ input_tokens), SSE      (ported from qwengine server.py)
+api/anthropic.py  /v1/messages, /v1/messages/count_tokens, SSE events                 (new)
+sched.py          priority queue, admission by pool pages, mixed-step budget,          (ported: qwengine Scheduler)
+                  short-first between chunks, NoRoom requeue, preemption
+engine.py         Request steps: start / step / preempt / finish, park/restore,        (rewritten around the new model)
+                  snapshots, OOM recovery, warm-up of every kernel variant
+chat.py           template-exact renderer to token ids, channel/atem output parser     (new)
+grammar.py        xgrammar: json, recipient headers, atem tool calls, lazy auto        (rewritten tool part)
+kvpool.py         global pages, window snapshots, tree, disk extents                   (adapted)
+media.py          image/video/PDF decode, resize, patchify, stamps                    (new)
+model.py, ref.py  fixed-shape forward; fp32 reference                                  (new)
+spec.py, dflash2.py  gate, width, copy hybrid, exact accept; drafter                   (adapted)
+csrc/             CUDA C++ kernels (one AOT torch extension, §3.1); tests/kref.py their torch references
+```
+
+**Kernels, in priority order** (all CUDA C++; decode-step budget first: ≤ 6 launches per layer, one graph, PDL):
+
+| # | kernel | built from | exists for SM120 NVFP4? | notes |
+|---|---|---|---|---|
+| 1 | W4A4 skinny GEMM, T ≤ 64 rows: MLP gate\|up fused + SwiGLU + NVFP4 act-quant epilogue; down + edit partials | raw PTX `mxf4nvf4` MMA, swap-AB (weights as M, ≤ 8/16 rows as N); CUDA-core dequant variant for comparison | no off-the-shelf kernel with these epilogues; CUTLASS's SM120 block-scaled GEMMs are tile-based, M ≥ 64–128 [?] | 78% of decode bytes; pick the variant by sweep |
+| 2 | W4A16 skinny GEMM: q\|k\|v\|gate fused (+ qk-norm, ×3.87, RoPE, KV write in epilogue), o_proj + edit partials, lm_head + ×mult + softcap | exact dequant to bf16 in registers, bf16 `mma.sync` swap-AB | no | 22% of decode bytes; lm_head (0.76 GB) is the largest single matrix |
+| 3 | decode attention, global: NVFP4 pages, split-K over ≤ 1M keys, 16 q heads per KV head share each K/V load, verify rows share it too | hand-written, fixed-order split combine | FlashInfer has NVFP4-KV attention for Blackwell [card: GETTING_STARTED], benchmark only | 3.7 GB read per step at 1M |
+| 4 | decode attention, sliding: BF16 ring, 2,048 keys | hand-written | trivial | fused with #3's launch where the layer allows |
+| 5 | glue: pre-norm + NVFP4 act-quant, post-norm + edit apply + residual, sigmoid gate, embedding gather + norm | hand-written, mostly as prologues/epilogues of #1/#2 | n/a | |
+| 6 | prefill W4A4 GEMM (MLP) with custom epilogues (SwiGLU + act-quant; edit partials + residual) | CUTLASS/CuTe SM120 block-scaled GEMM, our epilogue visitors | CUTLASS 4.x ships SM120 NVFP4×NVFP4 block-scaled GEMMs [?: tag check phase 2] | 80% of short-context prefill FLOPs |
+| 7 | prefill W4A16 GEMM (attention projections, lm_head for draft rows) | CuTe: NVFP4 tiles dequantized to bf16 in smem, bf16 MMA | n/a | exact dequant |
+| 8 | prefill attention: global causal over NVFP4 pages (K/V dequant in smem), sliding window 2,048; bidirectional variant for the ViT (head_dim 96) | FA2-style, `mma.sync` bf16, TMA loads | no NVFP4-page prefill kernel we know of [?] | the long-context prefill bottleneck: 213k·p FLOP per token; FP8 variant as a KL-gated lever |
+| 9 | device sampler: softcapped logits, top-k/p/min-p, penalties, logit_bias, grammar bitmask, Gumbel | hand-written; logic from qwengine `sample.py` | n/a | keep the 23-bit uniform fix (lesson 8) |
+| 10 | ViT: per-layer exact dequant (MXFP8/NVFP4 → bf16), bf16 GEMMs, #8's bidirectional attention, 2-D RoPE, pos-emb interp, 2×2 video pool, pixel shuffle, adapter | CuTe bf16 GEMM + small kernels | n/a | compute-bound, ~0.2 s for a max image |
+| 11 | DFlash-2: #1/#2 at T = 16, grouped conv, selector top-16, codebook gather | hand-written; structure from qwengine's fused drafter | n/a | |
+| 12 | page/snapshot copy, NVFP4 KV quant on write | hand-written | trivial | |
+
+**Kernel rules**: decode/verify kernels reduce in an order independent of the row count, so batched rows and verify
+rows equal the row computed alone, bit for bit (spec on == off, batched == alone). Prefill attention splits keys at
+absolute positions, so chunked == whole. Index math (page addressing, ring slots, swizzles, split boundaries) lives
+in `__host__ __device__` functions so CPU tests cover it. Startup captures every graph a request can reach (lesson 10).
+
+## 7. Weights plan (sizes [v] from the safetensors headers)
+| part | checkpoint | runs as | where | size |
+|---|---|---|---|---|
+| attention q/k/v/gate/o × 52 | NVFP4 W4A16 | same; q\|k\|v\|gate one GEMM | GPU | 2.49 GB |
+| MLP gate/up/down × 52 | NVFP4 W4A4 + input_scale | same; gate\|up one GEMM | GPU | 11.66 GB |
+| norms × 52 × 4 + final | BF16 | BF16 | GPU | 2.8 MB |
+| lm_head | NVFP4 W4A16 | same | GPU | 0.756 GB |
+| embed_tokens | NVFP4 W4A16 | dequant one row per token, then weightless RMSNorm | GPU (host lever) | 0.756 GB |
+| vision tower | MXFP8 + NVFP4 fc1 + BF16 | exact per-layer dequant to bf16, bf16 activations [?: W8A8 vs weight-only, level 2] | GPU | 1.586 GB |
+| adapter + projection | BF16 | BF16 | GPU | 0.138 GB |
+| DFlash-2 drafter | NVFP4 W4A16 + BF16 conv/selector | same | GPU | 1.870 GB |
+| edit V, s | fp32 | fp32 | GPU | 2.8 MB |
+| **GPU total** | | | | **19.26 GB = 17.94 GiB** |
+
+At load, weights are repacked in place on the GPU into the decode kernels' tile order (same bytes), and the
+checkpoint's pages are dropped from the page cache.
+
+## 8. Speculative decoding
+- **Drafter.** DFlash-2, block 16. One drafter round reads ~1.66 GB of drafter weights (the codebooks are gathered,
+  not streamed) plus the target lm_head once for the 15 draft rows (0.76 GB): ~2.4 GB ≈ 0.16 of a plain step [e].
+- **Verify.** A 16-row verify reads the same 14.9 GB as a plain step. Its compute (16 × 50 GFLOP = 0.8 TFLOP) hides
+  under the ~9 ms of memory time, so a round costs ≈ 1.2 plain steps for up to 16 tokens [e]. On a dense model verify
+  width is nearly free: unlike qwengine's MoE, where 8 rows read the union of experts (~1.7× a step [m]), the gate can
+  verify all 15 drafts each round.
+- **Copy hybrid.** qwengine's prompt-lookup Copy/Lookup is kept for edits and tool calls (it reached 12.2 tokens/round
+  on a rename [m]), with copy verifies up to 32 rows (ring margin R − 2,048 = 64).
+- **Exactness and policy** are carried over from qwengine's `spec.py`: q_j from the selector walk, standard
+  accept/resample, seeded Gumbel. The gate is a stopping rule over widths with learned costs, with its capture/outlier
+  fixes (lesson 11). `spec: false` per request.
+- **Batched.** Up to 8 decoding requests speculate in one drafter round and one verify of B × n rows. Past ~64 rows
+  the verify turns compute-bound (B × 16 × 50 GFLOP vs ~9 ms of memory time), so the gate prices widths per batch size.
+- **Edit and acceptance.** The edit changes the target's taps slightly; acceptance is measured with the edit on.
+- **Unknown until measured:** Glimmer's acceptance. Phase 4 records taps from `ref.py` on CPU and replays the drafter
+  offline (qwengine's method) before any GPU time.
+
+## 9. Speed targets
+**Decode bytes per step at B=1** [e]: weights 14.91 GB + sliding window 39 × 2,048 × 1,024 B = 81.8 MB + global KV
+3,744 B × context + ~20 MB of activations/glue.
+- 15.0 GB short, 15.5 GB at 128k, 16.9 GB at 512k, 18.9 GB at 1M.
+- At the 1.79 TB/s peak: 8.4 / 8.7 / 9.4 / 10.6 ms = **119 / 115 / 106 / 95 tok/s ceilings**.
+- Dense GEMVs this size typically reach 85–90% of bandwidth; qwengine reaches ~54% (310 tok/s × ~3.1 GB [e]), with
+  ~700 small MoE launches per token.
+
+**Prefill FLOPs per token** [e]: MLP 41.5 GFLOP (FP4 MMA) + attention projections 8.9 GFLOP (bf16 MMA) + sliding
+attention 1.3 GFLOP + **global attention 213k × position** (13 layers × 32 heads × 128 × 4 FLOP per key).
+- Assumed sustained rates: FP4 GEMM ~400 TFLOPS, bf16 GEMM / attention ~150 TFLOPS, FP8 attention ~280 TFLOPS
+  (spec-sheet peaks 838 / 209 / 419 dense with fp32 accumulate [?: measured in window A]).
+- Short context: 0.17 ms/token = ~5.8k tok/s.
+- Cold N-token prompt: N × 0.17 ms + 213k × N²/2 / 150 TFLOPS. That gives 8k 1.5 s, 128k 35 s, 512k 4.8 min,
+  1M ~16 min (~10 min with FP8 attention).
+- The model is dense: 13 global layers at 32 heads see every key, against qwengine's sparse 2k-token reads. This is
+  why the prefix cache and the warm-turn path come first.
+
+**Turn cost** = restore + suffix prefill. A 2k-token suffix at context C costs 0.35 s + 2,048 × 213k × C / 150 TFLOPS:
+0.73 s at 130k, 1.9 s at 512k, 3.4 s at 1M (FP8 attention: 0.55 / 1.2 / 2.0 s). Glimmer uses ~1/3 the output tokens
+per task of Qwen4-35B-A3B (66.2K vs 205.1K, AA) [card], so 100 tok/s here ≈ 310 tok/s on qwengine per task.
+
+| metric | qwengine today [m] | ceiling [e] | target | stretch |
+|---|---|---|---|---|
+| decode B=1 short, spec off | 310 | 119 | ≥ 95 | 105 |
+| decode B=1 at 128k / 1M, spec off | 284 / 245 | 115 / 95 | ≥ 90 / ≥ 75 | 100 / 85 |
+| aggregate B=4 / B=8 short, spec off | 953 / – | 470 / 920 | ≥ 380 / ≥ 700 | 420 / 800 |
+| spec B=1: code / tools+json / prose | 981 / 498–542 / 457 | – | ≥ 350 / ≥ 220 / ≥ 170 (re-set after phase 4's offline acceptance) | 500 / 300 / 220 |
+| spec, copy-heavy edit | 1,761 | – | ≥ 800 | 1,200 |
+| warm agent turn, +2k on 130k / 512k (GPU park) | 0.30–0.31 s (54k / 234k) | 0.73 / 1.9 s | ≤ 0.9 / ≤ 2.3 s | 0.6 / 1.2 (FP8 attn) |
+| same, restored from SSD | 0.43 s at 54k, 0.70 s at 234k | +0.5 / +2 s read | ≤ 1.5 / ≤ 4 s | |
+| prefill short (8k) | 14.2k tok/s | 5.8k | ≥ 4.5k tok/s | 5.5k |
+| cold 128k / 1M | 9 s / 71–78 s | 35 s / 16 min | ≤ 45 s / ≤ 18 min (**known regression**, below) | 30 s / 10 min |
+| max image (4,096 tokens) TTFT | 5.1–5.4 s (16.7 MP) | ~1 s | ≤ 1.5 s | |
+| 5-min video (600 frames, ~79k tokens) TTFT | n/a | decode 3–5 s (NVDEC) + ViT 0.78 PFLOP ≈ 5 s + LM 18 s | ≤ 35 s | 25 s |
+| decode while another request runs a long prefill | ~3 tok/s [e] (interleaved 4k chunks) | – | ≥ 15 tok/s (mixed steps, 60 ms budget) | 25 |
+
+**Known regressions / later work.** Cold long prompts: ~35 s for 128k and ~10–16 min for a cold 1M prompt (today
+9 s / ~75 s), because 13 full-attention layers at 32 heads see every key. Accepted for now (decision 14.2); warm turns
+stay ~1–2 s through the cache. Later levers, in order: FP8 prefill attention (KL-gated, ~2× on attention), a tuned
+CUDA global-attention kernel past FA2-style, and longer prefill chunks when nothing is decoding.
+
+Speed rules: one CUDA graph per decode bucket; device sampling with no host sync; launch step n+1
+before reading token n; every fusion checked against `ref.py`; tuning sweeps batched into GPU windows; no CPU test
+suites during a window (lesson 13).
+
+## 10. Correctness plan (CPU first; kernels on the GPU)
+The fp32 reference streams one layer at a time (one dequantized layer is 1.9 GB fp32). On 6 cores a 2k-token
+teacher-forced prompt takes ~10 min [e], which is fine offline.
+0. **Facts.** Config/header parsing tests. Our renderer == jinja2 rendering of the official template, byte for byte,
+   on a corpus covering tools, namespaces, deferred tools, json_schema, every effort, images, videos, reasoning, tool
+   outputs, consecutive same-role messages and escapes. Our tokenization == HF `tokenizers` on the same corpus. Image
+   and video preprocessing (resize, patchify, frame indices, stamps, token counts) == the HF processor bit for bit,
+   plus the 1.5 video pooling from the PR reference, on 3 clips (short, odd frame count, > 300 s).
+1. **Semantics.** `ref.py` vs transformers' modules (pinned commit + the 1.5 deltas), same dequantized weights,
+   teacher-forced, layer by layer: text (6 prompts ≤ 2k: chat, tools, json, one image, one 4-pair video) and the ViT
+   alone. Gate: per-layer relative error ≤ 1e-4, logit KL ≤ 1e-4.
+2. **Quantization drift** (informational, and it settles three choices). Meta's BF16 checkpoint (59.6 GB) is streamed
+   shard by shard; every prompt runs through the layers in each shard, then the shard is deleted. Output: an oracle
+   file of top-256 logits per position (8 prompts incl. a 16k one and a video).
+   - Report NVFP4-as-trained vs BF16.
+   - Choose: MLP activation global scale, dynamic per-token (trained) vs static `input_scale` (package); global KV
+     NVFP4 vs BF16 (expect NVFP4 ≈ BF16, since it was trained that way); ViT MXFP8 as W8A8 vs weight-only.
+3. **The edit.**
+   - (a) Range-download o_proj/down_proj of layers 0, 28, 51 from OpenUncensored's BF16 release and Meta's BF16 (~1.3
+     GB). Check `W'_theirs == bf16((I − s v vᵀ) W_meta)` within 1 bf16 ulp. This pins the formula and the pre-norm
+     placement.
+   - (b) `ref.py` with the runtime projection vs `ref.py` with their streamed BF16 W': KL at the bf16-rounding floor.
+   - (c) Invariant: |rᵀz| / |z| ≤ 1e-6 (fp32) on every post-norm output.
+   - (d) The fused path (epilogue partials + norm apply) == the unfused projection: a torch emulation of the fused
+     arithmetic on CPU, then the CUDA kernels against it in window A.
+   - (e) On GPU: 20-prompt answer comparison vs stock, and an MMLU-300 subset equal to stock within noise (their
+     README: 87.7% both).
+4. **Kernels and engine.** CUDA kernels can't run on CPU, so checks split in two:
+   - *On CPU, before any window:* every kernel has a torch reference in `tests/kref.py` that emulates its arithmetic
+     (NVFP4/e4m3 rounding RTNE, the kernel's reduction order where bit-exactness is claimed, its exp/tanh choice). The
+     engine's torch path is built from these references and must pass the KL gate below against `ref.py` on CPU, so
+     the math is settled before the GPU sees it. Index math is CPU-tested through its `__host__ __device__` functions.
+     The build gate (sm_120a compile, no spills/local memory, smem limit) runs offline.
+   - *On the GPU, batched into window A:* one script runs the whole kernel matrix (every kernel × every compiled
+     variant × edge shapes: T = 1..64, contexts across page and ring boundaries, ragged batches) against `kref.py`.
+     Bit-exact where the math allows: dequant, act/KV quant, copies, sampler with fixed noise, batched == alone,
+     verify row == single row. Tolerance elsewhere: GEMMs and attention vs fp32 within bf16-output error. Plus
+     `compute-sanitizer` memcheck/racecheck on small shapes, and the engine vs `ref.py` KL gate.
+   - KL thresholds (qwengine's): mean KL ≤ 0.01, per-stage KL ≤ 0.25, top-1 ≥ 95%, each against a ±1-ulp self-noise
+     baseline.
+5. **Long context and state** (no oracle runs here):
+   - 1M needle. The haystack prefix is shared and needles are inserted at depths, so the cost per needle is the
+     suffix only; 2 at ~1M, 6 at 256k.
+   - chunked == whole; warm == cold bit-exact after GPU-park and disk restores; end-of-generation restore == cold
+     re-prefill.
+   - spec on == off (greedy + seeded); batched == alone; video prefix restore skips the ViT and gives identical logits.
+6. **Video end to end** (GPU): temporal-order and counting questions on 3 synthetic clips with known answers
+   (numbered frames, a moving object), and stamp alignment.
+
+Optional, only if a drift question stays open: Meta's `muse-inference` (Apache-2.0, ExecuTorch + Helion) or the vLLM
+PR build as a black-box logprob oracle, in a GPU window.
+
+## 11. API surface (inventoried 2026-12-18 from the official references; re-diff at phase 1)
+Rules: unknown fields are ignored. A known field we can't honor → 400 naming the field and the reason. "No effect"
+fields are accepted because clients send them by default, and are documented here.
+
+**Shared by all four endpoints**
+| capability | plan |
+|---|---|
+| sampling: temperature, top_p, top_k, min_p, seed, presence/frequency/repetition penalty, logit_bias, min_tokens, stop_token_ids | supported (device sampler); defaults = the client's, else Meta's T 1.0 / 0.95 / 64 |
+| stops: OpenAI `stop`, Anthropic `stop_sequences` | supported; matched on answer text (not reasoning or tool arguments), held-back tail |
+| effort: `reasoning_effort`, Responses `reasoning.effort`, Anthropic `output_config.effort`, `chat_template_kwargs` | none/minimal → low, low, medium, high, xhigh/max → xhigh; default xhigh (decision 14.4). The model has no "off" |
+| structured output: `response_format` / `text.format` / `output_config.format` (json_schema, json_object) | supported: xgrammar on the `to=user` body, reasoning free; plus the template's schema line |
+| tools: function/custom tools, strict, tool_choice auto/none/required(any)/named/allowed_tools, parallel off | supported. Grammar on the recipient header and the atem body; auto is lazy (lesson 6). "Parallel off" = `<\|eot\|>` forced after the first tool message |
+| namespaces, `defer_loading`, client-side tool search | supported natively by the template |
+| media: images (data:, http(s)), video (`video_url`, `video`, `input_video`: data:, http(s)), PDF/text documents | images, video: supported. PDF → per-page text plus page images (≤ 1,024 tokens each, ≤ 100 pages) |
+| extras today: `priority`, `spec: false`, `prediction` (copy drafts), `timings`, `cached_tokens`, `system_fingerprint`, `service_tier` echo | supported (port) |
+| audio input or output | 400: the model has no audio |
+| hosted/server tools (web search/fetch, file search, code execution/interpreter, image generation, remote MCP, hosted shell, browser/computer toolsets) | 400: needs a hosted service or sandbox; the model has no built-in equivalent |
+
+**OpenAI chat/completions**: messages (system, developer, user, assistant, tool, function; parts text / image_url /
+file / video) supported; `input_audio` → 400. Also supported: model (any name), n ≤ 8, logprobs + top_logprobs ≤ 20,
+max_tokens / max_completion_tokens, stream + `stream_options.include_usage`, legacy functions/function_call,
+parallel_tool_calls, prediction, service_tier. Accepted with no effect: metadata, store, user, safety_identifier
+(stateless engine), prompt_cache_key (used only as a park-affinity hint), prompt_cache_retention / prompt_cache_options
+(cache policy is server-wide), verbosity (no trained control), `stream_options.include_obfuscation`. 400: audio,
+modalities ∋ audio, moderation (no moderation model), web_search_options.
+
+**OpenAI completions**: prompt (string / list / token ids), n, best_of ≤ 8, echo, logprobs, stream(+usage), seed,
+penalties, logit_bias, stop all supported. `suffix` → 400: the model has no fill-in-the-middle training.
+
+**OpenAI Responses** (+ `/v1/responses/input_tokens`):
+- Supported: input items message / easy message, function_call(+_output), custom_tool_call(+_output), reasoning
+  (`encrypted_content` round-trips our reasoning exactly), tool_search_call/output; instructions, max_output_tokens,
+  max_tool_calls (`<|eot|>` forced after N tool messages), parallel_tool_calls, reasoning.summary (raw reasoning),
+  include (`reasoning.encrypted_content`, `message.output_text.logprobs`), text.format, top_logprobs,
+  truncation: auto, tools function / custom / namespace / tool_search (client execution, or run by the engine: decision 14.5), full stream event set.
+- No effect: metadata, user, safety_identifier, prompt_cache_*, text.verbosity, stream_options.
+- 400 (stateless engine): previous_response_id, conversation, prompt (stored templates), background(+_options),
+  store: true, item_reference, compaction / compaction_trigger, context_management (server-side compaction),
+  additional_tools (mid-conversation tool injection has no template slot), storage_routing, access_programs, hosted-tool
+  items and types (file_search, web_search, code_interpreter, image_generation, mcp, clock, programmatic calling,
+  video_read).
+- Supported: apply_patch, shell / local shell and computer are client-executed: exposed to the model as functions with
+  their published schemas, and the calls come back as their native item types (decision 14.9).
+
+**Anthropic Messages + count_tokens** (the current reference no longer lists temperature/top_p/top_k; older clients
+send them, so they are accepted):
+- Headers `anthropic-version`, `anthropic-beta`: accepted.
+- Supported: max_tokens (reasoning + answer), model, system (string or blocks), stream, stop_sequences.
+- Streaming: message_start; content_block_start/delta/stop with text_delta, thinking_delta, signature_delta,
+  input_json_delta; message_delta (stop_reason end_turn / max_tokens / stop_sequence / tool_use, usage incl.
+  cache_read_input_tokens = restored prefix); message_stop; ping; error. Each assistant message (`to=self` /
+  `commentary` / tool / `user`) maps to one content block, in order.
+- thinking:
+  - enabled + budget_tokens: effort from the budget, plus a hard cap that closes the reasoning message with
+    `<|eom|>` at the budget.
+  - adaptive: effort from output_config.
+  - between_tools: treated as adaptive (no trained equivalent).
+  - disabled: effort low and no thinking blocks returned (open question 1).
+  - display summarized/omitted: omitted is returned as redacted, with the signature.
+- tool_choice auto / any / tool / none + disable_parallel_tool_use: supported.
+- tools: custom tools (input_schema, description, strict, defer_loading, input_examples appended to the description,
+  eager_input_streaming: always streamed) and Anthropic-schema client tools (bash, text_editor, memory, rendered as
+  functions with their published schemas) are supported. allowed_callers other than "direct" → 400 (needs hosted code
+  execution). tool_search_tool_bm25/regex → run by the engine over the request's own deferred tools (decision 14.5).
+  Other server tools → 400.
+- Content blocks:
+  - Supported: text, image (base64, url), document (PDF base64/url, text/plain, content), search_result (rendered as
+    text with source and title), thinking/redacted_thinking (our signatures round-trip the exact reasoning; foreign
+    ones are dropped), tool_use, tool_result (text/image/document/search_result content, is_error), tool_reference
+    (loads a deferred tool), image `transformations.oversized_image` (downsize is what the processor does anyway).
+  - 400: file sources (no Files API); server_tool_use and the *_tool_result blocks of server tools; container_upload.
+  - citations: accepted, none returned (no trained citation format).
+- cache_control (top level and per block, ttl): used as snapshot hints (§5), no other effect.
+- No effect: metadata.user_id, service_tier, speed, inference_geo. diagnostics.previous_message_id: no effect at first,
+  later cache_miss_reason from our match length. container → 400.
+- count_tokens: same rendering; image sizes from headers, video layout from a probe.
+
+The gateway currently bridges `/v1/messages` to `/v1/responses` and drops `top_k` / `stop_sequences` (a hook
+re-adds them). musegine serves `/v1/messages` natively and the gateway passes it straight through (decision 14.6).
+
+## 12. What we take from qwengine
+| qwengine piece | verdict | why |
+|---|---|---|
+| server.py (API, Scheduler, Outbox, metrics, Responses/completions) | port, split into api/ + sched.py, read line by line | model-agnostic and carries hard-won fixes (lazy auto tools, VIP rule, Responses round-trip, disconnect cancel); scheduler gains mixed steps |
+| kvpool.py | adapt | keep tree, chain-hash keys, disk format, crc, LRU, writer thread, `snap_next`; new payload (NVFP4 global pages, window snapshots), extents, end-of-generation states |
+| engine.py | rewrite, keeping the Request step API, park/restore, OOM/VRAM-pressure paths, warm-up | model and state are new; mixed steps are new |
+| model.py, ref.py, vision_pre.py | new | Glimmer math |
+| chat.py, encoding_qwen4.py | new; keep EncCache and the incremental-parser property test | channel + atem format |
+| grammar.py | keep Json, mask_rows, lazy auto, compile cache; rewrite tool grammar | recipient headers + atem XML |
+| spec.py | adapt | Gate, Width, Lookup/Copy, exact accept, Gumbel are model-agnostic; the cost model changes (flat verify) |
+| dflash2.py | adapt the torch reference; drafter kernels rewritten in CUDA C++ | same DFlash2 family (grouped conv, candidate selector); new dims, taps 1/13/25/37/49, block 16, non-causal block, NVFP4 weights, raw-embedding input |
+| kernels/sample.py | logic only, rewritten in CUDA C++ | sampler semantics with the 23-bit fix; no Triton code carries over |
+| kernels moe/deltanet/qsa/hc/ple/fp8 | not used | other architecture |
+| tests: api, sched, batch_sched, grammar, chat property, kvpool, outbox, slow_log, warm_kernels | adapt | fake-engine suites barely change; compile_sm120 becomes the nvcc/ptxas build gate |
+| deploy: Dockerfile, try.sh (auto-rollback), canary.sh, window.sh, cutover.sh | adapt | Dockerfile adds the CUDA 13.2 toolkit (nvcc), the CUTLASS submodule and the AOT extension build |
+| gate scripts (image/queue/restore, turns, colddisk) | adapt | add video, native Anthropic, agent-style restore |
+
+**Lessons the code must keep** (from inkgine/qwengine):
+1. Cache keys include the weights hash, the edit hash and FORMAT (2026-11-07: a cache file from other weights was
+   served).
+2. The 2026-11-28 snapshot rule: a snapshot position advances even when its write is skipped.
+3. Graph captures use `capture_error_mode='thread_local'`; the disk writer makes no CUDA calls; a failed capture falls
+   back to eager, never a 500.
+4. Parked states are released under VRAM pressure, with an OOM restart path behind that.
+5. A VIP never pauses running prefill or decode; only same-priority short-first pauses, between chunks.
+6. `tool_choice: auto` is constrained lazily; a malformed call becomes text, never an empty call; reasoning is never
+   banned when tools are present.
+7. Pinned memory is exact-size `cudaHostAlloc`.
+8. The device sampler's uniform must never round to 1.0 (23 bits). 2026-12: it emitted random tokens on ~1.5% of
+   sampled steps.
+9. Batched kernels offset every per-sequence buffer, and batched == alone is a standing test (2026-12-05: cross-request
+   garbage).
+10. Compile and capture every kernel variant at startup; a lazy JIT mid-serving stalls every stream (2026-12-10).
+11. Learned cost models skip capture-time samples and cap any one sample's influence (2026-12-10: the spec-gate
+    lottery).
+12. Restore tests use a fresh cache dir and agent-style chats (single-message prompts are not kept, by design).
+13. No CPU suites during GPU windows.
+14. Free-VRAM checks count the allocator's cached-but-unused memory.
+15. Edit tensors may be strided views: make them contiguous, and give the edit path its own kernel test.
+16. Log the matched prefix length per request: client-side prompt rewrites (plugins that edit the system prompt) look
+    like cache bugs otherwise.
+
+## 13. Roadmap (CPU first; every GPU window takes prod down and is approved by the user on its own)
+Window A is the first time any CUDA code executes, so every kernel (including the drafter, sampler and ViT kernels)
+is finished and CPU-checked through its reference before A, and all kernel tests run there at once. Phases 3 and 4 are
+both done on CPU before window B, so concurrency, cache and speculation share one window.
+
+| # | phase | exit check |
+|---|---|---|
+| 0 | reference: `ref.py`, transformers + 1.5-delta check, BF16 streamed oracle file, edit checks (a)–(c), template/tokenizer/processor parity | §10 levels 0–3c pass; drift numbers reported; the three level-2 choices made |
+| 1 | plumbing: api/openai + api/anthropic (every row of §11 has a test), chat render/parse, grammar, engine-side tool_search, sched with mixed steps, kvpool, FakeEngine suites | all CPU suites green; jinja parity corpus exact |
+| 2 | all CUDA kernels (§6 #1–12) + `kref.py` references + the extension build; engine torch path from the references; DFlash-2 reference and offline acceptance from CPU-recorded taps | build gate clean; CPU engine passes the KL gate; spec targets in §9 re-set |
+| 3 | paged pool, batched decode graphs, park/restore, window snapshots, end-of-generation states, disk extents, priority, preemption, batched spec + copy hybrid | CPU: warm == cold bit-exact, restore and scheduler suites, greedy spec == plain on the torch path |
+| **A** | GPU window, ~75 min: build smoke, full kernel matrix + sanitizer, graph/PDL capture check, engine vs ref KL, decode/prefill baselines and peak rates, tile sweeps, 256k needle ×2, VRAM with the 2M pool, synthetic-KV decode at 1M | §10.4 passes; first numbers vs §9; ≥ 1.5 GiB free |
+| **B** | GPU window, ~90 min: concurrency (8 streams, batched == alone), GPU/disk restores at 60k and 250k, agent-turn timings, spec speed and identity (B = 1..8), long-context spec, gate image + video + json + queue, priority, one 1M prefill + 2 shared-prefix needles, 30-min mixed soak | all pass; within 15% of §9 targets; 0 errors |
+| **C** | release gate on the canary build (~45 min): max image → json_schema → ~178k prompt with 6 × 20k queued, 0 restarts; 5-min video; agent turns restored from SSD; VIP while busy; both API families through the gateway | all pass, then **the user says go**, then cutover.sh (auto-rollback to qwengine) |
+
+**Windows: 3 planned (A ~75, B ~90, C ~45 min; ~3.5 h of downtime in total), plus one reserve re-run of A (≤ 45 min)**
+budgeted because A is the first execution of new CUDA code. Each window runs one script (`window.sh <phase>`): stop
+at the first failure, failsafe timer back to qwengine. Fixes happen offline. No CPU suites run during a window.
+
+## 14. Decisions (answered by the user, 2026-12-18)
+1. **Kernels all CUDA C++, no Triton; Python host.** The faster option; build time doesn't matter as long as parity
+   holds (§3.1, §10.4).
+2. **Cold 1M prefill (~10–16 min) is accepted for now**, to be fixed later (§9 known regressions).
+3. **No engine-injected date.** The template adds "Current date" only when a date is available (lines 196–198); the
+   engine never supplies one. The caller's system prompt carries the date, as with the OpenAI/Anthropic APIs; a caller
+   may pass `current_date` via `chat_template_kwargs`. The jinja parity corpus renders with `strftime_now` undefined.
+4. **Default effort: xhigh** (Meta's default).
+5. **tool_search runs in the engine** (Anthropic `tool_search_tool_bm25`/`_regex`, Responses `tool_search`): the
+   search runs over the request's own deferred tools, the result is rendered as the tool output, and generation
+   resumes in the same request (reported to the client as the server-tool call + result blocks / items).
+6. **`/v1/messages` is served natively by musegine**; the gateway passes it through (no Responses bridge).
+7. Earlier: the edit runs at runtime as a fused output-side projection over Meta's NVFP4 weights, never baked (§3.4).
+8. **Thinking off → effort low, reasoning shown.** `reasoning_effort: none`/`minimal` and Anthropic
+   `thinking: disabled` map to effort low; the reasoning is returned like any other request's, not hidden. No grammar
+   ban on the reasoning channel.
+9. **OpenAI client-executed built-ins** (apply_patch, shell / local shell, computer) are supported as functions with
+   their published schemas, returned as their native item types.
+10. **Cutover cleanup:** qwengine's weights (47 GB) and prefix cache are deleted at cutover; musegine's prefix cache is
+    capped at **512 GB** with a 30 GB free floor.
+
+## 15. Open questions
+None right now.
