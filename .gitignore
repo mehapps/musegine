@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+logs/
+# oracle outputs: large tensors stay local; small json reports are tracked
+data/*.pt
+.hypothesis/
+third_party_ref/

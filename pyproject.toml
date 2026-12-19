@@ -1,0 +1,40 @@
+[project]
+name = "musegine"
+version = "0.0.0"
+description = "Inference engine for Muse Glimmer 1.5 30B"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "torch==2.15.0",
+    "numpy>=2.1",
+    "safetensors>=0.5",
+    "tokenizers>=0.22",
+    "jinja2>=3.1",
+    "pillow>=11",
+    "torchvision==0.29.2",  # media.py: LANCZOS resize as transformers' processor does it (CPU, >= 0.27)
+]
+
+[project.optional-dependencies]
+# oracle-only: transformers' muse_glimmer modules at a pinned commit (level 1)
+oracle = [
+    "transformers @ git+https://github.com/huggingface/transformers@35e0f8a5a404fb634a5b3f6b4e69274f11b28f6a",
+    "huggingface_hub[hf_xet]>=1.0",
+]
+
+[dependency-groups]
+# hypothesis: the chat parser property test (tests/test_level0_chat.py)
+dev = [
+    "hypothesis==6.140.0",
+    "pytest==9.2.0",
+]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+torchvision = { index = "pytorch-cpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
