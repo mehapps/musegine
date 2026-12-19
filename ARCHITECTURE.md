@@ -279,6 +279,12 @@ spilled. That keeps SSD writes to one 124 MB state per chat per eviction rather 
 - Restore from the GPU park: refcount the pages + a 124 MB device copy (~0.1 ms). From disk: read pages + snapshot,
   ~2 GB for a 512k chat, at ~1 GB/s cold (840–1000 MB/s measured on this SSD in Nov) or page-cache speed warm. The
   GPU keeps serving other requests during the read.
+- (phase 1, as built in kvpool.py) An extent is a run of ≤ 16 consecutive pages inside one 16-page group of depth
+  (a chat's tail, or pages spilled after part of their group, give shorter runs), named by its last page's chain key;
+  it carries the pages' token keys (8 B/token: a full extent is 15.37 MB on disk). SSD states never carry logits, so a
+  prompt-end state restored from SSD makes the engine recompute position S − 1 (its sliding queries need only keys
+  [S − 2048, S − 1], all in the window). cache_control hints below `MG_SNAP_MIN` are ignored. Reader threads, like the
+  writer, make no CUDA calls and never free a host buffer (the main thread does).
 
 **Media and the cache.** Pad positions are keyed by media-bytes hash + index, as in qwengine. A restore covering all
 of a media item's pads skips decode and the ViT. A video's token layout (frame count, pair grid, stamps) depends only
@@ -291,8 +297,15 @@ date (decision 14.3); a caller that passes `current_date` and changes it daily g
 
 ## 6. Engine layers and kernels
 ```
+server.py         one Starlette app for both families (phase 1: Starlette over FastAPI, measured on uvicorn:
+                  478 vs 521 µs per small POST, SSE 12-13 µs per chunk on both)
 api/openai.py     chat/completions, completions, responses (+ input_tokens), SSE      (ported from qwengine server.py)
 api/anthropic.py  /v1/messages, /v1/messages/count_tokens, SSE events                 (new)
+api/common.py     Gen (API-neutral request), prompt build (render, media expansion,    (phase 1)
+                  snapshot hints), sampling, submit; api/toolsearch.py: engine-run search
+engine_api.py     the engine contract: Request (feed: parser, grammar, stops, logprobs, (phase 1)
+                  calls, search injection), Engine step API, PrefixCache view of kvpool
+fake_engine.py    FakeEngine: scripted tokens, pages, parks, disk restores, for the CPU suites (phase 1)
 sched.py          priority queue, admission by pool pages, mixed-step budget,          (ported: qwengine Scheduler)
                   short-first between chunks, NoRoom requeue, preemption
 engine.py         Request steps: start / step / preempt / finish, park/restore,        (rewritten around the new model)
@@ -481,7 +494,7 @@ fields are accepted because clients send them by default, and are documented her
 | stops: OpenAI `stop`, Anthropic `stop_sequences` | supported; matched on answer text (not reasoning or tool arguments), held-back tail |
 | effort: `reasoning_effort`, Responses `reasoning.effort`, Anthropic `output_config.effort`, `chat_template_kwargs` | none/minimal → low, low, medium, high, xhigh/max → xhigh; default xhigh (decision 14.4). The model has no "off" |
 | structured output: `response_format` / `text.format` / `output_config.format` (json_schema, json_object) | supported: xgrammar on the `to=user` body, reasoning free; plus the template's schema line |
-| tools: function/custom tools, strict, tool_choice auto/none/required(any)/named/allowed_tools, parallel off | supported. Grammar on the recipient header and the atem body; auto is lazy (lesson 6). "Parallel off" = `<\|eot\|>` forced after the first tool message |
+| tools: function/custom tools, strict, tool_choice auto/none/required(any)/named/allowed_tools, parallel off | supported. Grammar on the recipient header and the atem body; auto is lazy (lesson 6). "Parallel off" = `<\|eot\|>` forced after the first tool message. Phase 1: with tools the header is always constrained (only declared tools, `self` while the thinking budget lasts); `none` and allowed_tools render every tool (same prompt prefix) and restrict what the header may name; parameters any order (each once, required enforced) up to 4, any order/count above |
 | namespaces, `defer_loading`, client-side tool search | supported natively by the template |
 | media: images (data:, http(s)), video (`video_url`, `video`, `input_video`: data:, http(s)), PDF/text documents | images, video: supported. PDF → per-page text plus page images (≤ 1,024 tokens each, ≤ 100 pages) |
 | extras today: `priority`, `spec: false`, `prediction` (copy drafts), `timings`, `cached_tokens`, `system_fingerprint`, `service_tier` echo | supported (port) |
@@ -527,7 +540,7 @@ send them, so they are accepted):
     `<|eom|>` at the budget.
   - adaptive: effort from output_config.
   - between_tools: treated as adaptive (no trained equivalent).
-  - disabled: effort low and no thinking blocks returned (open question 1).
+  - disabled: effort low, thinking blocks returned as for any request (decision 14.8; phase 1 follows 14.8).
   - display summarized/omitted: omitted is returned as redacted, with the signature.
 - tool_choice auto / any / tool / none + disable_parallel_tool_use: supported.
 - tools: custom tools (input_schema, description, strict, defer_loading, input_examples appended to the description,
@@ -540,9 +553,13 @@ send them, so they are accepted):
     text with source and title), thinking/redacted_thinking (our signatures round-trip the exact reasoning; foreign
     ones are dropped), tool_use, tool_result (text/image/document/search_result content, is_error), tool_reference
     (loads a deferred tool), image `transformations.oversized_image` (downsize is what the processor does anyway).
-  - 400: file sources (no Files API); server_tool_use and the *_tool_result blocks of server tools; container_upload.
+  - 400: file sources (no Files API); server_tool_use and the *_tool_result blocks of server tools other than our
+    tool search (phase 1: its server_tool_use / tool_search_tool_result blocks come back in the history and re-render
+    as the tool_search call + output the model saw); container_upload.
   - citations: accepted, none returned (no trained citation format).
-- cache_control (top level and per block, ttl): used as snapshot hints (§5), no other effect.
+- cache_control (top level and per block, ttl): used as snapshot hints (§5), no other effect. (Phase 1: a hint is
+  the end of the message holding the block; on tools or system it is the end of the system message. Overload / OOM
+  answers 529 overloaded_error, Anthropic's code.)
 - No effect: metadata.user_id, service_tier, speed, inference_geo. diagnostics.previous_message_id: no effect at first,
   later cache_miss_reason from our match length. container → 400.
 - count_tokens: same rendering; image sizes from headers, video layout from a probe.

@@ -11,6 +11,11 @@ dependencies = [
     "jinja2>=3.1",
     "pillow>=11",
     "torchvision==0.29.2",  # media.py: LANCZOS resize as transformers' processor does it (CPU, >= 0.27)
+    # phase 1 serving: grammar masks, HTTP (Starlette over FastAPI: measured, ARCHITECTURE §6), PDF documents
+    "xgrammar==0.2.9",
+    "starlette==1.10.0",
+    "uvicorn==0.54.0",
+    "pypdfium2==5.15.2",
 ]
 
 [project.optional-dependencies]
@@ -25,6 +30,7 @@ oracle = [
 dev = [
     "hypothesis==6.140.0",
     "pytest==9.2.0",
+    "httpx==0.28.1",  # starlette TestClient (tests/test_phase1_api_*.py)
 ]
 
 [tool.uv.sources]
