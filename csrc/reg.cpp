@@ -29,7 +29,8 @@ TORCH_LIBRARY(musegine, m) {
   m.def("attention(Tensor q, Tensor? gate, Tensor(a!) out, Tensor? pos, Tensor? row_slot, Tensor cta, int nkv, "
         "float scale, int window, int G, int kind, Tensor? pk, Tensor? pks, Tensor? pv, Tensor? pvs, Tensor? tbl, "
         "int glayer, Tensor? ring, int layer, Tensor? k_scr, Tensor? v_scr, Tensor? kg, Tensor? vg, Tensor? idx, "
-        "Tensor(b!)? part_o, Tensor(c!)? part_ml, Tensor? row_cta) -> ()", &mg::attention);
+        "Tensor(b!)? part_o, Tensor(c!)? part_ml, Tensor? row_cta, Tensor(d!)? row_ws, int coop2_from) -> ()",
+        &mg::attention);
   m.def("sample(Tensor(a!) logits, Tensor temp, Tensor top_p, Tensor top_k, Tensor min_p, Tensor rep, Tensor freq, "
         "Tensor pres, Tensor seed, Tensor step, Tensor? bias, Tensor? counts, Tensor? seen, Tensor? bits, "
         "Tensor? ban, Tensor? lp_k, Tensor(b!) token, Tensor(c!)? thr, Tensor(d!)? lp_tok, Tensor(e!)? lp_ids, "

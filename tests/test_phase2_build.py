@@ -161,3 +161,75 @@ def test_extension_imports_without_cuda():
     code = 'import musegine_ext as m; print(m.available())'
     r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, env=env, cwd=ROOT)
     assert r.returncode == 0 and r.stdout.strip() == 'False', r.stderr
+
+
+# ------------------------------------------------------------------------------- window A fixes (the matrix's checks)
+def _np_rowsum(x):
+    """R256 in numpy fp32 (glue.cuh / vit.cuh: thread j's sequential partial, then tree256 / tree32)."""
+    n = x.shape[-1]
+    L = 256 if n % 256 == 0 else 32
+    p = x.reshape(*x.shape[:-1], n // L, L)
+    a = p[..., 0, :].copy()
+    for i in range(1, n // L):
+        a = a + p[..., i, :]
+    while a.shape[-1] > 1:
+        a = a[..., : a.shape[-1] // 2] + a[..., a.shape[-1] // 2 :]
+    return a[..., 0]
+
+
+def _np_rms_r(x, eps):  # common.cuh rms_r: __fdiv_rn(1, __fsqrt_rn(__fdiv_rn(sum, n) + eps))
+    f = np.float32
+    return f(1) / np.sqrt(_np_rowsum(x * x) / f(x.shape[-1]) + f(eps))
+
+
+def test_norm_kernels_arithmetic_matches_contract():
+    """The row-norm kernels' fp32 arithmetic (embed_rows, prenorm_quant's h / gs, post_edit_residual, qkvg k, ViT
+    layer_norm), modelled op for op in numpy (IEEE sqrt, like __fsqrt_rn), equals kref under its contract's IEEE sqrt
+    bit for bit. Window A: torch's CPU fp32 sqrt is not correctly rounded, so kref computes it in double (kref.sqrt);
+    this model reproduced the window's mismatch counts against the old kref exactly."""
+    from tests import gpu_kernels as G
+
+    f = np.float32
+    g = torch.Generator().manual_seed(5)
+    T, H = 12, 6656
+    x, y = torch.randn(T, H, generator=g), torch.randn(T, H, generator=g) * 3
+    v = torch.randn(H, generator=g)
+    v = v / v.norm()
+    gain = 1 + 0.1 * torch.randn(H, generator=g)
+    codes, sc = G.rand_nvfp4(g, T, H, 0x40)
+    emb = kref.embed_rows(codes, sc, 0.37, 1e-5)
+    _, _, gs = kref.prenorm_quant(x, gain, 1e-5)
+    parts = kref.edit_partials(y, v)
+    x2, z = kref.post_edit_residual(x.clone(), y, parts, v, 1.0, gain, 1e-8)
+    ln = kref.layer_norm(x[:, :1536], gain[:1536], v[:1536])
+    k = kref.qkvg_epilogue(x[:, :768], 1, 2, 128, 3.87, 1e-5)[1]
+    xn, yn, vn, gn = x.numpy(), y.numpy(), v.numpy(), gain.numpy()
+    e = kref.nvfp4_dequant(codes, sc).numpy() * f(0.37)
+    assert np.array_equal(e * _np_rms_r(e, 1e-5)[:, None], emb.numpy())
+    h = (xn * _np_rms_r(xn, 1e-5)[:, None]) * gn
+    assert np.array_equal(f(2688) / np.abs(h).max(-1), gs.numpy())
+    p = parts.numpy()
+    c = p[:, 0].copy()
+    for j in range(1, p.shape[1]):
+        c = c + p[:, j]
+    y2 = yn - (f(1.0) * c)[:, None] * vn
+    zn = (y2 * _np_rms_r(y2, 1e-8)[:, None]) * gn
+    assert np.array_equal(zn, z.numpy()) and np.array_equal(xn + zn, x2.numpy())
+    xl = xn[:, :1536]
+    xc = xl - (_np_rowsum(xl) / f(1536))[:, None]
+    r = f(1) / np.sqrt(_np_rowsum(xc * xc) / f(1536) + f(1e-5))
+    assert np.array_equal((xc * r[:, None]) * gn[:1536] + vn[:1536], ln.numpy())
+    kk = xn[:, 128:384].reshape(T, 2, 128)  # acc columns: q 128 | k 256 | v 256 | gate 128
+    assert np.array_equal(kk * _np_rms_r(kk, 1e-5)[..., None], k.numpy())
+
+
+def test_matrix_checks_compare_e4m3_as_bytes_and_ties_by_lowest_id():
+    from tests import gpu_kernels as G
+
+    sc = torch.tensor([0x38, 0x3C, 0x41, 0x00], dtype=torch.uint8)  # e4m3 1.0, 1.5, 2.25, 0
+    assert G.exact('scales', sc, sc.view(torch.float8_e4m3fn))[1]
+    assert not G.exact('scales', sc, (sc + 1).view(torch.float8_e4m3fn))[1]
+    x = torch.tensor([1.0, 5.0, 3.0, 5.0, 5.0, -2.0, 3.0])
+    assert kref.top_ids(x, 5).tolist() == [1, 3, 4, 2, 6]
+    assert kref.selector_top(x[None], 5)[0].tolist() == [[5.0, 5.0, 5.0, 3.0, 3.0]]
+    assert [i for i, _ in kref.logprobs(x, 0, 3)[1]] == [1, 3, 4]

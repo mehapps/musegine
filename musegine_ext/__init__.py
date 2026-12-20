@@ -25,10 +25,11 @@ ops = torch.ops.musegine
 EPI_PLAIN, EPI_SWIGLU, EPI_SOFTCAP, EPI_BIAS = 0, 1, 2, 3
 VE_F32, VE_RESID, VE_GELU_BF16 = 0, 1, 2
 GEMM_AUTO, GEMM_DECODE, GEMM_CUDA_CORE, GEMM_PREFILL = 0, 1, 2, 3
+GEMM_PF_DEEP = 128  # perf round 2 variant bit: deep L2 prefetch (MG_L2_PF_DEEP_MB)
 REPACK_W4A4, REPACK_W4A4_SCALES, REPACK_W4A16, REPACK_W4A16_SCALES = 0, 1, 2, 3
 ROWS_PLAIN, ROWS_SWIGLU = 0, 1
 ATTN_GLOBAL, ATTN_SLIDING, ATTN_VIT, ATTN_DRAFTER = 0, 1, 2, 3
-G_GLOBAL, G_SLIDING, G_VIT = 32, 1, 1  # splits per attention group (csrc/index.h)
+G_GLOBAL, G_SLIDING, G_VIT = 8, 1, 1  # splits per attention group (csrc/index.h)
 LP_MAX = 20
 
 

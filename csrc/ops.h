@@ -22,6 +22,19 @@ inline bool pdl_enabled() {
   return on;
 }
 
+// perf round 1 rollback switches: read at every launch (not cached), so a micro-bench can flip them between calls in
+// one process; a CUDA graph keeps the variant it captured. MG_GLUE_V1=1 old glue kernels, MG_ATTN_COOP=0 old decode
+// attention, MG_L2_PF_MB=0 no GEMM L2 prefetch, MG_PDL_EARLY=0 late launch_dependents in glue / attention.
+// perf round 2: MG_ATTN_PREFILL_V2=0 old direct-mode attention, MG_ATTN_COOP=1 round 1 coop decode attention,
+// MG_L2_PF_DEEP_MB (0: the GEMM_PF_DEEP variant bit falls back to MG_L2_PF_MB), MG_PDL_EARLY=2 the coop attention /
+// combine release their dependents before their PDL wait instead of after it (1). perf round 3: MG_PDL_EARLY and
+// MG_L2_PF_DEEP_MB defaults back to round 1 (1, 0: measured no gain); MG_ATTN_COOP=3 (default) coop / coop2 per row
+// by the op's coop2_from, 2 coop2 only, 1 coop only.
+inline int env_int(const char* name, int def) {
+  const char* e = std::getenv(name);
+  return e && *e ? std::atoi(e) : def;
+}
+
 template <typename... KArgs, typename... Args>
 void launch(void (*kern)(KArgs...), dim3 grid, dim3 block, size_t smem, Args&&... args) {
   if (grid.x == 0 || grid.y == 0 || grid.z == 0) return;
@@ -44,6 +57,17 @@ void launch(void (*kern)(KArgs...), dim3 grid, dim3 block, size_t smem, Args&&..
     static const bool once_ = [] {                                                                              \
       C10_CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<const void*>(kern),                                   \
                                           cudaFuncAttributeMaxDynamicSharedMemorySize, (bytes)));               \
+      return true;                                                                                              \
+    }();                                                                                                        \
+    (void)once_;                                                                                                \
+  } while (0)
+
+// perf round 2: ask for the largest shared-memory carveout (kernels sized for two CTAs per SM)
+#define MG_PREFER_SMEM(kern)                                                                                    \
+  do {                                                                                                          \
+    static const bool once_ = [] {                                                                              \
+      C10_CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<const void*>(kern),                                   \
+                                          cudaFuncAttributePreferredSharedMemoryCarveout, 100));                \
       return true;                                                                                              \
     }();                                                                                                        \
     (void)once_;                                                                                                \
@@ -91,7 +115,8 @@ void attention(const Tensor& q, const OptT& gate, const Tensor& out, const OptT&
                const Tensor& cta, int64_t nkv, double scale, int64_t window, int64_t G, int64_t kind,
                const OptT& pk, const OptT& pks, const OptT& pv, const OptT& pvs, const OptT& tbl, int64_t glayer,
                const OptT& ring, int64_t layer, const OptT& k_scr, const OptT& v_scr, const OptT& kg,
-               const OptT& vg, const OptT& idx, const OptT& part_o, const OptT& part_ml, const OptT& row_cta);
+               const OptT& vg, const OptT& idx, const OptT& part_o, const OptT& part_ml, const OptT& row_cta,
+               const OptT& row_ws, int64_t coop2_from);
 
 void sample(const Tensor& logits, const Tensor& temp, const Tensor& top_p, const Tensor& top_k, const Tensor& min_p,
             const Tensor& rep, const Tensor& freq, const Tensor& pres, const Tensor& seed, const Tensor& step,

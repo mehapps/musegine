@@ -14,12 +14,25 @@ constexpr int w4a16_prefill_smem(int rt, int warps, int stages) {
 }
 // K and V sub-chunk (64 keys x 256 B each) + the group state (+ the row state in direct mode), 4 warps x 16 rows
 constexpr int attn_smem(int d, bool direct) { return 2 * 64 * 256 + (direct ? 2 : 1) * 4 * 16 * (d + 2) * 4; }
+// perf round 2: prefill attention on 8 warps (attn.cuh PfSmem): K | V sub-chunk + 8 group states (row states in
+// global); cooperative decode attention v2 (Coop2Smem): 3 raw NVFP4 stages + one bf16 K-or-V buffer + p + row max +
+// page-table slice, <= half the SM's 100 KB (two CTAs per SM, each with its 1 KB reserve)
+constexpr int attn_prefill_smem() { return 2 * 64 * 256 + 8 * 16 * (128 + 2) * 4; }
+constexpr int attn_coop2_smem() { return 3 * (2 * 64 * 64 + 2 * 64 * 8) + 64 * 256 + 16 * 72 * 4 + 4 * 16 * 4 + 64 * 4; }
 constexpr int vit_gemm_smem() { return 3 * 128 * 80 * 2; }
+// perf round 1 coop decode attention (attn.cuh CoopSmem): ring 3 bf16 K | V stages; pages 4 raw NVFP4 stages + one
+// bf16 K | V buffer + the page-table slice; + the per-warp row max
+constexpr int attn_coop_smem(bool pages) {
+  return pages ? 4 * (2 * 64 * 64 + 2 * 64 * 8) + 2 * 64 * 256 + 4 * 16 * 4 + 64 * 4 : 3 * 2 * 64 * 256 + 4 * 16 * 4;
+}
 
 static_assert(w4a4_prefill_smem(2, 8, 4) <= SMEM_LIMIT, "w4a4 prefill smem");
 static_assert(w4a16_prefill_smem(1, 8, 3) <= SMEM_LIMIT, "w4a16 prefill smem");
 static_assert(attn_smem(128, true) <= SMEM_LIMIT, "attention smem");
 static_assert(attn_smem(96, true) <= SMEM_LIMIT, "attention smem");
 static_assert(vit_gemm_smem() <= SMEM_LIMIT, "vit gemm smem");
+static_assert(attn_prefill_smem() <= SMEM_LIMIT, "prefill attention smem");
+static_assert(2 * (attn_coop2_smem() + 1024) <= 102400, "coop2 attention: two CTAs per SM");
+static_assert(attn_coop_smem(true) <= SMEM_LIMIT && attn_coop_smem(false) <= SMEM_LIMIT, "coop attention smem");
 
 }  // namespace mg

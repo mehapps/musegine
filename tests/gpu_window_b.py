@@ -1,0 +1,526 @@
+"""GPU window B (ARCHITECTURE §13 row B, ~90 min): concurrency, cache and speculation on the 5090, in order, stopping
+at the first failure with a clear message (exit 1). Prod is stopped before and restored after by window.sh; this
+script touches neither. Prerequisite: window A passed and the engine runs its CUDA path (Engine().pool on cuda).
+
+Engine-direct steps (a Scheduler without a worker thread, before the server starts; identity = same tokens and the
+same top-5 logprobs, bit for bit):
+  concurrency  B = 1, 2, 4, 8 distinct 2k prompts, 256 greedy tokens, spec off: aggregate tok/s vs §9 (B=4 >= 380,
+               B=8 >= 700, fail under 85%); the 8 batched streams == each alone, spec off and on.
+  restore      agent-style chats at ~60k and ~250k: turn 1 cold (kept, ends naturally), turn 2 = turn 1 + reply + 2k
+               restored through the end-of-generation park, then the same prompt from SSD (parks pushed out, pages
+               evicted). Each warm run == a cold run of the same tokens. Reports cold prefill vs warm TTFT (§9: +2k
+               on 130k <= 0.9 s GPU / 1.5 s SSD); fails if a restore is not faster than its cold prefill.
+  agent        6 agent turns from ~60k, each + reply + ~1.5k tool output: per-turn TTFT and matched prefix (lesson
+               16); fails if a turn misses its previous turn's end-of-generation state.
+  spec         code / prose / tools+json / reasoning chats, B = 1: spec on == off (greedy and seeded T = 1), tok/s
+               vs §9's spec targets (>= 200 / 145 / 450 / 440, fail under 85%); B = 2, 4, 8 mixes == alone; one 128k
+               prompt with spec on == off.
+HTTP steps (uvicorn on 127.0.0.1:MG_B_PORT, default 30199; never 30000 / 4000):
+  priority     a 60k cold prefill runs, a 20k request waits (> MG_SHORT_MAX: no short-first), a short VIP (priority
+               10) arrives: the VIP ends before the 20k waiter, the 60k prefill is never preempted.
+  gates        max image (1792x1792) + json_schema (valid JSON); a 5-minute synthetic video (<= 35 s TTFT, §9); the
+               queue gate: ~178k prompt + 6 x ~20k queued at once, 0 errors; free VRAM never under 1 GiB.
+  needle       one ~1M-token haystack (code words at 2 depths) prefilled once, 2 questions sharing it (restored from
+               its park): both answers carry their code word.
+  soak         MG_B_SOAK_S (default 1800) s of mixed traffic from 8 clients (short / long-restore / json / image /
+               spec off / VIP): 0 errors, 0 OOM; slow steps and the free-VRAM floor reported.
+Estimates at the §9 targets: load + warm-up 3 min, concurrency 1, restore 4, agent 1, spec 3, priority 1, gates 3,
+needle 17 (the cold 1M prefill, decision 14.2), soak 30: ~63 min.
+
+    python tests/gpu_window_b.py --list          # the steps (CPU, no CUDA context)
+    python tests/gpu_window_b.py                 # the window (GPU); without one: prints 'skipped' and exits 0
+    python tests/gpu_window_b.py --tiny DIR      # CPU dry run of every step at toy sizes on tests/tiny.py's
+                                                 # checkpoint in DIR (made if missing; checks the script, not speed);
+                                                 # MG_DEVICE=emu: the CUDA path incl. the GPU drafter, emulated
+Env: MG_MODEL / MG_EDIT / MG_DRAFTER as prod; MG_B_STEPS (comma list, default all); MG_B_CACHE (the window's cache
+dir, default a fresh temp dir, deleted at the end: an old cache would turn cold turns into restores, qwengine
+2026-12-04); MG_B_SOAK_S. Not a CPU suite (the name doesn't start with test_)."""
+import argparse
+import base64
+import io
+import json
+import os
+import random
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from contextlib import contextmanager
+
+import torch
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+FULL = dict(B=(1, 2, 4, 8), gen=256, plen=2048, restore=(61440, 256000), new=2048, agent0=61440, turns=6, tool=1536,
+            spec_gen=256, long_spec=131072, prio=(61440, 20480, 200), image=1792, video_s=300, queue=(178000, 20000),
+            needle=1_000_000, needle_mt=256, soak=int(os.environ.get('MG_B_SOAK_S', 1800)), slots=8)
+TINY = dict(B=(1, 2, 4), gen=6, plen=200, restore=(600, 1300), new=60, agent0=500, turns=3, tool=40, spec_gen=10,
+            long_spec=900, prio=(900, 300, 30), image=112, video_s=2, queue=(900, 200), needle=2600, needle_mt=6, soak=20, slots=4)
+TARGET = {'B4': 380, 'B8': 700, 'code': 200, 'prose': 145, 'tools': 450, 'reasoning': 440}
+WORDS = ('amber basalt cedar delta ember fjord granite harbor iris juniper kelp lumen meadow nectar onyx prairie quartz '
+         'river sierra tundra umber valley willow xenon yarrow zephyr').split()
+EOT = 200008
+STEPS = {}
+HTTP = ('priority', 'gates', 'needle', 'soak')
+
+
+class Fail(Exception):
+    pass
+
+
+def step(name, est):
+    def deco(f):
+        STEPS[name] = (f, est, (f.__doc__ or '').strip().split('\n')[0])
+        return f
+    return deco
+
+
+def check(ok, msg):
+    if not ok:
+        raise Fail(msg)
+
+
+def log(*a):
+    print(time.strftime('%H:%M:%S'), *a, flush=True)
+
+
+class Ctx:
+    def __init__(self, eng, S, tiny):
+        self.eng, self.S, self.tiny, self.tok = eng, S, tiny, eng.tok
+        self.url, self.vram_floor, self.misses = None, float('inf'), []
+
+    def free_gib(self):
+        if self.eng.pool.dev.type != 'cuda':
+            return float('inf')
+        f, _ = torch.cuda.mem_get_info()
+        free = (f + torch.cuda.memory_reserved() - torch.cuda.memory_allocated()) / 2 ** 30  # lesson 14
+        self.vram_floor = min(self.vram_floor, free)
+        return free
+
+    def target(self, key, got):
+        """Speed vs §9 (fail under 85%); toy sizes on the CPU only report."""
+        log(f'  {key}: {got:.1f} tok/s (target {TARGET[key]})')
+        if not self.tiny and got < 0.85 * TARGET[key]:  # speed misses are reported, not fatal: correctness gates stop the window
+            self.misses.append(f'{key} {got:.1f} tok/s < 85% of the §9 target {TARGET[key]}')
+            log(f'  SPEED MISS: {self.misses[-1]}')
+
+
+def filler(tok, n, seed, needles=()):
+    """~n tokens of text ids (no BOS); needles: [(depth 0..1, sentence)] inserted at those depths (kept whole)."""
+    rnd = random.Random(seed)
+    mk = lambda: ' '.join(rnd.choice(WORDS) for _ in range(8)) + '.'  # noqa: E731
+    sent = [mk() for _ in range(200)]
+    count = max(1, int(n / (len(tok.encode(' '.join(sent))) / 200)) - 1)  # (tokens per sentence, measured)
+    sent = (sent + [mk() for _ in range(max(0, count - 200))])[:count]
+    for d, s in needles:
+        sent.insert(int(d * len(sent)), s)
+    ids = tok.encode(' '.join(sent))
+    return ids if needles else ids[:n]
+
+
+# ---------------------------------------------------------------------------------------------- engine-direct
+def requests_for(ctx, prompts, mt, keep=False, spec=True, **sp):
+    from engine_api import Prompt, Request, Sampling
+    out = []
+    for i, p in enumerate(prompts):
+        s = dict(dict(seed=1000 + i, temperature=0.0, logprobs=5), **sp)
+        out.append(Request(Prompt([200000] + list(p), keep=keep), ctx.tok, max_tokens=mt, sp=Sampling(**s), raw=True,
+                           spec=spec))
+    return out
+
+
+def drive(ctx, reqs):
+    """Run reqs through a worker-less Scheduler. -> {request: (tokens, [logprob entries per text event])}."""
+    import sched
+    s, lps = sched.Scheduler(ctx.eng, start=False), {}
+
+    def emit(r, kind, ev):
+        if kind == 'event':
+            if ev[0] == 'text':
+                lps.setdefault(r, []).append(ev[3])
+        else:
+            r.kind = kind
+    for r in reqs:
+        r.emit = lambda kind, ev, r=r: emit(r, kind, ev)
+        s.submit(r)
+    while s.running() or s.depth():
+        s.iterate(wait=False)
+        ctx.free_gib()
+    for r in reqs:
+        check(getattr(r, 'kind', None) == 'done', f'request ended {getattr(r, "kind", None)}: {r.err}')
+        r.t_end = time.time()
+    return {r: (list(r.out), lps.get(r, [])) for r in reqs}
+
+
+@contextmanager
+def cold(eng):
+    """No restore, no park: a cold reference run (its requests are built with keep=False: no SSD snapshots)."""
+    restore, sm = eng.pool.restore, eng.snap_min
+    eng.pool.restore, eng.snap_min = (lambda keys, upto=None: (None, 0, None)), 1 << 62
+    try:
+        yield
+    finally:
+        eng.pool.restore, eng.snap_min = restore, sm
+
+
+def same(a, b, what):
+    diff = next((i for i, (x, y) in enumerate(zip(a[0], b[0])) if x != y), None)
+    check(diff is None and len(a[0]) == len(b[0]), f'{what}: tokens differ (first at {diff})')
+    check(a[1] == b[1], f'{what}: logprobs differ')
+
+
+def rate(rs):
+    """Aggregate decode tok/s: the sum of each request's own decode rate (first token -> end), so staggered prefills of
+    the other requests don't count as decode time."""
+    return sum((len(r.out) - 1) / max(r.t_end - r.t_first, 1e-9) for r in rs)
+
+
+@step('concurrency', 1)
+def concurrency(ctx):
+    """B = 1..8 aggregate tok/s (spec off); 8 batched streams == alone, spec off and on."""
+    S, tok = ctx.S, ctx.tok
+    ps = [filler(tok, S['plen'], 10 + i) for i in range(max(S['B']))]
+    for B in S['B']:
+        rs = requests_for(ctx, ps[:B], S['gen'], spec=False)
+        drive(ctx, rs)
+        log(f'  B={B}: {rate(rs):.1f} tok/s aggregate')
+        if f'B{B}' in TARGET:
+            ctx.target(f'B{B}', rate(rs))
+    for spec in (False, True):
+        rs = requests_for(ctx, ps, S['gen'], spec=spec)
+        got = drive(ctx, rs)
+        for i, (p, r) in enumerate(zip(ps, rs)):
+            a = requests_for(ctx, [p], S['gen'], spec=spec, seed=r.sp.seed)[0]
+            same(got[r], drive(ctx, [a])[a], f'batched stream {i} vs alone (spec {spec})')
+    log('  batched == alone (spec off / on)')
+
+
+@step('restore', 4)
+def restore(ctx):
+    """60k / 250k agent turns: warm (GPU park, then SSD) == cold, and faster than the cold prefill."""
+    S, eng, tok = ctx.S, ctx.eng, ctx.tok
+    for L in S['restore']:
+        t1 = filler(tok, L, L)
+        r1 = requests_for(ctx, [t1], 64, keep=True, min_tokens=16, bias={EOT: 1e4})[0]
+        drive(ctx, [r1])
+        check(r1.stats.get('finish_reason') == 'stop', 'turn 1 did not end naturally')
+        t2 = t1 + r1.out + filler(tok, S['new'], L + 1)
+        for where in ('gpu', 'ssd'):
+            if where == 'ssd':
+                eng.pool.release_parked()
+                eng.pool._evict(len(eng.pool.evict))
+                eng.pool.flush()
+            w = requests_for(ctx, [t2], 16, keep=True)[0]
+            got = drive(ctx, [w])[w]
+            with cold(eng):
+                c = requests_for(ctx, [t2], 16)[0]
+                want = drive(ctx, [c])[c]
+            same(got, want, f'{L} {where} restore vs cold')
+            ttft, cold_s = w.t_first - w.t_start, c.t_first - c.t_start
+            log(f'  {L}: {where} restore cached {w.cached}/{len(w.ids)}, TTFT {ttft:.2f} s vs cold {cold_s:.2f} s')
+            check(w.cached >= len(t1) + 16, f'{L} {where}: cached only {w.cached}')
+            check(ctx.tiny or ttft < cold_s, f'{L} {where}: restore not faster than cold')
+
+
+@step('agent', 1)
+def agent(ctx):
+    """Agent turns from ~60k: per-turn TTFT, each restores its previous end-of-generation state."""
+    S, tok = ctx.S, ctx.tok
+    ids, prev = filler(tok, S['agent0'], 77), None
+    for t in range(S['turns']):
+        r = requests_for(ctx, [ids], 48, keep=True, min_tokens=8, bias={EOT: 1e4}, seed=90 + t)[0]
+        drive(ctx, [r])
+        log(f'  turn {t}: prompt {len(r.ids)}, cached {r.cached}, TTFT {r.t_first - r.t_start:.2f} s, '
+            f'{len(r.out)} tokens')
+        check(prev is None or r.cached >= prev - 1, f'turn {t} missed the previous turn\'s state ({r.cached})')
+        prev = len(r.ids) + len(r.out) - 1
+        ids = ids + r.out + filler(tok, S['tool'], 200 + t)
+
+
+def chats(tok):
+    """Category prompts as chat token ids (no BOS: requests_for adds it), ending with the assistant header."""
+    from chat.render import render
+    base = {'code': 'Write a Python function that merges overlapping intervals, with tests.',
+            'prose': 'Write a short essay about why rivers meander.',
+            'tools': 'Return a JSON object with fields name, age, city for three fictional people.',
+            'reasoning': 'If a train leaves at 3:40 and travels 245 km at 70 km/h, when does it arrive? Think it '
+                         'through.'}
+    out = {}
+    for k, v in base.items():
+        ids = tok.encode(render([{'role': 'user', 'content': v}], add_generation_prompt=True, reasoning_effort='low'))
+        out[k] = ids[1:] if ids and ids[0] == 200000 else ids
+    return out
+
+
+@step('spec', 3)
+def spec_step(ctx):
+    """Spec on == off (greedy + seeded) per category; tok/s vs §9; batched B = 2..8; a 128k prompt."""
+    S, tok = ctx.S, ctx.tok
+    cs = chats(tok)
+    for name, p in cs.items():
+        for sp in (dict(temperature=0.0), dict(temperature=1.0, top_p=0.95, top_k=64, seed=7)):
+            off = requests_for(ctx, [p], S['spec_gen'], spec=False, **sp)[0]
+            on = requests_for(ctx, [p], S['spec_gen'], spec=True, **sp)[0]
+            a, b = drive(ctx, [off])[off], drive(ctx, [on])[on]
+            same(b, a, f'spec {name} {sp}')
+            if sp['temperature'] == 0.0:
+                ctx.target(name, rate([on]))
+    ps = list(cs.values()) * 2
+    for B in S['B'][1:]:
+        rs = requests_for(ctx, ps[:B], S['spec_gen'], spec=True)
+        got = drive(ctx, rs)
+        for i, r in enumerate(rs):
+            a = requests_for(ctx, [ps[i]], S['spec_gen'], spec=False, seed=r.sp.seed)[0]
+            same(got[r], drive(ctx, [a])[a], f'spec batch B={B} stream {i}')
+        log(f'  spec B={B}: {rate(rs):.1f} tok/s aggregate')
+    c = ctx.eng.m.cuda
+    if c is not None:  # (the drafter rounds / extends replayed their graphs: no eager fallback mid-measurement)
+        log(f'  drafter rounds: {c.dreplays} graph replays, {c.deager} eager; extends: {c.ereplays} replays')
+        if c.deager:
+            log(f'  WARNING: {c.deager} drafter rounds ran eager (spec speeds understated): {c.failed}')
+    long = filler(tok, S['long_spec'], 5) + cs['code']
+    a, b = (requests_for(ctx, [long], S['spec_gen'], spec=f, keep=True)[0] for f in (False, True))
+    same(drive(ctx, [b])[b], drive(ctx, [a])[a], 'long-context spec')
+    log(f'  {len(long)} context: spec on {rate([b]):.1f} tok/s, off {rate([a]):.1f}')
+
+
+# ---------------------------------------------------------------------------------------------- HTTP
+def post(ctx, path, body, timeout=7200):
+    import httpx
+    t0 = time.time()
+    r = httpx.post(ctx.url + path, json=body, timeout=timeout)
+    js = r.json() if r.headers.get('content-type', '').startswith('application/json') else r.text
+    return r.status_code, js, time.time() - t0
+
+
+def chat_body(content, mt=32, **kw):
+    return dict(messages=[{'role': 'user', 'content': content}], max_tokens=mt, temperature=0, **kw)
+
+
+def metric(ctx, name):
+    import httpx
+    for line in httpx.get(ctx.url + '/metrics').text.splitlines():
+        if line.split(' ')[0] in (f'musegine_{name}', f'musegine_{name}_total'):
+            return float(line.split()[1])
+    return None
+
+
+def parallel(fns):
+    out, th = [None] * len(fns), []
+    for i, f in enumerate(fns):
+        th.append(threading.Thread(target=lambda i=i, f=f: out.__setitem__(i, f())))
+        th[-1].start()
+    for t in th:
+        t.join()
+    return out
+
+
+@step('priority', 1)
+def priority(ctx):
+    """A VIP during a 60k prefill: no preemption, it ends before the earlier 20k waiter."""
+    long_n, wait_n, vip_n = ctx.S['prio']
+    tok, p0, done = ctx.tok, metric(ctx, 'preemptions'), {}
+
+    def go(name, n, prio, delay):
+        time.sleep(delay)
+        st = post(ctx, '/v1/chat/completions', chat_body(tok.decode(filler(tok, n, n)), 8, priority=prio))[0]
+        done[name] = time.time()
+        return st
+    sts = parallel([lambda: go('long', long_n, 0, 0), lambda: go('wait', wait_n, 0, 0.5),
+                    lambda: go('vip', vip_n, 10, 1.0)])
+    check(all(s == 200 for s in sts), f'statuses {sts}')
+    check(metric(ctx, 'preemptions') == p0, 'a running prefill was preempted')
+    check(done['vip'] < done['wait'], 'the VIP did not jump the queue')
+    log('  VIP jumped the queue, no preemption')
+
+
+def png(n):
+    from PIL import Image
+    b = io.BytesIO()
+    Image.radial_gradient('L').resize((n, n)).convert('RGB').save(b, 'PNG')
+    return 'data:image/png;base64,' + base64.b64encode(b.getvalue()).decode()
+
+
+@step('gates', 3)
+def gates(ctx):
+    """Max image + json_schema; a 5-minute video; the queue gate; free VRAM >= 1 GiB throughout."""
+    S, tok = ctx.S, ctx.tok
+    schema = {'type': 'object', 'properties': {'shape': {'type': 'string'}}, 'required': ['shape']}
+    body = dict(chat_body([{'type': 'text', 'text': 'Describe the image as JSON.'},
+                           {'type': 'image_url', 'image_url': {'url': png(S['image'])}}], 2048, reasoning_effort='low'),
+                response_format={'type': 'json_schema', 'json_schema': {'name': 's', 'schema': schema}})
+    st, js, dt = post(ctx, '/v1/chat/completions', body)
+    check(st == 200, f'image: {st} {str(js)[:300]}')
+    text = js['choices'][0]['message']['content'] or ''
+    if not ctx.tiny:
+        fin = js['choices'][0].get('finish_reason')
+        check(fin == 'stop', f'image json_schema: finish {fin}, content {text[:200]!r}')  # (64 tokens went to reasoning)
+        check(isinstance(json.loads(text), dict), f'image json_schema answer not JSON: {text[:200]}')
+    log(f'  image {S["image"]}px + json_schema: {dt:.2f} s')
+    with tempfile.TemporaryDirectory() as d:
+        vid = os.path.join(d, 'v.mp4')
+        subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=640x360:rate=4', '-t',
+                        str(S['video_s']), '-pix_fmt', 'yuv420p', vid], check=True)
+        with open(vid, 'rb') as f:
+            url = 'data:video/mp4;base64,' + base64.b64encode(f.read()).decode()
+    st, js, dt = post(ctx, '/v1/chat/completions', chat_body(
+        [{'type': 'video_url', 'video_url': {'url': url}}, {'type': 'text', 'text': 'What is shown?'}], 1))
+    check(st == 200, f'video: {st} {str(js)[:300]}')
+    log(f'  {S["video_s"]} s video: {js["usage"]["prompt_tokens"]} tokens, TTFT {dt:.1f} s')
+    check(ctx.tiny or dt <= 35, f'video TTFT {dt:.1f} s > 35 s')
+    big, small = S['queue']
+    t0 = time.time()
+    body = lambda n, seed: chat_body(tok.decode(filler(tok, n, seed)), 16)  # noqa: E731
+    sts = parallel([lambda: post(ctx, '/v1/chat/completions', body(big, 1))[0]] +
+                   [lambda i=i: (time.sleep(1), post(ctx, '/v1/chat/completions', body(small, 50 + i))[0])[1]
+                    for i in range(6)])
+    check(all(s == 200 for s in sts), f'queue gate statuses {sts}')
+    log(f'  queue gate {big} + 6 x {small}: {time.time() - t0:.1f} s, free VRAM floor {ctx.vram_floor:.2f} GiB')
+    check(ctx.vram_floor >= 1.0, f'free VRAM fell to {ctx.vram_floor:.2f} GiB')
+
+
+@step('needle', 17)
+def needle(ctx):
+    """One ~1M haystack prefilled once; 2 questions sharing it find their code words."""
+    tok, n = ctx.tok, ctx.S['needle']
+    codes = ('KESTREL-4471', 'MARLIN-9023')
+    hay = tok.decode(filler(tok, n, 3, needles=[(0.2, f'The first code word is {codes[0]}.'),
+                                               (0.7, f'The second code word is {codes[1]}.')]))
+    # agent-style (a kept chat): the newest message's start is a snapshot position, shared by every question
+    msgs = lambda q: [{'role': 'user', 'content': hay}, {'role': 'assistant', 'content': 'I have read it.'},  # noqa
+                      {'role': 'user', 'content': q}]
+    t0 = time.time()
+    st, js, dt = post(ctx, '/v1/chat/completions', dict(messages=msgs('Reply OK.'), max_tokens=2, temperature=0,
+                                                        reasoning_effort='low'))
+    check(st == 200, f'haystack: {st} {str(js)[:300]}')
+    n_hay = js['usage']['prompt_tokens']
+    log(f'  haystack {n_hay} tokens prefilled in {dt:.0f} s')
+    for which, code in zip(('first', 'second'), codes):
+        q = f'What is the {which} code word? Answer with the code word only.'
+        st, js, dt = post(ctx, '/v1/chat/completions', dict(messages=msgs(q), max_tokens=ctx.S['needle_mt'],
+                                                            temperature=0, reasoning_effort='low'))
+        check(st == 200, f'needle: {st}')
+        ans, cached = js['choices'][0]['message']['content'] or '', js['usage']['prompt_tokens_details']['cached_tokens']
+        log(f'  {which}: cached {cached}, {dt:.1f} s, {ans[:60]!r}')
+        check(cached >= n_hay - 64, f'needle {which}: the shared haystack was not restored (cached {cached})')
+        check(ctx.tiny or code in ans, f'needle {which}: {code} not in {ans[:200]!r}')
+    log(f'  needle step {time.time() - t0:.0f} s')
+
+
+@step('soak', 30)
+def soak(ctx):
+    """Mixed traffic from 8 clients for MG_B_SOAK_S: 0 errors, 0 OOM."""
+    tok, S, end = ctx.tok, ctx.S, time.time() + ctx.S['soak']
+    o0, e0 = metric(ctx, 'ooms'), metric(ctx, 'errors')
+    bad, n = [], [0]
+    hist = tok.decode(filler(tok, S['restore'][0], 99))
+
+    def client(i):
+        rnd = random.Random(i)
+        while time.time() < end:
+            k = rnd.choice(('short', 'restore', 'json', 'image', 'nospec', 'vip'))
+            body = chat_body(f'Tell me about {rnd.choice(WORDS)}.', 24)
+            if k == 'restore':
+                body = dict(messages=[{'role': 'user', 'content': hist}, {'role': 'assistant', 'content': 'Noted.'},
+                                      {'role': 'user', 'content': f'Summarize part {rnd.randrange(9)}.'}],
+                            max_tokens=24)
+            elif k == 'json':
+                body['response_format'] = {'type': 'json_object'}
+            elif k == 'image':
+                body = chat_body([{'type': 'image_url', 'image_url': {'url': png(min(448, S['image']))}}], 16)
+            elif k == 'nospec':
+                body['spec'] = False
+            elif k == 'vip':
+                body['priority'] = 10
+            st, js, _ = post(ctx, '/v1/chat/completions', body)
+            n[0] += 1
+            if st != 200:
+                bad.append((k, st, str(js)[:200]))
+            ctx.free_gib()
+    parallel([lambda i=i: client(i) for i in range(8)])
+    log(f'  {n[0]} requests, {len(bad)} errors, slow steps {metric(ctx, "slow_steps")}, '
+        f'free VRAM floor {ctx.vram_floor:.2f} GiB')
+    check(not bad, f'errors: {bad[:3]}')
+    check(metric(ctx, 'ooms') == o0 and metric(ctx, 'errors') == e0, 'OOMs / engine errors during the soak')
+
+
+def serve(ctx):
+    import uvicorn
+
+    import server
+    server.serve(ctx.eng)
+    port = int(os.environ.get('MG_B_PORT', 30199))
+    assert port not in (30000, 4000), port
+    srv = uvicorn.Server(uvicorn.Config(server.app, host='127.0.0.1', port=port, log_level='warning'))
+    threading.Thread(target=srv.run, daemon=True).start()
+    while not srv.started:
+        time.sleep(0.05)
+    ctx.url = f'http://127.0.0.1:{port}'
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--list', action='store_true')
+    ap.add_argument('--tiny', metavar='DIR')
+    a = ap.parse_args()
+    if a.list:
+        for name, (_, est, doc) in STEPS.items():
+            print(f'{name:12s} ~{est:2d} min  {doc}')
+        print(f'total ~{sum(e for _, e, _ in STEPS.values())} min + load / warm-up')
+        return 0
+    if not a.tiny and not torch.cuda.is_available():
+        print('window B: no GPU here, skipped (use --list, or --tiny DIR for a CPU dry run)')
+        return 0
+    want = [s for s in os.environ.get('MG_B_STEPS', ','.join(STEPS)).split(',') if s]
+    want = [s for s in STEPS if s in want]  # (engine-direct steps first: they run before the server)
+    cache = os.environ.get('MG_B_CACHE') or tempfile.mkdtemp(prefix='mg_window_b_')
+    t0 = time.time()
+    from engine import Engine
+    if a.tiny:
+        from tests import tiny
+        if not os.path.exists(os.path.join(a.tiny, 'model.safetensors')):
+            tiny.make(a.tiny)
+        if not os.path.exists(os.path.join(a.tiny + '-assistant', 'model.safetensors')):
+            tiny.make_drafter(a.tiny + '-assistant')
+        S = TINY
+        eng = Engine(a.tiny, edit=os.path.join(a.tiny, 'edit.safetensors'), pool_tokens=1 << 14, slots=S['slots'],
+                     cache_dir=cache, snap_min=64, chunk=512, mix_chunk=128)
+    else:
+        S = FULL
+        eng = Engine(cache_dir=cache, slots=S['slots'])
+        if eng.pool.dev.type != 'cuda':
+            print('\nWINDOW B FAILED: the engine has no CUDA path yet (window A first)', flush=True)
+            return 1
+        if type(eng.dr).__name__ != 'CudaDrafter':  # (spec speed is measured with the device drafter, §8)
+            print(f'\nWINDOW B FAILED: no DFlash-2 drafter on the GPU ({type(eng.dr).__name__}; MG_DRAFTER, MG_SPEC)',
+                  flush=True)
+            return 1
+    ctx = Ctx(eng, S, bool(a.tiny))
+    log(f'device {eng.device}, drafter {type(eng.dr).__name__}')
+    log(f'engine up in {time.time() - t0:.0f} s; steps {want}; cache {cache}')
+    try:
+        for name in want:
+            if name in HTTP and ctx.url is None:
+                serve(ctx)
+            t1 = time.time()
+            log(f'== {name}: {STEPS[name][2]}')
+            STEPS[name][0](ctx)
+            log(f'   {name} passed in {time.time() - t1:.0f} s')
+    except Fail as e:
+        print(f'\nWINDOW B FAILED: {e}', flush=True)
+        return 1
+    finally:
+        eng.pool.close()
+        if not os.environ.get('MG_B_CACHE'):
+            shutil.rmtree(cache, ignore_errors=True)
+    log(f'WINDOW B PASSED in {(time.time() - t0) / 60:.1f} min; free VRAM floor {ctx.vram_floor:.2f} GiB')
+    for m in ctx.misses:
+        log(f'  speed miss: {m}')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

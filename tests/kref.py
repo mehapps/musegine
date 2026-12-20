@@ -77,10 +77,16 @@ def rowsum(x):
     return acc[..., 0]
 
 
+def sqrt(z):
+    """IEEE (correctly rounded) fp32 sqrt. torch's CPU fp32 sqrt is not (window A fix: 1 ulp off in ~19% of values on
+    the dev box); a double sqrt rounded once to fp32 is."""
+    return torch.sqrt(z.double()).float()
+
+
 def rms_rsqrt(x, eps):
     """r = 1 / sqrt(R256(x * x) / n + eps), all fp32 (x * x rounded per element; IEEE sqrt and divisions)."""
     n = x.shape[-1]
-    return 1.0 / torch.sqrt(rowsum(x * x) / f32(n) + f32(eps))
+    return 1.0 / sqrt(rowsum(x * x) / f32(n) + f32(eps))
 
 
 # ------------------------------------------------------------------------------------------------ NVFP4 / MXFP8
@@ -446,7 +452,7 @@ def layer_norm(x, w, b, eps=1e-5):
     y = (xc * (1 / sqrt(var + eps))) * w + b (w, b fp32 from bf16). Bit-exact."""
     n = f32(x.shape[-1])
     xc = x - (rowsum(x) / n)[:, None]
-    r = 1.0 / torch.sqrt(rowsum(xc * xc) / n + f32(eps))
+    r = 1.0 / sqrt(rowsum(xc * xc) / n + f32(eps))
     return (xc * r[:, None]) * w + b
 
 
@@ -578,7 +584,8 @@ def logprobs(x, tok, k):
     """Logprob of tok and the top k (id, logprob) of the processed row x (before temperature / top-k / top-p):
     log_softmax = (x - max) - logf(Σ expf(x - max)); ties by lowest id."""
     lp = x.log_softmax(-1)
-    v, i = lp.topk(k) if k else (lp[:0], torch.zeros(0, dtype=torch.long))
+    i = top_ids(x, k)
+    v = lp[i]
     return float(lp[tok]), list(zip(i.tolist(), v.tolist()))
 
 
@@ -610,6 +617,21 @@ def drafter_qk(x, w, pos, eps=1e-5, theta=500000.0):
     return rope(x, cos, sin)
 
 
+def drafter_swiglu(gu, ffn):
+    """#11 drafter MLP activation (CUDA op `swiglu_bf16`): gu fp32 [T, 2 ffn] = [gate | up] (two W4A16 GEMMs, or one
+    fused) -> bf16(silu(gate) * up), the formula of swiglu_epilogue (silu: g / (1 + expf(-g)), then one fp32 multiply).
+    bf16 because the W4A16 down GEMM takes bf16 input (dflash2.py keeps it fp32). Bit-exact given gu (expf aside)."""
+    return (silu(gu[:, :ffn]) * gu[:, ffn:]).to(BF)
+
+
+def drafter_residual_norm(x, res, w, eps=1e-5):
+    """#11 drafter fused add + RMSNorm (SGLang's flow, dflash2.py): res' = x + res (fp32 add; res None: x itself), then
+    the prenorm kernel with gain w (the drafter's norms use w, not 1 + w): h = bf16((res' * rms_rsqrt(res', eps)) * w).
+    -> (res' fp32 [T, H], h bf16 [T, H]). Bit-exact."""
+    r = x if res is None else x + res
+    return r, prenorm(r, w, eps)
+
+
 def drafter_embed(packed, scales, ws2):
     """#11 the target table lent to the drafter: embed_tokens rows as stored, e2m1 * scale * ws2 (fp32, that order),
     WITHOUT the target's weightless RMSNorm (dflash2.Drafter.embed). Bit-exact."""
@@ -626,8 +648,14 @@ def drafter_head(h, w, ws, ws2, k=16):
 def selector_top(logits, k=16):
     """#11 candidate selection: top-k (16) per row, descending; ties by lowest id. -> (values fp32 [B, k], ids int64
     [B, k]). Bit-exact given the logits."""
-    v, i = logits.topk(k, -1)
-    return v, i
+    i = top_ids(logits, k)
+    return logits.gather(-1, i), i
+
+
+def top_ids(x, k):
+    """ids of the k largest of x (last dim), descending, ties by lowest id (window A fix: torch.topk's CPU tie order
+    is arbitrary)."""
+    return torch.sort(x, stable=True, descending=True).indices[..., :k]
 
 
 def codebook_scores(u, g, pred_rows, cand_rows):

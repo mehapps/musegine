@@ -17,3 +17,4 @@ third_party/dl/
 build/
 data/gpu_ref/
 *.so
+.venv-gpu/

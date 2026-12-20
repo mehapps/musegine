@@ -1,0 +1,451 @@
+{
+ "rows": [
+  {
+   "name": "glue post_attn (+act quant) T=1",
+   "old_us": 16.65,
+   "new_us": 6.34
+  },
+  {
+   "name": "glue post_mlp (+next prenorm) T=1",
+   "old_us": 13.36,
+   "new_us": 3.55
+  },
+  {
+   "name": "glue down_act_quant T=1",
+   "old_us": 3.75,
+   "new_us": 1.0
+  },
+  {
+   "name": "glue qkvg_post sliding T=1",
+   "old_us": 8.16,
+   "new_us": 4.51
+  },
+  {
+   "name": "gemm qkvg T=1 (alone)",
+   "old_us": 23.18,
+   "new_us": 23.69
+  },
+  {
+   "name": "gemm o T=1 (alone)",
+   "old_us": 11.39,
+   "new_us": 11.59
+  },
+  {
+   "name": "gemm gu T=1 (alone)",
+   "old_us": 91.72,
+   "new_us": 91.37
+  },
+  {
+   "name": "gemm down T=1 (alone)",
+   "old_us": 45.52,
+   "new_us": 45.64
+  },
+  {
+   "name": "pair post_mlp -> gemm qkvg",
+   "old_us": 33.11,
+   "new_us": 21.02
+  },
+  {
+   "name": "pair attention -> gemm o",
+   "old_us": 59.53,
+   "new_us": 22.33
+  },
+  {
+   "name": "pair post_attn -> gemm gu",
+   "old_us": 102.63,
+   "new_us": 90.24
+  },
+  {
+   "name": "pair down_act_quant -> gemm down",
+   "old_us": 49.25,
+   "new_us": 45.33
+  },
+  {
+   "name": "attn sliding decode B=1 (+combine)",
+   "old_us": 47.95,
+   "new_us": 12.51
+  },
+  {
+   "name": "layer sliding B=1 (9 launches)",
+   "old_us": 242.87,
+   "new_us": 191.61
+  },
+  {
+   "name": "attn sliding decode B=4 (+combine)",
+   "old_us": 44.42,
+   "new_us": 10.0
+  },
+  {
+   "name": "layer sliding B=4 (9 launches)",
+   "old_us": 242.9,
+   "new_us": 193.83
+  },
+  {
+   "name": "attn global decode ctx 512 B=1 (+combine)",
+   "old_us": 38.77,
+   "new_us": 17.58
+  },
+  {
+   "name": "layer global ctx 512 B=1",
+   "old_us": 228.04,
+   "new_us": 193.51
+  },
+  {
+   "name": "attn global decode ctx 512 B=4 (+combine)",
+   "old_us": 37.84,
+   "new_us": 16.67
+  },
+  {
+   "name": "attn global decode ctx 131072 B=1 (+combine)",
+   "old_us": 243.31,
+   "new_us": 86.98
+  },
+  {
+   "name": "layer global ctx 131072 B=1",
+   "old_us": 432.62,
+   "new_us": 276.43
+  },
+  {
+   "name": "attn global decode ctx 131072 B=4 (+combine)",
+   "old_us": 476.18,
+   "new_us": 173.54
+  },
+  {
+   "name": "attn global decode ctx 1048512 B=1 (+combine)",
+   "old_us": 984.3,
+   "new_us": 384.16
+  },
+  {
+   "name": "attn global decode ctx 1048512 B=4 (+combine)",
+   "old_us": 3181.42,
+   "new_us": 1237.32
+  },
+  {
+   "name": "r2: gemm o T=1 (alone)",
+   "old_us": 12.03,
+   "new_us": 12.35
+  },
+  {
+   "name": "r2: pair attention -> gemm o",
+   "old_us": 21.09,
+   "new_us": 19.96
+  },
+  {
+   "name": "r2: pair attention -> gemm o, PDL early 1 vs 2",
+   "old_us": 21.1,
+   "new_us": 19.98
+  },
+  {
+   "name": "r2: qkvg_post -> attention -> gemm o",
+   "old_us": 25.42,
+   "new_us": 24.11
+  },
+  {
+   "name": "r2: pair post_attn -> gemm gu",
+   "old_us": 89.92,
+   "new_us": 90.04
+  },
+  {
+   "name": "r2: layer sliding B=1 (9 launches)",
+   "old_us": 191.64,
+   "new_us": 191.08
+  },
+  {
+   "name": "r2: pair attention -> gemm o, deep 8 MB vs 16",
+   "old_us": 20.12,
+   "new_us": 19.95
+  },
+  {
+   "name": "r2: pair post_attn -> gemm gu, deep 8 MB vs 16",
+   "old_us": 89.84,
+   "new_us": 90.0
+  },
+  {
+   "name": "r2: pair attention -> gemm o, deep 12 MB vs 16",
+   "old_us": 19.79,
+   "new_us": 19.75
+  },
+  {
+   "name": "r2: pair post_attn -> gemm gu, deep 12 MB vs 16",
+   "old_us": 90.14,
+   "new_us": 89.74
+  },
+  {
+   "name": "r2: pair attention -> gemm o, deep 24 MB vs 16",
+   "old_us": 19.84,
+   "new_us": 19.93
+  },
+  {
+   "name": "r2: pair post_attn -> gemm gu, deep 24 MB vs 16",
+   "old_us": 90.11,
+   "new_us": 90.11
+  },
+  {
+   "name": "r2: pair attention -> gemm o, deep 32 MB vs 16",
+   "old_us": 20.06,
+   "new_us": 20.1
+  },
+  {
+   "name": "r2: pair post_attn -> gemm gu, deep 32 MB vs 16",
+   "old_us": 90.56,
+   "new_us": 90.0
+  },
+  {
+   "name": "r2: attn global decode ctx 131072 B=1 (+combine)",
+   "old_us": 87.09,
+   "new_us": 103.08
+  },
+  {
+   "name": "r2: layer global ctx 131072 B=1",
+   "old_us": 276.27,
+   "new_us": 288.92
+  },
+  {
+   "name": "r2: attn global decode ctx 131072 B=4 (+combine)",
+   "old_us": 173.14,
+   "new_us": 120.38
+  },
+  {
+   "name": "r2: attn global decode ctx 1048512 B=1 (+combine)",
+   "old_us": 385.08,
+   "new_us": 277.46
+  },
+  {
+   "name": "r2: attn global decode ctx 1048512 B=4 (+combine)",
+   "old_us": 1238.58,
+   "new_us": 915.55
+  },
+  {
+   "name": "r2: prefill attn global 2048 rows at 0",
+   "old_us": 496.16,
+   "new_us": 432.42
+  },
+  {
+   "name": "r2: prefill attn global 2048 rows at 32768",
+   "old_us": 13697.99,
+   "new_us": 10263.39
+  },
+  {
+   "name": "r2: prefill attn global 2048 rows at 131072",
+   "old_us": 53315.5,
+   "new_us": 39800.37
+  },
+  {
+   "name": "r2: prefill attn sliding 2048 rows at 32768",
+   "old_us": 1580.67,
+   "new_us": 976.23
+  },
+  {
+   "name": "r3: attn global ctx 32768 B=1 coop vs coop2",
+   "old_us": 88.35,
+   "new_us": 101.93
+  },
+  {
+   "name": "r3: attn global ctx 65536 B=1 coop vs coop2",
+   "old_us": 85.84,
+   "new_us": 99.73
+  },
+  {
+   "name": "r3: attn global ctx 131072 B=1 coop vs coop2",
+   "old_us": 87.23,
+   "new_us": 102.08
+  },
+  {
+   "name": "r3: attn global ctx 262144 B=1 coop vs coop2",
+   "old_us": 81.19,
+   "new_us": 94.62
+  },
+  {
+   "name": "r3: attn global ctx 524288 B=1 coop vs coop2",
+   "old_us": 181.48,
+   "new_us": 128.27
+  },
+  {
+   "name": "r3: attn global ctx 1048512 B=1 coop vs coop2",
+   "old_us": 385.67,
+   "new_us": 277.72
+  },
+  {
+   "name": "r3: attn global ctx 32768 B=2 coop vs coop2",
+   "old_us": 85.39,
+   "new_us": 99.39
+  },
+  {
+   "name": "r3: attn global ctx 65536 B=2 coop vs coop2",
+   "old_us": 86.19,
+   "new_us": 101.18
+  },
+  {
+   "name": "r3: attn global ctx 131072 B=2 coop vs coop2",
+   "old_us": 78.86,
+   "new_us": 92.68
+  },
+  {
+   "name": "r3: attn global ctx 262144 B=2 coop vs coop2",
+   "old_us": 176.51,
+   "new_us": 123.32
+  },
+  {
+   "name": "r3: attn global ctx 524288 B=2 coop vs coop2",
+   "old_us": 373.75,
+   "new_us": 265.29
+  },
+  {
+   "name": "r3: attn global ctx 1048512 B=2 coop vs coop2",
+   "old_us": 673.6,
+   "new_us": 519.46
+  },
+  {
+   "name": "r3: attn global ctx 32768 B=4 coop vs coop2",
+   "old_us": 85.48,
+   "new_us": 100.37
+  },
+  {
+   "name": "r3: attn global ctx 65536 B=4 coop vs coop2",
+   "old_us": 78.1,
+   "new_us": 91.66
+  },
+  {
+   "name": "r3: attn global ctx 131072 B=4 coop vs coop2",
+   "old_us": 174.33,
+   "new_us": 120.44
+  },
+  {
+   "name": "r3: attn global ctx 262144 B=4 coop vs coop2",
+   "old_us": 366.03,
+   "new_us": 257.64
+  },
+  {
+   "name": "r3: attn global ctx 524288 B=4 coop vs coop2",
+   "old_us": 657.64,
+   "new_us": 504.98
+  },
+  {
+   "name": "r3: attn global ctx 1048512 B=4 coop vs coop2",
+   "old_us": 1238.37,
+   "new_us": 917.25
+  },
+  {
+   "name": "r3: attn global ctx 131072 B=1 best kernel vs auto split",
+   "old_us": 87.45,
+   "new_us": 87.2
+  },
+  {
+   "name": "r3: attn global ctx 1048512 B=1 best kernel vs auto split",
+   "old_us": 279.13,
+   "new_us": 281.34
+  },
+  {
+   "name": "r3: attn global ctx 131072 B=4 best kernel vs auto split",
+   "old_us": 120.38,
+   "new_us": 122.05
+  },
+  {
+   "name": "r3: prefill attn global at 32768, us/row 2048 vs 2040",
+   "old_us": 4.987,
+   "new_us": 3.859
+  },
+  {
+   "name": "r3: prefill attn global at 131072, us/row 2048 vs 2040",
+   "old_us": 19.412,
+   "new_us": 14.78
+  },
+  {
+   "name": "r3: prefill attn sliding at 32768, us/row 2048 vs 2040",
+   "old_us": 0.48,
+   "new_us": 0.379
+  },
+  {
+   "name": "r3: prefill attn sliding at 131072, us/row 2048 vs 2040",
+   "old_us": 0.48,
+   "new_us": 0.379
+  },
+  {
+   "name": "r3: layer sliding B=1, PDL early 2 vs 1",
+   "old_us": 192.22,
+   "new_us": 191.93
+  },
+  {
+   "name": "r3: layer sliding B=1, deep 16 MB vs off",
+   "old_us": 191.41,
+   "new_us": 191.83
+  },
+  {
+   "name": "r3: layer global ctx 131072 B=1, PDL early 2 vs 1",
+   "old_us": 275.39,
+   "new_us": 275.64
+  },
+  {
+   "name": "r3: layer global ctx 131072 B=1, deep 16 MB vs off",
+   "old_us": 275.19,
+   "new_us": 275.69
+  },
+  {
+   "name": "r3: pair attention -> gemm o, PDL early 2 vs 1",
+   "old_us": 20.41,
+   "new_us": 20.95
+  },
+  {
+   "name": "r3: pair attention -> gemm o, deep 16 MB vs off",
+   "old_us": 21.17,
+   "new_us": 20.9
+  }
+ ],
+ "checks": [
+  {
+   "label": "r2: prefill attn global 2048 rows at 0: v2 == v1",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r2: prefill attn global 2048 rows at 32768: v2 == v1",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r2: prefill attn global 2048 rows at 131072: v2 == v1",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r2: prefill attn sliding 2048 rows at 32768: v2 == v1",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r3: auto split ctx 131072 B=1 == coop",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r3: auto split ctx 1048512 B=1 == coop",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r3: auto split ctx 131072 B=4 == coop",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "layer sliding x3: new graph == old eager",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "layer sliding output finite",
+   "ok": true,
+   "detail": "finite?"
+  },
+  {
+   "label": "layer global 128k x3: new graph == old eager",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "layer global 128k output finite",
+   "ok": true,
+   "detail": "finite?"
+  }
+ ]
+}

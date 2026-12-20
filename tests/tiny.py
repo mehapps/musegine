@@ -104,3 +104,46 @@ def make(d, seed=0):
     edit = os.path.join(d, 'edit.safetensors')
     save_file(e, edit)
     return d, edit
+
+
+DRAFTER = os.environ.get('MG_DRAFTER', REAL + '-assistant')
+DFFN, DNQ, DRANK = 512, 8, 32
+
+
+def make_drafter(d, seed=1):
+    """A tiny DFlash-2 drafter for the tiny target (phase 3): the real config with hidden 256, 8 Q heads, FFN 512,
+    selector rank 32 (5 layers, 8 KV heads x 128, block 16, taps 1/13/25/37/49 kept: kvpool's 'dwin' layout).
+    Random weights in the real formats (NVFP4 linears, BF16 conv / norms / selector). -> d."""
+    os.makedirs(d, exist_ok=True)
+    g = torch.Generator().manual_seed(seed)
+    rn = lambda *s, std=1.0: torch.randn(*s, generator=g) * std  # noqa: E731
+    with open(os.path.join(DRAFTER, 'config.json')) as f:
+        c = json.load(f)
+    c.update(hidden_size=H, num_attention_heads=DNQ, intermediate_size=DFFN)
+    c['dflash_config']['selector_rank'] = DRANK
+    with open(os.path.join(d, 'config.json'), 'w') as f:
+        json.dump(c, f)
+    w, ng = {}, H // 16
+    _nvfp4(w, 'fc', rn(H, 5 * H, std=(5 * H) ** -0.5))
+    for n in ('norm', 'hidden_norm'):
+        w[n + '.weight'] = (1 + rn(H, std=0.1)).bfloat16()
+    for i in range(5):
+        p = f'layers.{i}.'
+        for n, (o, k) in {'q_proj': (DNQ * HD, H), 'k_proj': (8 * HD, H), 'v_proj': (8 * HD, H),
+                          'o_proj': (H, DNQ * HD), 'gate_proj': (DFFN, H), 'up_proj': (DFFN, H),
+                          'down_proj': (H, DFFN)}.items():
+            _nvfp4(w, p + ('mlp.' if n in ('gate_proj', 'up_proj', 'down_proj') else 'self_attn.') + n,
+                   rn(o, k, std=k ** -0.5))
+        for n in ('attention_conv', 'mlp_conv'):
+            w[p + n + '.base_kernel'] = torch.stack([torch.stack([1 + rn(H, std=0.1), rn(H, std=0.1)])] * 2) \
+                .bfloat16()
+            w[p + n + '.kernel_projection.weight'] = rn(4 * ng, H, std=0.01 * H ** -0.5).bfloat16()
+        for n in ('input_layernorm', 'post_attention_layernorm'):
+            w[p + n + '.weight'] = (1 + rn(H, std=0.1)).bfloat16()
+        for n in ('q_norm', 'k_norm'):
+            w[p + f'self_attn.{n}.weight'] = (1 + rn(HD, std=0.1)).bfloat16()
+    w['candidate_selector.hidden_projection.weight'] = rn(DRANK, H, std=H ** -0.5).bfloat16()
+    w['candidate_selector.predecessor_codebook'] = rn(V, DRANK, std=0.3).bfloat16()
+    w['candidate_selector.successor_codebook'] = rn(V, DRANK, std=0.3).bfloat16()
+    save_file({k: x.contiguous() for k, x in w.items()}, os.path.join(d, 'model.safetensors'))
+    return d

@@ -289,9 +289,10 @@ class Spec:
         return accept(probs(logits, self.temperature, self.top_p, self.top_k), draft, q, gen)
 
     def commit(self, taps, draft, out, c=None):
-        """After a verify: taps [k+1, 5 x 6656] of its rows (anchor first; or c, their projected rows)."""
+        """After a verify: taps [k+1, 5 x 6656] of its rows (anchor first; or c, their projected rows). taps = c =
+        None: the caller keeps the drafter context itself (engine.py: the sequence's drafter ring)."""
         kept = len(out) - 1
-        if self.st is not None:
+        if self.st is not None and (taps is not None or c is not None):
             self.dr.extend(self.st, None if taps is None else taps[:kept + 1], None if c is None else c[:kept + 1])
         self.look.extend(out[:-1])  # the bonus is the next anchor: propose() adds it
         if self.last is None:

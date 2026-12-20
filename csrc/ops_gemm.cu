@@ -122,10 +122,24 @@ void pick_decode(int N, int KS, int* warps, int* pf) {
   *pf = KS % 8 == 0 ? 8 : 4;
 }
 
+// perf round 1: L2 prefetch depth (k-steps per row tile, after the register prefetch) for MG_L2_PF_MB (default 8,
+// 0 off) of this matrix's weights: ~what DRAM moves during the 3-6 us latency-bound kernel before each GEMM.
+// perf round 2: variant bit GEMM_PF_DEEP (128) budgets MG_L2_PF_DEEP_MB (round 3: default 0 = off, 8-32 measured
+// no gain; was 16) instead, for the GEMMs behind
+// a longer latency-bound stretch (o_proj after attention ~13-17 us = ~25 MB of DRAM time: all of its 15.3 MB;
+// gate|up after the post-attention glue). MG_L2_PF_MB=0 still turns every prefetch off.
+int l2_pre(int N, int KS, int pf, bool deep) {
+  int64_t mb = env_int("MG_L2_PF_MB", 8);
+  if (mb <= 0) return 0;
+  if (deep && env_int("MG_L2_PF_DEEP_MB", 0) > 0) mb = env_int("MG_L2_PF_DEEP_MB", 0);
+  const int64_t per_step = int64_t(N / 16) * 576;  // codes 512 B + scales 64 B per row tile
+  return int(std::min<int64_t>(KS - pf, (mb << 20) / per_step));
+}
+
 }  // namespace
 
 // variant: 0 auto (T <= 64: decode MMA, else prefill), 1 decode MMA, 2 decode CUDA-core (T <= 4), 3 prefill;
-// + 16 * cfg (decode warps override: 1 -> 2 warps, 2 -> 4 warps; prefetch: + 64 -> PF 4)
+// + 16 * cfg (decode warps override: 1 -> 2 warps, 2 -> 4 warps; prefetch: + 64 -> PF 4; + 128 -> deep L2 prefetch)
 void gemm_w4a4(const Tensor& w, const Tensor& ws, const Tensor& a, const Tensor& as, const Tensor& gs, double ws2,
                int64_t epi, const Tensor& out, const OptT& amax, int64_t variant) {
   MG_CHECK_CUDA(w); MG_CHECK_CUDA(ws); MG_CHECK_CUDA(a); MG_CHECK_CUDA(as); MG_CHECK_CUDA(gs); MG_CHECK_CUDA(out);
@@ -154,6 +168,7 @@ void gemm_w4a4(const Tensor& w, const Tensor& ws, const Tensor& a, const Tensor&
   if (cfg) warps = cfg == 1 ? 2 : 4;
   if (variant & 64) pf = 4;
   TORCH_CHECK((K / 64) % pf == 0, "gemm_w4a4: prefetch must divide K / 64");
+  if (kind == 1 && (epi != EPI_SWIGLU || nt_of(T) <= 4)) p.pre = l2_pre(N, K / 64, pf, variant & 128);
   if (kind == 1) {
     TORCH_CHECK(T <= 64, "gemm_w4a4 decode: T <= 64");
     if (epi == EPI_SWIGLU) w4a4_dec_cfg<EPI_SWIGLU>(p, 16, pf);
@@ -191,6 +206,7 @@ void gemm_w4a16(const Tensor& w, const Tensor& ws, const Tensor& x, double ws2, 
   pick_decode(N, K / 64, &warps, &pf);
   if (cfg) warps = cfg == 1 ? 2 : 4;
   if (variant & 64) pf = 4;
+  if (kind == 1) p.pre = l2_pre(N, K / 64, pf, variant & 128);
   if (kind == 1) {
     TORCH_CHECK(T <= 64, "gemm_w4a16 decode: T <= 64");
     TORCH_CHECK(epi != EPI_BIAS, "gemm_w4a16 decode: no BIAS variant (ViT runs prefill)");

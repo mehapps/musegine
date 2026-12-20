@@ -27,7 +27,27 @@ struct GemmArgs {
   int T, N, K;
   float ws2;           // or c (EPI_SOFTCAP)
   float softcap;
+  int pre;             // decode: k-steps past the register prefetch to pull into L2 before the PDL wait
 };
+
+// perf round 1: before its PDL wait a decode GEMM asks L2 for the next `pre` k-steps of each of its row tiles (one
+// contiguous run per tile: codes 512 B, scales 64 B per step), so the DRAM idles of the latency-bound kernel before
+// it (glue, attention) fill with this GEMM's weights. A prefetch has no architectural effect: same bits.
+__device__ __forceinline__ void prefetch_l2(const void* a) { asm volatile("prefetch.global.L2 [%0];" ::"l"(a)); }
+
+template <bool W4A4>
+__device__ __forceinline__ void prefetch_tiles(const GemmArgs& p, int64_t rt, int s0, int lane) {
+  const int KS = p.K / 64;
+  const uint8_t* cw = p.w + (rt * KS + s0) * 512;
+  for (int l = lane; l < p.pre * 4; l += 32) prefetch_l2(cw + l * 128);
+  if constexpr (W4A4) {
+    const uint8_t* cs = p.ws + (rt * KS + s0) * 64;
+    for (int l = lane; l < (p.pre + 1) / 2; l += 32) prefetch_l2(cs + l * 128);
+  } else {
+    const uint8_t* cs = p.ws + (rt * (KS / 4) + s0 / 4) * 256;  // 256 B per 4 steps: units s0 / 4 .. last step / 4
+    for (int l = lane; l < 2 * ((s0 + p.pre - 1) / 4 - s0 / 4 + 1); l += 32) prefetch_l2(cs + l * 128);
+  }
+}
 
 __device__ __forceinline__ float silu_f(float g) { return __fdiv_rn(g, __fadd_rn(1.0f, expf(-g))); }
 
@@ -130,6 +150,9 @@ __global__ void __launch_bounds__(WARPS * 32, 1) w4a4_decode(GemmArgs p) {
       a[q][r] = ldg_nc_v4(wp + tile * 32);
       sa[q][r] = ldg_nc_u32(sp + tile * 16);
     }
+  if (p.pre > 0)
+#pragma unroll
+    for (int r = 0; r < RT; ++r) prefetch_tiles<true>(p, rt0 + r, PF, lane);
   pdl_wait();
   // 32-bit row offsets (T * K / 2 < 2^31) keep the per-n-tile state at one register each; padding columns read a
   // valid row and are never stored
@@ -285,6 +308,9 @@ __global__ void __launch_bounds__(WARPS * 32, 1) w4a16_decode(GemmArgs p) {
       a[q][r] = ldg_nc_v4(wp + ((rt0 + r) * KS + q) * 32);
       sa[q][r] = *reinterpret_cast<const uint16_t*>(sp + ((rt0 + r) * (KS / 4) + q / 4) * 256 + 2 * (q % 4));
     }
+  if (p.pre > 0)
+#pragma unroll
+    for (int r = 0; r < RT; ++r) prefetch_tiles<false>(p, rt0 + r, PF, lane);
   pdl_wait();
   const uint8_t* xbase = reinterpret_cast<const uint8_t*>(p.a) + 32 * t;
   uint32_t xoff[NT];

@@ -20,7 +20,7 @@ constexpr int PAGE = 256;       // tokens per pool page (kvpool.PAGE)
 constexpr float ACT_RANGE = 2688.0f;
 // splits per attention group (phase 2 cuda, ARCHITECTURE §6): splits fold into a group state, groups fold into the
 // row's state, both ascending; the group size is per layer kind and identical in decode and prefill kernels.
-constexpr int G_GLOBAL = 32;    // 16,384 keys
+constexpr int G_GLOBAL = 8;     // 4,096 keys (window A perf: was 32)
 constexpr int G_SLIDING = 1;    // == kref's single-level combine
 constexpr int G_VIT = 1;
 

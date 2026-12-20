@@ -28,15 +28,15 @@ struct NormOut {
   float* hf;          // MODE 3: fp32 [T, H]
 };
 
-template <int EPT, int MODE>  // MODE 1: bf16 h, 2: NVFP4 act-quant, 3: fp32 h
-__device__ __forceinline__ void norm_out(const float (&x)[EPT], const float* __restrict__ gain, float eps, int64_t row,
-                                         const NormOut& o, float* sm) {
+template <int EPT, int MODE>  // MODE 1: bf16 h, 2: NVFP4 act-quant, 3: fp32 h; g[i] = gain[j + 256 i]
+__device__ __forceinline__ void norm_out_g(const float (&x)[EPT], const float (&g)[EPT], float eps, int64_t row,
+                                           const NormOut& o, float* sm) {
   constexpr int H = 256 * EPT;
   const int j = threadIdx.x;
   float r = rms_r(tree256(lane_sumsq(x), sm), float(H), eps);
   float h[EPT];
 #pragma unroll
-  for (int i = 0; i < EPT; ++i) h[i] = __fmul_rn(__fmul_rn(x[i], r), gain[j + 256 * i]);
+  for (int i = 0; i < EPT; ++i) h[i] = __fmul_rn(__fmul_rn(x[i], r), g[i]);
   if constexpr (MODE == 1) {
 #pragma unroll
     for (int i = 0; i < EPT; ++i) o.h[row * H + j + 256 * i] = __float2bfloat16_rn(h[i]);
@@ -66,6 +66,15 @@ __device__ __forceinline__ void norm_out(const float (&x)[EPT], const float* __r
       if ((j & 15) == 0) o.scales[row * (H / 16) + e / 16] = sc;
     }
   }
+}
+
+template <int EPT, int MODE>
+__device__ __forceinline__ void norm_out(const float (&x)[EPT], const float* __restrict__ gain, float eps, int64_t row,
+                                         const NormOut& o, float* sm) {
+  float g[EPT];
+#pragma unroll
+  for (int i = 0; i < EPT; ++i) g[i] = gain[threadIdx.x + 256 * i];
+  norm_out_g<EPT, MODE>(x, g, eps, row, o, sm);
 }
 
 // ------------------------------------------------------------------------------------------- #5 embedding + norm
@@ -128,6 +137,7 @@ struct PostArgs {
   const float* gain2;
   float eps2;
   NormOut next;
+  int early;  // (v2) launch_dependents right after the PDL wait
 };
 
 template <int EPT, int NEXT>
@@ -176,6 +186,90 @@ __global__ void __launch_bounds__(256) post_edit_residual_kernel(PostArgs p) {
   if constexpr (NEXT != 0) norm_out<EPT, NEXT>(xn, p.gain2, p.eps2, row, p.next, sm);
 }
 
+// perf round 1: the same arithmetic with its loads batched. The old kernel's loads sat between stores through
+// pointers the compiler can't disambiguate (x / z / gain / v), so each of its ~26 per-thread x loads (and the edit
+// partials' 7) paid a full L2 round trip in sequence (~18 us at T = 1). Here the per-layer constants (gain, v, the
+// next norm's gain) load before the PDL wait, every row load is issued before the first store, y goes to shared
+// memory once for the edit partials, and the next kernel is released right after the wait (its weights stream
+// during this one). Same per-element operations in the same order: bit-identical (window: glue v1 == v2 check).
+template <int EPT, int NEXT>
+__global__ void __launch_bounds__(256) post_edit_residual_v2_kernel(PostArgs p) {
+  constexpr int H = 256 * EPT, NP = H / PART, QW = (NP + 7) / 8;
+  __shared__ float sm[264];
+  __shared__ float parts[NP];
+  __shared__ __align__(16) float ys[H];
+  const int j = threadIdx.x, lane = j & 31, warp = j >> 5;
+  const int64_t row = blockIdx.x;
+  const bool edit = p.v != nullptr, own_parts = edit && p.cparts == nullptr;
+  float g[EPT], vr[EPT], g2[EPT];
+  float4 vt[QW];
+#pragma unroll
+  for (int i = 0; i < EPT; ++i) g[i] = __ldg(p.gain + j + 256 * i);
+  if (edit) {
+#pragma unroll
+    for (int i = 0; i < EPT; ++i) vr[i] = __ldg(p.v + j + 256 * i);
+    if (own_parts) {
+#pragma unroll
+      for (int k = 0; k < QW; ++k) {
+        const int q = warp + 8 * k;
+        vt[k] = q < NP ? __ldg(reinterpret_cast<const float4*>(p.v + q * PART + 4 * lane)) : make_float4(0, 0, 0, 0);
+      }
+    }
+  }
+  if constexpr (NEXT != 0) {
+#pragma unroll
+    for (int i = 0; i < EPT; ++i) g2[i] = __ldg(p.gain2 + j + 256 * i);
+  }
+  pdl_wait();
+  if (p.early) pdl_launch();
+  const float* yr = p.y + row * H;
+  float* xr = p.x + row * H;
+  float y[EPT], xo[EPT];
+#pragma unroll
+  for (int i = 0; i < EPT; ++i) y[i] = yr[j + 256 * i];
+#pragma unroll
+  for (int i = 0; i < EPT; ++i) xo[i] = xr[j + 256 * i];
+  if (edit) {
+    if (!own_parts) {
+      for (int q = j; q < NP; q += 256) parts[q] = p.cparts[row * NP + q];
+    } else {
+#pragma unroll
+      for (int i = 0; i < EPT; ++i) ys[j + 256 * i] = y[i];
+      __syncthreads();
+#pragma unroll
+      for (int k = 0; k < QW; ++k) {
+        const int q = warp + 8 * k;
+        if (q < NP) {
+          const float4 yy = *reinterpret_cast<const float4*>(ys + q * PART + 4 * lane), vv = vt[k];
+          float a = __fadd_rn(__fadd_rn(__fadd_rn(__fmul_rn(yy.x, vv.x), __fmul_rn(yy.y, vv.y)), __fmul_rn(yy.z, vv.z)),
+                              __fmul_rn(yy.w, vv.w));
+          a = tree32(a);
+          if (lane == 0) parts[q] = a;
+        }
+      }
+    }
+    __syncthreads();
+    float c = parts[0];
+#pragma unroll
+    for (int q = 1; q < NP; ++q) c = __fadd_rn(c, parts[q]);
+    const float t = __fmul_rn(p.s, c);
+#pragma unroll
+    for (int i = 0; i < EPT; ++i) y[i] = __fsub_rn(y[i], __fmul_rn(t, vr[i]));
+  }
+  float r = rms_r(tree256(lane_sumsq(y), sm), float(H), p.eps);
+  float xn[EPT];
+#pragma unroll
+  for (int i = 0; i < EPT; ++i) xn[i] = __fadd_rn(xo[i], __fmul_rn(__fmul_rn(y[i], r), g[i]));
+#pragma unroll
+  for (int i = 0; i < EPT; ++i) xr[j + 256 * i] = xn[i];
+  if (p.z != nullptr) {
+#pragma unroll
+    for (int i = 0; i < EPT; ++i) p.z[row * H + j + 256 * i] = __fmul_rn(__fmul_rn(y[i], r), g[i]);
+  }
+  if (!p.early) pdl_launch();
+  if constexpr (NEXT != 0) norm_out_g<EPT, NEXT>(xn, g2, p.eps2, row, p.next, sm);
+}
+
 // --------------------------------------------------------------------------------- edit partials (kref, standalone)
 // y fp32 [T, H], v [H] -> parts [T, H/128]; grid (T, H/128), one warp per tile.
 __global__ void __launch_bounds__(32) edit_partials_kernel(const float* __restrict__ y, const float* __restrict__ v, int H,
@@ -194,11 +288,14 @@ __global__ void __launch_bounds__(32) edit_partials_kernel(const float* __restri
 
 // ------------------------------------------------------------------------------- #1b down-GEMM act-quant
 // m bf16 [T, F], amax [T, F/128] -> codes [T, F/2], scales [T, F/16], gs [T] (kref.down_act_quant)
+// perf round 1: grid (T, Y); every CTA of a row redoes the (exact, order-free) amax max and quantizes blocks
+// y * 256 + j, + 256 Y, ... (v1: Y = 1, release at the end). Bit-identical for any Y.
 __global__ void __launch_bounds__(256) down_act_quant_kernel(const __nv_bfloat16* __restrict__ m, const float* __restrict__ amax,
                                                              int F, uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
-                                                             float* __restrict__ gs_out) {
+                                                             float* __restrict__ gs_out, int early) {
   __shared__ float sm[8];
   pdl_wait();
+  if (early) pdl_launch();
   const int64_t row = blockIdx.x;
   const int j = threadIdx.x;
   float a = 0.f;
@@ -210,8 +307,8 @@ __global__ void __launch_bounds__(256) down_act_quant_kernel(const __nv_bfloat16
 #pragma unroll
   for (int w = 1; w < 8; ++w) a = fmaxf(a, sm[w]);
   const float gs = act_scale(a);
-  if (j == 0) gs_out[row] = gs;
-  for (int b = j; b < F / 16; b += 256) {
+  if (j == 0 && blockIdx.y == 0) gs_out[row] = gs;
+  for (int b = blockIdx.y * 256 + j; b < F / 16; b += 256 * gridDim.y) {
     const uint4* src = reinterpret_cast<const uint4*>(m + row * F + b * 16);
     uint4 u0 = src[0], u1 = src[1];
     const __nv_bfloat16* hv0 = reinterpret_cast<const __nv_bfloat16*>(&u0);
@@ -227,7 +324,7 @@ __global__ void __launch_bounds__(256) down_act_quant_kernel(const __nv_bfloat16
     *reinterpret_cast<uint2*>(codes + row * (F / 2) + b * 8) = make_uint2(c[0], c[1]);
     scales[row * (F / 16) + b] = sc;
   }
-  pdl_launch();
+  if (!early) pdl_launch();
 }
 
 // ------------------------------------------------------------------- #2a q|k|v|gate epilogue + #12 KV write
@@ -256,14 +353,18 @@ struct QkvgArgs {
   float *k_out, *v_out;
   __nv_bfloat16 *k_scr, *v_scr;
   uint8_t *kq_out, *kqs_out, *vq_out, *vqs_out;  // dense NVFP4 rows [T, nkv, 64] / [T, nkv, 8]
+  int early;  // launch_dependents right after the PDL wait
 };
 
+// perf round 1: grid (T, Y): CTA y takes heads 8 y + warp (+ 8 Y ...) and gate elements y 256 + j (+ 256 Y ...),
+// gate loads batched 4 deep (v1: Y = 1). Per-element work unchanged: bit-identical for any Y.
 __global__ void __launch_bounds__(256) qkvg_post_kernel(QkvgArgs p) {
   constexpr int HD = 128;
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   const int64_t row = blockIdx.x;
   const int nq = p.nh, nk = p.nkv, W = (p.nh + 2 * p.nkv) * HD + p.nh * HD;
   pdl_wait();
+  if (p.early) pdl_launch();
   const float* a = p.acc + row * W;
   const int32_t pos = p.pos[row];
   float cs[2], sn[2];
@@ -274,7 +375,7 @@ __global__ void __launch_bounds__(256) qkvg_post_kernel(QkvgArgs p) {
       sincos_rope(ang, &sn[u], &cs[u]);
     }
   }
-  for (int hh = warp; hh < nq + 2 * nk; hh += 8) {
+  for (int hh = blockIdx.y * 8 + warp; hh < nq + 2 * nk; hh += 8 * gridDim.y) {
     float e[4];
 #pragma unroll
     for (int u = 0; u < 4; ++u) e[u] = a[hh * HD + lane + 32 * u];
@@ -355,8 +456,16 @@ __global__ void __launch_bounds__(256) qkvg_post_kernel(QkvgArgs p) {
   }
   // gate: bf16 cast of the last nh * 128 columns
   const float* ga = a + (nq + 2 * nk) * HD;
-  for (int i = threadIdx.x; i < nq * HD; i += 256) p.gate[row * nq * HD + i] = __float2bfloat16_rn(ga[i]);
-  pdl_launch();
+  const int gstep = 256 * gridDim.y;
+  for (int i0 = blockIdx.y * 256 + threadIdx.x; i0 < nq * HD; i0 += 4 * gstep) {
+    float gv[4];
+#pragma unroll
+    for (int u = 0; u < 4; ++u) gv[u] = i0 + u * gstep < nq * HD ? ga[i0 + u * gstep] : 0.f;
+#pragma unroll
+    for (int u = 0; u < 4; ++u)
+      if (i0 + u * gstep < nq * HD) p.gate[row * nq * HD + i0 + u * gstep] = __float2bfloat16_rn(gv[u]);
+  }
+  if (!p.early) pdl_launch();
 }
 
 // prefill sliding rows -> ring, AFTER the chunk's attention (kref.kv_ring_write; ARCHITECTURE §5): a chunk row i

@@ -2,12 +2,17 @@
 
 | TU | kernel | regs | stack B | spill B | static smem B | dynamic smem B | gate |
 |---|---|---|---|---|---|---|---|
-| ops_attn.cu | attn_combine_kernel<128> | 30 | 0 | 0 | 0 | 0 | ok |
-| ops_attn.cu | attn_combine_kernel<96> | 32 | 0 | 0 | 0 | 0 | ok |
-| ops_attn.cu | attn_kernel<128, 0, 0, 16> | 255 | 0 | 0 | 0 | 99328 | ok |
-| ops_attn.cu | attn_kernel<128, 0, 1, 16> | 233 | 0 | 0 | 0 | 99328 | ok |
-| ops_attn.cu | attn_kernel<128, 0, 1, 4> | 243 | 0 | 0 | 0 | 99328 | ok |
-| ops_attn.cu | attn_kernel<96, 1, 2, 1> | 229 | 0 | 0 | 0 | 82944 | ok |
+| ops_attn.cu | attn_combine_kernel<128> | 48 | 0 | 0 | 0 | 0 | ok |
+| ops_attn.cu | attn_combine_kernel<96> | 48 | 0 | 0 | 0 | 0 | ok |
+| ops_attn.cu | attn_coop2_kernel | 179 | 0 | 0 | 0 | 49152 | ok |
+| ops_attn.cu | attn_coop_kernel<0> | 192 | 0 | 0 | 0 | 70144 | ok |
+| ops_attn.cu | attn_coop_kernel<1> | 181 | 0 | 0 | 0 | 98560 | ok |
+| ops_attn.cu | attn_kernel<128, 0, 0, 16> | 253 | 0 | 0 | 0 | 99328 | ok |
+| ops_attn.cu | attn_kernel<128, 0, 1, 16> | 253 | 0 | 0 | 0 | 99328 | ok |
+| ops_attn.cu | attn_kernel<128, 0, 1, 4> | 255 | 0 | 0 | 0 | 99328 | ok |
+| ops_attn.cu | attn_kernel<96, 1, 2, 1> | 214 | 0 | 0 | 0 | 82944 | ok |
+| ops_attn.cu | attn_prefill_kernel<0> | 255 | 0 | 0 | 0 | 99328 | ok |
+| ops_attn.cu | attn_prefill_kernel<1> | 243 | 0 | 0 | 0 | 99328 | ok |
 | ops_drafter.cu | codebook_scores_kernel | 40 | 0 | 0 | 0 | 0 | ok |
 | ops_drafter.cu | cub::_V_300200_SM_1200::detail::EmptyKernel<void> | 4 | 0 | 0 | 0 | 0 | ok |
 | ops_drafter.cu | drafter_conv_kernel | 40 | 0 | 0 | 0 | 0 | ok |
@@ -71,19 +76,19 @@
 | ops_gemm.cu | w4a4_decode<1, 2, 4, 0, 8> | 128 | 0 | 0 | 0 | 0 | ok |
 | ops_gemm.cu | w4a4_decode<1, 4, 16, 1, 4> | 128 | 0 | 0 | 2048 | 0 | ok |
 | ops_gemm.cu | w4a4_decode<1, 4, 16, 1, 8> | 128 | 0 | 0 | 2048 | 0 | ok |
-| ops_gemm.cu | w4a4_decode<1, 4, 2, 0, 4> | 127 | 0 | 0 | 0 | 0 | ok |
-| ops_gemm.cu | w4a4_decode<1, 4, 2, 0, 8> | 196 | 0 | 0 | 0 | 0 | ok |
-| ops_gemm.cu | w4a4_decode<1, 4, 4, 0, 4> | 125 | 0 | 0 | 0 | 0 | ok |
+| ops_gemm.cu | w4a4_decode<1, 4, 2, 0, 4> | 125 | 0 | 0 | 0 | 0 | ok |
+| ops_gemm.cu | w4a4_decode<1, 4, 2, 0, 8> | 200 | 0 | 0 | 0 | 0 | ok |
+| ops_gemm.cu | w4a4_decode<1, 4, 4, 0, 4> | 128 | 0 | 0 | 0 | 0 | ok |
 | ops_gemm.cu | w4a4_decode<1, 4, 4, 0, 8> | 195 | 0 | 0 | 0 | 0 | ok |
-| ops_gemm.cu | w4a4_decode<1, 8, 2, 0, 4> | 208 | 0 | 0 | 0 | 0 | ok |
+| ops_gemm.cu | w4a4_decode<1, 8, 2, 0, 4> | 224 | 0 | 0 | 0 | 0 | ok |
 | ops_gemm.cu | w4a4_decode<1, 8, 2, 0, 8> | 255 | 0 | 0 | 0 | 0 | ok |
-| ops_gemm.cu | w4a4_decode<1, 8, 4, 0, 4> | 209 | 0 | 0 | 0 | 0 | ok |
+| ops_gemm.cu | w4a4_decode<1, 8, 4, 0, 4> | 212 | 0 | 0 | 0 | 0 | ok |
 | ops_gemm.cu | w4a4_decode<1, 8, 4, 0, 8> | 254 | 0 | 0 | 0 | 0 | ok |
 | ops_gemm.cu | w4a4_decode_cc<16, 1> | 69 | 0 | 0 | 512 | 0 | ok |
 | ops_gemm.cu | w4a4_decode_cc<4, 0> | 64 | 0 | 0 | 0 | 0 | ok |
 | ops_gemm.cu | w4a4_prefill<2, 8, 0, 4> | 132 | 0 | 0 | 0 | 50176 | ok |
 | ops_gemm.cu | w4a4_prefill<2, 8, 1, 4> | 136 | 0 | 0 | 0 | 50176 | ok |
-| ops_glue.cu | down_act_quant_kernel | 38 | 0 | 0 | 32 | 0 | ok |
+| ops_glue.cu | down_act_quant_kernel | 44 | 0 | 0 | 32 | 0 | ok |
 | ops_glue.cu | edit_partials_kernel | 16 | 0 | 0 | 0 | 0 | ok |
 | ops_glue.cu | embed_rows_kernel<1> | 19 | 0 | 0 | 1056 | 0 | ok |
 | ops_glue.cu | embed_rows_kernel<26> | 48 | 0 | 0 | 1056 | 0 | ok |
@@ -91,30 +96,42 @@
 | ops_glue.cu | embed_rows_kernel<6> | 32 | 0 | 0 | 1056 | 0 | ok |
 | ops_glue.cu | kv_quant_rows_kernel | 27 | 0 | 0 | 0 | 0 | ok |
 | ops_glue.cu | post_edit_residual_kernel<1, 0> | 20 | 0 | 0 | 1064 | 0 | ok |
-| ops_glue.cu | post_edit_residual_kernel<1, 1> | 25 | 0 | 0 | 1064 | 0 | ok |
-| ops_glue.cu | post_edit_residual_kernel<1, 2> | 25 | 0 | 0 | 1064 | 0 | ok |
+| ops_glue.cu | post_edit_residual_kernel<1, 1> | 23 | 0 | 0 | 1064 | 0 | ok |
+| ops_glue.cu | post_edit_residual_kernel<1, 2> | 23 | 0 | 0 | 1064 | 0 | ok |
 | ops_glue.cu | post_edit_residual_kernel<2, 0> | 20 | 0 | 0 | 1072 | 0 | ok |
-| ops_glue.cu | post_edit_residual_kernel<2, 1> | 23 | 0 | 0 | 1072 | 0 | ok |
+| ops_glue.cu | post_edit_residual_kernel<2, 1> | 25 | 0 | 0 | 1072 | 0 | ok |
 | ops_glue.cu | post_edit_residual_kernel<2, 2> | 26 | 0 | 0 | 1072 | 0 | ok |
 | ops_glue.cu | post_edit_residual_kernel<26, 0> | 48 | 0 | 0 | 1264 | 0 | ok |
-| ops_glue.cu | post_edit_residual_kernel<26, 1> | 48 | 0 | 0 | 1264 | 0 | ok |
-| ops_glue.cu | post_edit_residual_kernel<26, 2> | 61 | 0 | 0 | 1264 | 0 | ok |
+| ops_glue.cu | post_edit_residual_kernel<26, 1> | 64 | 0 | 0 | 1264 | 0 | ok |
+| ops_glue.cu | post_edit_residual_kernel<26, 2> | 80 | 0 | 0 | 1264 | 0 | ok |
 | ops_glue.cu | post_edit_residual_kernel<6, 0> | 32 | 0 | 0 | 1104 | 0 | ok |
 | ops_glue.cu | post_edit_residual_kernel<6, 1> | 32 | 0 | 0 | 1104 | 0 | ok |
 | ops_glue.cu | post_edit_residual_kernel<6, 2> | 38 | 0 | 0 | 1104 | 0 | ok |
+| ops_glue.cu | post_edit_residual_v2_kernel<1, 0> | 23 | 0 | 0 | 2096 | 0 | ok |
+| ops_glue.cu | post_edit_residual_v2_kernel<1, 1> | 27 | 0 | 0 | 2096 | 0 | ok |
+| ops_glue.cu | post_edit_residual_v2_kernel<1, 2> | 27 | 0 | 0 | 2096 | 0 | ok |
+| ops_glue.cu | post_edit_residual_v2_kernel<2, 0> | 27 | 0 | 0 | 3120 | 0 | ok |
+| ops_glue.cu | post_edit_residual_v2_kernel<2, 1> | 28 | 0 | 0 | 3120 | 0 | ok |
+| ops_glue.cu | post_edit_residual_v2_kernel<2, 2> | 30 | 0 | 0 | 3120 | 0 | ok |
+| ops_glue.cu | post_edit_residual_v2_kernel<26, 0> | 144 | 0 | 0 | 27888 | 0 | ok |
+| ops_glue.cu | post_edit_residual_v2_kernel<26, 1> | 170 | 0 | 0 | 27888 | 0 | ok |
+| ops_glue.cu | post_edit_residual_v2_kernel<26, 2> | 171 | 0 | 0 | 27888 | 0 | ok |
+| ops_glue.cu | post_edit_residual_v2_kernel<6, 0> | 48 | 0 | 0 | 7248 | 0 | ok |
+| ops_glue.cu | post_edit_residual_v2_kernel<6, 1> | 53 | 0 | 0 | 7248 | 0 | ok |
+| ops_glue.cu | post_edit_residual_v2_kernel<6, 2> | 61 | 0 | 0 | 7248 | 0 | ok |
 | ops_glue.cu | prenorm_kernel<1, 1> | 19 | 0 | 0 | 1056 | 0 | ok |
 | ops_glue.cu | prenorm_kernel<1, 2> | 22 | 0 | 0 | 1056 | 0 | ok |
 | ops_glue.cu | prenorm_kernel<1, 3> | 19 | 0 | 0 | 1056 | 0 | ok |
 | ops_glue.cu | prenorm_kernel<2, 1> | 21 | 0 | 0 | 1056 | 0 | ok |
 | ops_glue.cu | prenorm_kernel<2, 2> | 26 | 0 | 0 | 1056 | 0 | ok |
 | ops_glue.cu | prenorm_kernel<2, 3> | 21 | 0 | 0 | 1056 | 0 | ok |
-| ops_glue.cu | prenorm_kernel<26, 1> | 42 | 0 | 0 | 1056 | 0 | ok |
-| ops_glue.cu | prenorm_kernel<26, 2> | 61 | 0 | 0 | 1056 | 0 | ok |
-| ops_glue.cu | prenorm_kernel<26, 3> | 48 | 0 | 0 | 1056 | 0 | ok |
-| ops_glue.cu | prenorm_kernel<6, 1> | 27 | 0 | 0 | 1056 | 0 | ok |
-| ops_glue.cu | prenorm_kernel<6, 2> | 38 | 0 | 0 | 1056 | 0 | ok |
-| ops_glue.cu | prenorm_kernel<6, 3> | 27 | 0 | 0 | 1056 | 0 | ok |
-| ops_glue.cu | qkvg_post_kernel | 59 | 0 | 0 | 0 | 0 | ok |
+| ops_glue.cu | prenorm_kernel<26, 1> | 64 | 0 | 0 | 1056 | 0 | ok |
+| ops_glue.cu | prenorm_kernel<26, 2> | 73 | 0 | 0 | 1056 | 0 | ok |
+| ops_glue.cu | prenorm_kernel<26, 3> | 64 | 0 | 0 | 1056 | 0 | ok |
+| ops_glue.cu | prenorm_kernel<6, 1> | 28 | 0 | 0 | 1056 | 0 | ok |
+| ops_glue.cu | prenorm_kernel<6, 2> | 36 | 0 | 0 | 1056 | 0 | ok |
+| ops_glue.cu | prenorm_kernel<6, 3> | 28 | 0 | 0 | 1056 | 0 | ok |
+| ops_glue.cu | qkvg_post_kernel | 48 | 0 | 0 | 0 | 0 | ok |
 | ops_glue.cu | ring_window_copy_kernel | 40 | 0 | 0 | 0 | 0 | ok |
 | ops_glue.cu | scratch_to_ring_kernel | 26 | 0 | 0 | 0 | 0 | ok |
 | ops_misc.cu | layer_norm_kernel<1, false> | 21 | 0 | 0 | 1056 | 0 | ok |

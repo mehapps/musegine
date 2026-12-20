@@ -5,6 +5,7 @@
 //   host_test quant in.f32 gs codes.u8 scales.u8   (kref.nvfp4_quant, per 16-block; codes unpacked one per byte)
 //   host_test gumbel seed step V out.f32
 //   host_test sincos in.f32 out.f32            (sin, cos interleaved)
+//   host_test repack kind K map half row_bytes in.u8 out.u8   (the repack kernel's gather on the host)
 #include <cstdio>
 #include <cstdlib>
 #include <random>
@@ -206,7 +207,7 @@ static void test_slots() {
   CHECK(page_slot(tbl, 1023) == 255, "page_slot 1023");
   CHECK(ring_slot(2112 + 5, 2112) == 5, "ring_slot");
   CHECK(split_of(511) == 0 && split_of(512) == 1, "split_of");
-  CHECK(group_of(16383, G_GLOBAL) == 0 && group_of(16384, G_GLOBAL) == 1, "group_of");
+  CHECK(group_of(4095, G_GLOBAL) == 0 && group_of(4096, G_GLOBAL) == 1, "group_of");
   CHECK(first_key(5000, 2048) == 2953 && first_key(100, 2048) == 0 && first_key(5000, 0) == 0, "first_key");
   CHECK(visible(5000, 2953, 2048) && !visible(5000, 2952, 2048) && !visible(5000, 5001, 0), "visible");
   for (int L = 0; L < 32; ++L) CHECK(sfa_row(L) == (L >> 2) + 8 * (L & 1), "sfa_row");
@@ -266,6 +267,29 @@ int main(int argc, char** argv) {
     std::vector<float> u(V);
     for (int v = 0; v < V; ++v) u[v] = gumbel_u(key, uint32_t(v));
     write_v(argv[5], u);
+    return 0;
+  }
+  if (mode == "repack" && argc == 9) {  // repack kind K map half row_bytes in.u8 out.u8 (repack_kernel's gather)
+    const int kind = std::atoi(argv[2]);
+    const int64_t K = std::atoll(argv[3]), half = std::atoll(argv[5]), rb = std::atoll(argv[6]);
+    const int map = std::atoi(argv[4]);
+    FILE* f = std::fopen(argv[7], "rb");
+    if (!f) return 3;
+    std::fseek(f, 0, SEEK_END);
+    const int64_t n = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    std::vector<uint8_t> src(n), dst(n);
+    if (std::fread(src.data(), 1, n, f) != size_t(n)) return 3;
+    std::fclose(f);
+    for (int64_t i = 0; i < n; ++i) {
+      int64_t row, byte;
+      if (kind == 0) w4a4_code_src(i, K, map, half, &row, &byte);
+      else if (kind == 1) w4a4_scale_src(i, K, map, half, &row, &byte);
+      else if (kind == 2) w4a16_code_src(i, K, &row, &byte);
+      else w4a16_scale_src(i, K, &row, &byte);
+      dst[i] = src[row * rb + byte];
+    }
+    write_v(argv[8], dst);
     return 0;
   }
   if (mode == "sincos" && argc == 4) {

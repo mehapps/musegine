@@ -37,11 +37,21 @@ struct PrenormL {
 template <int EPT>
 struct PostL {
   static void run(int T, int next, const PostArgs& p) {
-    if (next == 0) launch(post_edit_residual_kernel<EPT, 0>, dim3(T), dim3(256), 0, p);
-    else if (next == 1) launch(post_edit_residual_kernel<EPT, 1>, dim3(T), dim3(256), 0, p);
-    else launch(post_edit_residual_kernel<EPT, 2>, dim3(T), dim3(256), 0, p);
+    if (env_int("MG_GLUE_V1", 0)) {  // perf round 1 rollback: the old kernel
+      if (next == 0) launch(post_edit_residual_kernel<EPT, 0>, dim3(T), dim3(256), 0, p);
+      else if (next == 1) launch(post_edit_residual_kernel<EPT, 1>, dim3(T), dim3(256), 0, p);
+      else launch(post_edit_residual_kernel<EPT, 2>, dim3(T), dim3(256), 0, p);
+      return;
+    }
+    if (next == 0) launch(post_edit_residual_v2_kernel<EPT, 0>, dim3(T), dim3(256), 0, p);
+    else if (next == 1) launch(post_edit_residual_v2_kernel<EPT, 1>, dim3(T), dim3(256), 0, p);
+    else launch(post_edit_residual_v2_kernel<EPT, 2>, dim3(T), dim3(256), 0, p);
   }
 };
+
+// perf round 1: CTAs per row for the row-splittable glue at decode sizes (T <= 32); v1 (MG_GLUE_V1=1): 1
+int glue_y(int T, int want) { return env_int("MG_GLUE_V1", 0) || T > 32 ? 1 : want; }
+bool pdl_early() { return !env_int("MG_GLUE_V1", 0) && env_int("MG_PDL_EARLY", 1); }
 
 NormOut norm_out_args(int64_t mode, const OptT& h, const OptT& codes, const OptT& scales, const OptT& gs, int64_t T,
                       int64_t H) {
@@ -104,6 +114,7 @@ void post_edit_residual(const Tensor& x, const Tensor& y, const OptT& v, const O
     p.eps2 = float(eps2);
     p.next = norm_out_args(next, h, codes, scales, gs, T, H);
   }
+  p.early = pdl_early();
   by_ept<PostL>(H, T, int(next), p);
 }
 
@@ -121,8 +132,9 @@ void down_act_quant(const Tensor& m, const Tensor& amax, const Tensor& codes, co
   const int T = int(m.size(0)), F = int(m.size(1));
   TORCH_CHECK(F % PART == 0 && amax.numel() == int64_t(T) * (F / PART) && codes.numel() == int64_t(T) * F / 2 &&
                   scales.numel() == int64_t(T) * F / 16 && gs.numel() == T, "down_act_quant: shapes");
-  launch(down_act_quant_kernel, dim3(T), dim3(256), 0, ptr<const __nv_bfloat16>(m), ptr<const float>(amax), F,
-         ptr<uint8_t>(codes), ptr<uint8_t>(scales), ptr<float>(gs));
+  const int Y = glue_y(T, (F / 16 + 255) / 256);
+  launch(down_act_quant_kernel, dim3(T, Y), dim3(256), 0, ptr<const __nv_bfloat16>(m), ptr<const float>(amax), F,
+         ptr<uint8_t>(codes), ptr<uint8_t>(scales), ptr<float>(gs), int(pdl_early()));
 }
 
 void qkvg_post(const Tensor& acc, int64_t nh, int64_t nkv, double qk_scale, double eps, const OptT& inv,
@@ -155,7 +167,8 @@ void qkvg_post(const Tensor& acc, int64_t nh, int64_t nkv, double qk_scale, doub
   p.k_out = optr<float>(k_out); p.v_out = optr<float>(v_out);
   p.k_scr = optr<__nv_bfloat16>(k_scr); p.v_scr = optr<__nv_bfloat16>(v_scr);
   p.kq_out = optr<uint8_t>(kq); p.kqs_out = optr<uint8_t>(kqs); p.vq_out = optr<uint8_t>(vq); p.vqs_out = optr<uint8_t>(vqs);
-  launch(qkvg_post_kernel, dim3(T), dim3(256), 0, p);
+  p.early = pdl_early();
+  launch(qkvg_post_kernel, dim3(T, glue_y(T, int((nh + 2 * nkv + 7) / 8))), dim3(256), 0, p);
 }
 
 void scratch_to_ring(const Tensor& k_scr, const Tensor& v_scr, const Tensor& pos, const Tensor& row_slot,

@@ -107,6 +107,11 @@ __device__ __forceinline__ void cp_async16(void* smem, const void* gmem) {
   uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(a), "l"(gmem));
 }
+// 16 bytes, or 16 zero bytes when !ok (src-size 0: gmem is not read but must be a valid address)
+__device__ __forceinline__ void cp_async16_z(void* smem, const void* gmem, bool ok) {
+  uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(a), "l"(gmem), "r"(ok ? 16 : 0) : "memory");
+}
 __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;"); }
 template <int N>
 __device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(N)); }

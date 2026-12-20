@@ -7,6 +7,8 @@
                                            anchor: widths 4/8/16, the gate + copy policy, the PR's unary vs the
                                            target's softcapped logits, the gate's bin rates)
     python spec_eval.py check [names]      teacher-forced ref.forward over greedy outputs: == the argmax chain?
+    python spec_eval.py ring [names]       phase 3: the engine's drafter (dflash2.RingDrafter, kref #11 arithmetic)
+                                           teacher-forced on the recorded greedy runs, vs the fp32 drafter's replay
 
 Target is ref.py's layer math with a KV cache (run_layer_cached mirrors ref.run_layer; tests check it equals
 ref.forward), so verify rows and their taps come out of the same fp32 reference. Files go to $MG_SPEC_DIR
@@ -481,6 +483,44 @@ def check(names=None):
               f"(top-2 gap there {gap})", flush=True)
 
 
+def ring(names=None, chunk=48):
+    """Greedy teacher-forced tau of the engine drafter on gen.pt's greedy jobs (the anchors of replay.pt), next to the
+    fp32 reference drafter's. Context rows: the recorded fp32 c (rms(fc(taps)) * hidden_norm) rounded to bf16, so the
+    fc GEMM's bf16 input rounding is the one kref #11 step this replay leaves out."""
+    import model as model_
+    torch.set_num_threads(int(os.environ.get("MG_THREADS", 4)))
+    jobs = [j for j in torch.load(os.path.join(OUT, "gen.pt"), weights_only=False) if j["T"] == 0]
+    rps = torch.load(os.path.join(OUT, "replay.pt"), weights_only=False)
+    m = model_.Model(dflash2.TARGET)
+    dr = dflash2.RingDrafter(dflash2.PATH, m)
+    for j in jobs:
+        if names and j["name"] not in names or j["name"] not in rps:
+            continue
+        out = j["ids"][j["P"]:]
+        ids = j["ids"][:j["P"] + next((i + 1 for i, t in enumerate(out) if t in EOS), len(out))]
+        rp = rps[j["name"]]
+        if len(ids) > model_.R:
+            print(j["name"], "skipped: longer than the ring")
+            continue
+        s = model_.Seq.__new__(model_.Seq)
+        s.dring, s.dlo, s.dn = dr.ring(), 0, 0
+        n = min(len(ids), len(j["c"]))
+        dr.extend_rows([(s, 0, n)], j["c"][:n].to(torch.bfloat16))
+        anchors = [p for p in rp["anchors"] if p < len(ids) - 15]
+        mine, ref_ = [], [d for p, d in zip(rp["anchors"], rp["raw"]) if p < len(ids) - 15]
+        for a0 in range(0, len(anchors), chunk):
+            views = [type("V", (), dict(dring=s.dring, dlo=0, dn=p))() for p in anchors[a0:a0 + chunk]]
+            mine += [d.ids for d in dr.draft([(v, ids[v.dn], 0.0, 0, 0) for v in views])]
+            print(time.strftime("%H:%M:%S"), j["name"], f"anchors {a0 + len(views)}/{len(anchors)}", flush=True)
+        km = [kept(ids, p, d) for p, d in zip(anchors, mine)]
+        kr = [kept(ids, p, d) for p, d in zip(anchors, ref_)]
+        tau = lambda ks, w: 1 + sum(min(k, w - 1) for k in ks) / max(1, len(ks))  # noqa: E731
+        agree = sum(a == b for x, y in zip(mine, ref_) for a, b in zip(x, y)) / max(1, 15 * len(mine))
+        print(f"{j['name']} ({len(anchors)} anchors) greedy tf tau w=4/8/16: engine drafter "
+              + " ".join(f"{tau(km, w):.2f}" for w in (4, 8, 16)) + " | fp32 drafter "
+              + " ".join(f"{tau(kr, w):.2f}" for w in (4, 8, 16)) + f" | draft tokens equal {agree:.1%}", flush=True)
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1]
     if cmd == "gen":
@@ -490,3 +530,5 @@ if __name__ == "__main__":
         tau_cmd()
     elif cmd == "check":
         check(sys.argv[2:] or None)
+    elif cmd == "ring":
+        ring(sys.argv[2:] or None)

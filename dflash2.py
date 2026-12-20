@@ -59,6 +59,7 @@ import torch
 import torch.nn.functional as F
 
 import ref
+from tests import kref
 
 H, NQ, NKV, HD, NL, WIN, BLOCK, K, R = 6656, 32, 8, 128, 5, 2048, 16, 16, 256
 THETA, MASK, EPS, GROUP, TAPS = 500000.0, 201818, 1e-5, 16, (1, 13, 25, 37, 49)
@@ -306,4 +307,215 @@ class Drafter:
             u = torch.rand(BLOCK - 1, generator=g) if t > 0 else None
             d = self.walk(cand[i], S[i], t, u)
             out.append(Draft(d.ids[:k], d.cand[:k], d.q[:k], d.conf[:k]))
+        return out
+
+
+# ---------------------------------------------------------------------------------------------------- engine drafter
+
+def coupled_u(seed, step, ids):
+    """kref.gumbel_u(seed, step, V)[ids] without the other V - len(ids) hashes: the device sampler's uniforms of the
+    target row that will check a draft (the drafter draws with them, so a draft equals the target's own sample whenever
+    both laws put the noise's winner on the same token)."""
+    M = 0xFFFFFFFF
+    key = kref._fmix((((step & M) * 0x9E3779B1) + int(kref._fmix(torch.tensor(seed & M)))) & M)
+    h = kref._fmix((ids.long() * 0x85EBCA77 + key) & M)
+    return ((h >> 9).float() + 0.5) * kref.f32(1.1920928955078125e-07)
+
+
+class RingDrafter:
+    """The engine's DFlash-2 drafter (phase 3): the math of the module doc in kref #11 arithmetic (W4A16 GEMMs with bf16
+    inputs, drafter_conv / drafter_qk / drafter_residual_norm / drafter_swiglu, attention(block=p), drafter_head,
+    codebook_scores), dims from the drafter's config.json, so the CPU drafts are the GPU's. A context row's per-layer
+    K / V are computed once (extend) into the sequence's drafter ring bf16 [R, layers, 2 (K post-RoPE, V), kv heads,
+    128] (kvpool state 'dwin'; ARCHITECTURE §5) instead of re-projecting c every round. Target tables: model.embed_raw /
+    model.head_raw. Drafts at T > 0 use the target's own Gumbel uniforms (coupled_u); acceptance in the engine is
+    "the target's sample equals the draft", so drafts only decide how much a round verifies, never what is emitted.
+
+        dr = RingDrafter(path, model)
+        dr.extend([(seq, pos0, taps)])          # taps [n, 5, H] of positions pos0.. -> seq.dring, seq.dlo / dn
+        dr.draft([(seq, x0, temperature, seed, step)], k) -> [Draft]   anchor x0 at position seq.dn
+    """
+
+    def __init__(self, path, model):
+        import json
+
+        import kvpool
+        from model import R, TAP_LAYERS, Weights
+        with open(os.path.join(path, "config.json")) as f:
+            c = json.load(f)
+        dc = c["dflash_config"]
+        self.H, self.nq, self.nkv, self.hd = c["hidden_size"], c["num_attention_heads"], c["num_key_value_heads"], \
+            c["head_dim"]
+        self.L, self.ffn, self.eps = c["num_hidden_layers"], c["intermediate_size"], c["rms_norm_eps"]
+        self.theta, self.win = float(c["rope_parameters"]["rope_theta"]), c["sliding_window"]
+        self.block, self.mask, self.group = dc["block_size"], dc["mask_token_id"], dc["conv_group_size"]
+        assert (self.L, self.nkv, self.hd, self.win) == (kvpool.DL, kvpool.DKV, kvpool.HD, kvpool.W), c
+        assert tuple(dc["target_layer_ids"]) == TAP_LAYERS and self.H == model.d.H, (dc, self.H)
+        self.R, self.m, self.w = R, model, Weights(path)
+        self.ws2 = {n[: -len(".weight_scale_2")]: float(self.w.f32(n)) for n in self.w.loc
+                    if n.endswith(".weight_scale_2")}
+        f = self.w.f32
+        self.norm, self.hnorm = f("norm.weight"), f("hidden_norm.weight")
+        self.ln = [{n: f(f"layers.{i}.{n}.weight") for n in ("input_layernorm", "post_attention_layernorm",
+                                                              "self_attn.q_norm", "self_attn.k_norm")}
+                   for i in range(self.L)]
+
+    def state(self):
+        """(spec.Spec only checks it for presence: the context lives in the sequence's drafter ring.)"""
+        return True
+
+    def ring(self):
+        return torch.zeros(self.R, self.L, 2, self.nkv, self.hd, dtype=kref.BF)
+
+    def _nv(self, *names):
+        """(codes, scales, ws2) of linear(s), rows concatenated (model.Cuda repacks them: one GEMM when ws2 is shared)."""
+        return (torch.cat([self.w.get(n + ".weight") for n in names]),
+                torch.cat([self.w.get(n + ".weight_scale") for n in names]), self.ws2[names[0]])
+
+    def _lin(self, x, name):
+        return kref.gemm_w4a16(x.to(kref.BF), self.w.get(name + ".weight"), self.w.get(name + ".weight_scale"),
+                               self.ws2[name])
+
+    @torch.no_grad()
+    def extend(self, items):
+        """items [(seq, pos0, taps [n, 5, H])]: context rows c = bf16(rms(fc(taps)) * hidden_norm), then per layer
+        K = drafter_qk(c Wk, k_norm, pos), V = c Wv into seq.dring (slots pos % R; the last R rows of a long chunk).
+        One pass over the weights for every item."""
+        items = [(s, p + len(t) - len(t[-self.R:]), t[-self.R:]) for s, p, t in items if len(t)]
+        if items:
+            taps = torch.cat([t.reshape(len(t), -1) for _, _, t in items])
+            c = kref.drafter_residual_norm(self._lin(taps, "fc"), None, self.hnorm, self.eps)[1]
+            self.extend_rows([(s, p, len(t)) for s, p, t in items], c)
+
+    @torch.no_grad()
+    def extend_rows(self, items, c):
+        """extend() from the projected context rows c bf16 [sum n, H] of items [(seq, pos0, n)] (offline replays)."""
+        pos = torch.cat([torch.arange(p, p + n) for _, p, n in items])
+        sl, o = [], 0
+        for _, _, n in items:
+            sl.append(slice(o, o + n))
+            o += n
+        for i in range(self.L):
+            a = f"layers.{i}.self_attn."
+            k = kref.drafter_qk(self._lin(c, a + "k_proj").view(-1, self.nkv, self.hd), self.ln[i]["self_attn.k_norm"],
+                                pos, self.eps, self.theta).to(kref.BF)
+            v = self._lin(c, a + "v_proj").view(-1, self.nkv, self.hd).to(kref.BF)
+            for (s, _, _), q in zip(items, sl):
+                slot = kref.ring_slot(pos[q], self.R)
+                s.dring[slot, i, 0], s.dring[slot, i, 1] = k[q], v[q]
+        self._grow(items)
+
+    def _grow(self, items):
+        for s, p, n in items:  # positions [dlo, dn) valid: contiguous growth, else the context restarts here
+            end = p + n
+            s.dlo = min(s.dlo, p) if s.dlo <= p <= s.dn or p <= s.dlo <= end else p
+            s.dn = end
+            s.dlo = max(s.dlo, end - self.R)
+
+    @torch.no_grad()
+    def draft(self, items, k=BLOCK - 1):
+        """items [(seq, x0, temperature, seed, step)]: one round for every anchor (x0 at position seq.dn, the drafter
+        context [max(dlo, p - 2047), p) from seq.dring). step = the request's output count: the target row checking
+        draft j samples output step + j. -> [Draft] with ids, cand, conf (q is None: the engine accepts by equality)."""
+        B, A = self.block, len(items)
+        bpos = torch.cat([s.dn + torch.arange(B) for s, *_ in items])
+        X = self.m.embed_raw([t for _, x0, *_ in items for t in [x0] + [self.mask] * (B - 1)])
+        res, NG = None, self.H // self.group
+        for i in range(self.L):
+            p, ln = f"layers.{i}.", self.ln[i]
+            res, h = kref.drafter_residual_norm(X, res, ln["input_layernorm"], self.eps)
+            h = h.float()
+            coef = kref.mm(h, self.w.f32(p + "attention_conv.kernel_projection.weight").T).view(-1, 2, 2, NG)
+            base = self.w.f32(p + "attention_conv.base_kernel")
+            a = kref.drafter_conv(h, coef[:, 0], base[0], self.group, B)
+            q = kref.drafter_qk(self._lin(a, p + "self_attn.q_proj").view(-1, self.nq, self.hd), ln["self_attn.q_norm"],
+                                bpos, self.eps, self.theta).to(kref.BF)
+            kk = kref.drafter_qk(self._lin(a, p + "self_attn.k_proj").view(-1, self.nkv, self.hd),
+                                 ln["self_attn.k_norm"], bpos, self.eps, self.theta).to(kref.BF)
+            vv = self._lin(a, p + "self_attn.v_proj").view(-1, self.nkv, self.hd).to(kref.BF)
+            att = torch.empty(A * B, self.nq, self.hd, dtype=kref.BF)
+            for j, (s, *_) in enumerate(items):
+                r, P = slice(j * B, (j + 1) * B), s.dn
+                cp = torch.arange(max(s.dlo, P - (self.win - 1)), P)
+                ctx = s.dring[kref.ring_slot(cp, self.R), i]
+                att[r] = kref.attention(q[r], bpos[r], torch.cat([ctx[:, 0], kk[r]]), torch.cat([ctx[:, 1], vv[r]]),
+                                        torch.cat([cp, bpos[r]]), window=self.win, block=P)
+            o = self._lin(att.view(A * B, -1), p + "self_attn.o_proj")
+            res, h = kref.drafter_residual_norm(kref.drafter_conv(o, coef[:, 1], base[1], self.group, B), res,
+                                                ln["post_attention_layernorm"], self.eps)
+            h = h.float()
+            coef = kref.mm(h, self.w.f32(p + "mlp_conv.kernel_projection.weight").T).view(-1, 2, 2, NG)
+            base = self.w.f32(p + "mlp_conv.base_kernel")
+            mi = kref.drafter_conv(h, coef[:, 0], base[0], self.group, B)
+            gu = torch.cat([self._lin(mi, p + "mlp.gate_proj"), self._lin(mi, p + "mlp.up_proj")], -1)
+            X = kref.drafter_conv(self._lin(kref.drafter_swiglu(gu, self.ffn), p + "mlp.down_proj"), coef[:, 1],
+                                  base[1], self.group, B)
+        rows = kref.drafter_residual_norm(X, res, self.norm, self.eps)[1].view(A, B, self.H)[:, 1:].reshape(-1, self.H)
+        u, cand = self.m.head_raw(rows)                                       # [A (B - 1), 16]
+        g = kref.mm(rows.float(), self.w.f32("candidate_selector.hidden_projection.weight").T)
+        x0 = torch.tensor([x for _, x, *_ in items])
+        cv = cand.view(A, B - 1, K)
+        pred = torch.cat([x0.view(-1, 1, 1).expand(-1, 1, K), cv[:, :-1]], 1).reshape(-1)
+        rk = g.shape[1]
+        S = kref.codebook_scores(u, g, self.w.rows("candidate_selector.predecessor_codebook", pred).view(-1, K, rk),
+                                 self.w.rows("candidate_selector.successor_codebook", cand.reshape(-1)).view(-1, K, rk))
+        S = S.view(A, B - 1, K, K)
+        return [self._walk(cv[j, :k], S[j, :k], t, seed, step) for j, (_, _, t, seed, step) in enumerate(items)]
+
+    @staticmethod
+    def _walk(cand, S, temperature, seed, step):
+        ids, conf, prev = [], [], 0
+        for j in range(len(cand)):
+            row = S[j, prev]
+            conf.append(float(row.softmax(-1).max()))
+            if temperature > 0:
+                row = row / kref.f32(temperature) - torch.log(-torch.log(coupled_u(seed, step + j, cand[j])))
+            prev = int(row.argmax())
+            ids.append(int(cand[j, prev]))
+        return Draft(ids, cand, None, conf)
+
+
+class CudaDrafter(RingDrafter):
+    """RingDrafter on model.py's CUDA backend (ARCHITECTURE §6 "cuda drafter"; model.Cuda load_ / attach_drafter):
+    weights repacked on the device, context K / V in the engine's device drafter rings, taps read in place from the
+    tap buffer the target forward writes, the round and its draft selection on the device (one graph per bucket).
+    Same drafts as RingDrafter, bit for bit under emulated ops (tests/test_cuda_wiring.py). Sequences whose drafter
+    ring isn't one of the engine's (a standalone ring()) and taps that aren't the last forward's run on RingDrafter.
+
+        dr = CudaDrafter(path, model)      # weights on the device (before the pool is sized)
+        dr.attach(drings)                  # after model.cuda.attach: drings [slots + 1, R, 5, 2, 8, 128] (last = trash)
+    """
+
+    def __init__(self, path, model):
+        super().__init__(path, model)
+        self.c = model.cuda
+        self.c.load_drafter(self)
+
+    def attach(self, drings):
+        self.c.attach_drafter(drings)
+
+    def _mine(self, s):
+        return self.c.dring_slot(s.dring) is not None
+
+    @torch.no_grad()
+    def extend(self, items):
+        dev, host = [], []
+        for it in items:
+            ok = len(it[2]) and self._mine(it[0]) and self.c.tap_rows(it[2]) is not None
+            (dev if ok else host).append(it)
+        if host:
+            super().extend(host)
+        if dev:
+            self.c.drafter_extend([(s, p, self.c.tap_rows(t), len(t)) for s, p, t in dev])
+            self._grow([(s, p, len(t)) for s, p, t in dev])
+
+    @torch.no_grad()
+    def draft(self, items, k=BLOCK - 1):
+        mine = [self._mine(it[0]) for it in items]
+        out = [None] * len(items)
+        for flag, fn in ((True, self.c.drafter_round), (False, super().draft)):
+            ix = [i for i, m in enumerate(mine) if m == flag]
+            if ix:
+                for i, d in zip(ix, fn([items[i] for i in ix], k)):
+                    out[i] = d
         return out
