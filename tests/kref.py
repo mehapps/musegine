@@ -1,0 +1,639 @@
+"""Torch references for musegine's CUDA kernels (ARCHITECTURE §6 #1-12): each function's docstring is the kernel's
+contract (shapes, dtypes, layouts, rounding, reduction order); its body emulates that arithmetic in torch on the CPU.
+model.py's torch path is built only from these functions, and window A checks every CUDA kernel against them (§10.4).
+
+Conventions for every contract below
+- fp32 = IEEE binary32, round-to-nearest-even (RTNE). bf16(x) = RTNE fp32 -> bf16. No `--use_fast_math`: where an
+  operation order is given, the kernel uses `__fmul_rn` / `__fadd_rn` / `__fdiv_rn` / `__fsqrt_rn` so nvcc can't
+  contract a multiply and an add into an FMA. "x / y" means IEEE division, never x * (1 / y).
+- e4m3 = OCP float8 e4m3fn (max 448, no inf), converted RTNE with saturation (`cvt.rn.satfinite.e4m3x2.f32`).
+  e2m1 = NVFP4 element: magnitudes {0, .5, 1, 1.5, 2, 3, 4, 6}, RTNE (ties to the even mantissa: .25->0, .75->1,
+  1.25->1, 1.75->2, 2.5->2, 3.5->4, 5->4), saturating at 6; code = magnitude index | 8 if the sign bit of the value
+  being rounded is set (so -0.1 -> code 8, "-0"), as `cvt.rn.satfinite.e2m1x2.f32` does. Packed two per byte, element
+  2i in the low nibble.
+- NVFP4 tensor [..., n]: codes u8 [..., n/2] + e4m3 scale per 16 consecutive elements [..., n/16] (+ an fp32 global).
+  Weight value = e2m1(code) * e4m3(scale) * ws2 (ws2 = the checkpoint's `weight_scale_2`). e2m1 x e4m3 has <= 6
+  significant bits, so it is exact in bf16; ws2 is applied in fp32 in the GEMM epilogue, never folded into the tile.
+- R256 (canonical row reduction, bit-exact claims rely on it): a row of n fp32 values, lanes = 256 if n % 256 == 0
+  else 32 (n % 32 == 0 required). Lane j sums elements j, j + lanes, j + 2 lanes, ... in that order (sequential fp32
+  adds, starting from element j itself); then the lanes are halved: p[i] += p[i + lanes/2] for i < lanes/2, repeated
+  down to p[0] += p[1] (= a warp xor-butterfly read at lane 0). `rowsum` below.
+- GEMM accumulation is fp32 in any order (not bit-exact vs kref: judged within bf16-output error). A kernel's own
+  result must not depend on the row count or on which rows share the launch (batched == alone, verify row == single
+  row, chunked == whole): §6 kernel rules.
+- Positions are absolute token positions (int64 on the host, int32 in kernels; < 2^24 so float(pos) is exact).
+
+Model dimensions come from `Dims` in model.py (the real model: H 6656, 32 Q / 2 KV heads x 128, FFN 19968, 52 layers,
+vocab 202048; vision width 1536, 16 heads x 96, FFN 8960). The functions are dimension-generic so the CPU tests can
+run a tiny model with the same layout.
+
+On the CPU, torch's fp32 matmul takes a different (GEMV) path below 5 rows and its result then differs in the last
+bit, so `mm` pads the row count to a multiple of 8: every row's result is then independent of the row count, and the
+torch path is itself batched == alone and chunked == whole, bit for bit (tests/test_phase2_engine.py)."""
+import math
+
+import torch
+import torch.nn.functional as F
+
+F8 = torch.float8_e4m3fn
+BF = torch.bfloat16
+E2M1 = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6])
+SPLIT = 512        # attention key split: keys are cut at absolute positions that are multiples of SPLIT
+PART = 128         # edit / amax partial tile: output columns [128 j, 128 j + 128)
+ACT_RANGE = 2688.0  # dynamic NVFP4 activation global scale = 2688 / row amax (= 448 * 6, the QAT recipe)
+NCHUNK = 4096      # (torch only) weight rows dequantized at a time, bounds host memory
+
+
+def f32(x):
+    return torch.tensor(x, dtype=torch.float32)
+
+
+def bf(x):
+    """bf16(x) kept in fp32 storage (RTNE)."""
+    return x.to(BF).float()
+
+
+def mm(a, b):
+    """fp32 a [M, K] @ b [K, N] with M padded to a multiple of 8 (see the module doc): row-count independent."""
+    M = a.shape[0]
+    pad = -M % 8 if M < 64 else 0
+    if pad:
+        a = torch.cat([a, a.new_zeros(pad, a.shape[1])])
+    return (a @ b)[:M]
+
+
+def rowsum(x):
+    """R256 reduction of the last dim (module doc)."""
+    n = x.shape[-1]
+    lanes = 256 if n % 256 == 0 else 32
+    assert n % lanes == 0, n
+    p = x.reshape(*x.shape[:-1], n // lanes, lanes)
+    acc = p[..., 0, :].clone()
+    for i in range(1, n // lanes):
+        acc = acc + p[..., i, :]
+    while acc.shape[-1] > 1:
+        h = acc.shape[-1] // 2
+        acc = acc[..., :h] + acc[..., h:]
+    return acc[..., 0]
+
+
+def rms_rsqrt(x, eps):
+    """r = 1 / sqrt(R256(x * x) / n + eps), all fp32 (x * x rounded per element; IEEE sqrt and divisions)."""
+    n = x.shape[-1]
+    return 1.0 / torch.sqrt(rowsum(x * x) / f32(n) + f32(eps))
+
+
+# ------------------------------------------------------------------------------------------------ NVFP4 / MXFP8
+
+def e2m1_codes(q):
+    """fp32 q (already divided by its block scale) -> e2m1 codes u8 (module doc rounding and sign rule)."""
+    a = q.abs()
+    i = torch.zeros(q.shape, dtype=torch.uint8)
+    for th, v, strict in ((0.25, 1, True), (0.75, 2, False), (1.25, 3, True), (1.75, 4, False), (2.5, 5, True),
+                          (3.5, 6, False), (5.0, 7, True)):
+        i = torch.where(a > th if strict else a >= th, torch.tensor(v, dtype=torch.uint8), i)
+    return i | (torch.signbit(q).to(torch.uint8) << 3)
+
+
+def e4m3(x):
+    """fp32 x >= 0 -> e4m3 (RTNE, saturating at 448)."""
+    return x.clamp(max=448.0).to(F8)
+
+
+def pack(codes):
+    c = codes.reshape(*codes.shape[:-1], -1, 2)
+    return c[..., 0] | (c[..., 1] << 4)
+
+
+def unpack(packed):
+    return torch.stack([packed & 15, packed >> 4], -1).flatten(-2)
+
+
+def nvfp4_quant(x, gs):
+    """#5 / #12 NVFP4 quantization of x fp32 [..., n] (n % 16 == 0) with global scale gs (fp32 scalar or [...] per row).
+    Block of 16: amax = max |x| (exact); scale = e4m3((amax / 6) * gs); q = (x * gs) / scale if scale > 0 else +0;
+    code = e2m1(q). -> (codes packed u8 [..., n/2], scales e4m3 [..., n/16]). Bit-exact. (ref.nvfp4_fake returns
+    nvfp4_dequant(...) / gs of this.)"""
+    shape = x.shape
+    xb = x.reshape(*shape[:-1], -1, 16)
+    gs = torch.as_tensor(gs, dtype=torch.float32)
+    g = gs.reshape(*gs.shape, 1, 1) if gs.dim() else gs
+    sc = e4m3((xb.abs().amax(-1, keepdim=True) / f32(6.0)) * g)
+    s = sc.float()
+    q = torch.where(s > 0, (xb * g) / torch.where(s > 0, s, 1.0), 0.0)
+    return pack(e2m1_codes(q).reshape(shape)), sc.reshape(*shape[:-1], -1)
+
+
+def nvfp4_dequant(packed, scales):
+    """codes [..., n/2] + e4m3 scales [..., n/16] -> fp32 e2m1(code) * scale (exact; times ws2 / 1 / gs is the
+    consumer's)."""
+    v = E2M1[unpack(packed).long()]
+    return (v.reshape(*v.shape[:-1], -1, 16) * scales.float()[..., None]).reshape(v.shape)
+
+
+def mxfp8_dequant(w, e8m0):
+    """MXFP8 weight: e4m3 [N, K] x 2^(e - 127) per 32 inputs (e8m0 u8 [N, K/32]) -> fp32, exact (also exact in bf16)."""
+    return (w.float().reshape(w.shape[0], -1, 32) * torch.exp2(e8m0.float() - 127)[..., None]).reshape(w.shape)
+
+
+def act_scale(amax):
+    """Dynamic per-token global scale: gs = 2688 / max(amax, 1e-12) (fp32, IEEE division)."""
+    return f32(ACT_RANGE) / amax.clamp(min=1e-12)
+
+
+# ------------------------------------------------------------------------------------------------ #5 glue
+
+def embed_rows(packed, scales, ws2, eps):
+    """#5 embedding gather + norm. packed/scales: the gathered embed_tokens rows (u8 [T, H/2], e4m3 [T, H/16]); ws2
+    fp32. e = (e2m1 * scale) * ws2 (fp32, that order); x = e * rms_rsqrt(e, eps) (weightless RMSNorm, no gain).
+    -> fp32 [T, H] (the residual stream). Bit-exact."""
+    e = nvfp4_dequant(packed, scales) * f32(ws2)
+    return e * rms_rsqrt(e, eps)[:, None]
+
+
+def prenorm(x, gain, eps):
+    """#5 pre-norm (prologue of #2): x fp32 [T, H] residual, gain fp32 [H] = fp32(1 + w) (computed once at load; final
+    norm: w itself). h = (x * r) * gain with r = rms_rsqrt(x, eps); -> bf16(h) [T, H]. Bit-exact."""
+    return ((x * rms_rsqrt(x, eps)[:, None]) * gain).to(BF)
+
+
+def prenorm_quant(x, gain, eps):
+    """#5 pre-FFN norm + NVFP4 act-quant (prologue of #1): h = (x * r) * gain in fp32 (as prenorm, not rounded to bf16),
+    gs = act_scale(max |h| over the row), (codes, scales) = nvfp4_quant(h, gs). -> (codes u8 [T, H/2], scales e4m3
+    [T, H/16], gs fp32 [T]). Bit-exact."""
+    h = (x * rms_rsqrt(x, eps)[:, None]) * gain
+    gs = act_scale(h.abs().amax(-1))
+    return (*nvfp4_quant(h, gs), gs)
+
+
+def post_edit_residual(x, y, cparts, v, s, gain, eps):
+    """#5 post-norm + edit apply + residual (ARCHITECTURE §3.4; fused into the next GEMM's prologue at decode).
+    x fp32 [T, H] residual (updated in place and returned), y fp32 [T, H] the writer's output (#1 down / #2 o_proj),
+    cparts fp32 [T, H/128] its edit partials (or None: no edit), v fp32 [H] unit edit vector, s fp32, gain = fp32(1 + w)
+    of the post-norm, eps 1e-8.
+      c = cparts summed sequentially in tile order (((p0 + p1) + p2) + ...); t = s * c
+      y' = y - t * v          (per element: __fsub_rn(y, __fmul_rn(t, v)))
+      z  = (y' * rms_rsqrt(y', eps)) * gain
+      x += z                  (fp32)
+    Σy'² is reduced here from y' (R256), not from epilogue partials: the row is read anyway, and it avoids
+    Σy² - c² cancellation (phase 2 change to §3.4). Bit-exact. Returns (x, z)."""
+    if cparts is not None:
+        c = cparts[:, 0].clone()
+        for j in range(1, cparts.shape[1]):
+            c = c + cparts[:, j]
+        y = y - (f32(s) * c)[:, None] * v
+    z = (y * rms_rsqrt(y, eps)[:, None]) * gain
+    x += z
+    return x, z
+
+
+def edit_partials(y, v):
+    """Edit partials of a writer epilogue (#1 down, #2 o_proj): y fp32 [T, H] (the stored output), v fp32 [H] ->
+    fp32 [T, H/128]: tile j covers columns [128 j, 128 j + 128); lane l (32 lanes) owns columns 128 j + 4 l .. + 3 and
+    sums ((v0 y0 + v1 y1) + v2 y2) + v3 y3 (separate __fmul_rn / __fadd_rn), then the 32 lanes are halved (R256's tree)
+    to the tile's partial. Computed from the fp32 y the epilogue stores. Bit-exact."""
+    T, H = y.shape
+    p = (y * v).view(T, H // PART, 32, 4)
+    acc = ((p[..., 0] + p[..., 1]) + p[..., 2]) + p[..., 3]
+    while acc.shape[-1] > 1:
+        h = acc.shape[-1] // 2
+        acc = acc[..., :h] + acc[..., h:]
+    return acc[..., 0]
+
+
+def sigmoid(g):
+    """1 / (1 + expf(-g)), fp32 (expf: CUDA's accurate expf, <= 1 ulp from torch.exp; not bit-exact)."""
+    return 1.0 / (1.0 + torch.exp(-g))
+
+
+def silu(g):
+    """g / (1 + expf(-g)), fp32."""
+    return g / (1.0 + torch.exp(-g))
+
+
+# ------------------------------------------------------------------------------------------------ #2 / #7 W4A16
+
+def gemm_w4a16(x, w, ws, ws2, rows=None):
+    """#2 (decode, T <= 64, swap-AB) / #7 (prefill) / #11 (drafter, T = 16) W4A16 GEMM.
+    x bf16 [T, K]; w NVFP4 codes u8 [N, K/2], ws e4m3 [N, K/16] (K % 16 == 0), ws2 fp32. -> fp32 [T, N]:
+      out[t, n] = (Σ_k x[t, k] * W[n, k]) * ws2,   W = e2m1(code) * e4m3(scale), exact in bf16
+    fp32 accumulation, any order; the ws2 multiply is the epilogue's single rounding. rows: only weight rows
+    [a, b) (torch only). Shapes in use: q|k|v|gate 8704 x 6656 (one GEMM: the four share ws2), o_proj 6656 x 4096,
+    lm_head 202048 x 6656 (+ #2c), ViT fc1 8960 x 1536 (bf16 in, + bias); drafter (T = 16): q 4096 x 6656, k|v
+    1024 x 6656 each, o 6656 x 4096, gate|up 19968 x 6656 each, down 6656 x 19968 (W4A16 there), fc 6656 x 33280."""
+    a, b = rows or (0, w.shape[0])
+    xf = x.float()
+    out = torch.empty(x.shape[0], b - a)
+    for i in range(a, b, NCHUNK):
+        j = min(b, i + NCHUNK)
+        out[:, i - a:j - a] = mm(xf, nvfp4_dequant(w[i:j], ws[i:j]).T)
+    return out * f32(ws2)
+
+
+def qkvg_epilogue(acc, nh, nkv, hd, qk_scale, eps, cos=None, sin=None):
+    """#2a q|k|v|gate epilogue. acc fp32 [T, (nh + 2 nkv) hd + nh hd] = the fused GEMM output (columns q | k | v | gate;
+    an N-tile covers whole 128-wide heads). Per head (R256 over 128 = 32 lanes x 4):
+      q = (q * rms_rsqrt(q, eps)) * qk_scale  (3.87 as fp32);  k = k * rms_rsqrt(k, eps)  (weightless qk-norm)
+      sliding layers (cos/sin given): RoPE on q and k (rope below); global layers: none (NoPE)
+    -> q bf16 [T, nh, hd]; k fp32 [T, nkv, hd]; v fp32 [T, nkv, hd]; gate bf16 [T, nh * hd] (pre-sigmoid).
+    k / v go to the KV write: sliding -> bf16 ring (kv_ring_write), global -> NVFP4 pages (kv_page_write). Bit-exact
+    given acc and cos / sin."""
+    T = acc.shape[0]
+    q, k, v, g = acc.split([nh * hd, nkv * hd, nkv * hd, nh * hd], -1)
+    q, k, v = q.reshape(T, nh, hd), k.reshape(T, nkv, hd), v.reshape(T, nkv, hd).clone()
+    q = (q * rms_rsqrt(q, eps)[..., None]) * f32(qk_scale)
+    k = k * rms_rsqrt(k, eps)[..., None]
+    if cos is not None:
+        q, k = rope(q, cos, sin), rope(k, cos, sin)
+    return q.to(BF), k, v, g.to(BF)
+
+
+def rope_tables(pos, hd, theta):
+    """cos / sin fp32 [T, hd] for positions pos (int64 [T]): inv = 1 / theta^(i / hd) for i = 0, 2, .., hd - 2 as torch
+    computes it in fp32 (a table uploaded by the host, not recomputed on the device); angle = float(pos) * inv (fp32
+    multiply); duplicated NEOX-style [a | a]; cos / sin: CUDA cosf / sinf (accurate; <= 1 ulp from torch, the only
+    non-bit-exact step of the q|k epilogue)."""
+    inv = 1.0 / theta ** (torch.arange(0, hd, 2, dtype=torch.float32) / hd)
+    a = pos.float()[:, None] * inv
+    a = torch.cat([a, a], -1)
+    return a.cos(), a.sin()
+
+
+def rope(x, cos, sin):
+    """NEOX rotate-half RoPE, fp32. x [T, heads, d], cos/sin [T, d]: for i < d/2 (x1 = x[i], x2 = x[i + d/2]):
+    out[i] = x1 * c + (-(x2 * s)); out[i + d/2] = x2 * c + x1 * s (two products, then one add; bit-exact)."""
+    h = x.shape[-1] // 2
+    x1, x2 = x[..., :h], x[..., h:]
+    c, s = cos[:, None], sin[:, None]
+    return torch.cat([x1 * c[..., :h] + (-(x2 * s[..., :h])), x2 * c[..., h:] + x1 * s[..., h:]], -1)
+
+
+def lm_head_softcap(h, w, ws, ws2, out_mult, softcap, rows=None):
+    """#2c lm_head + output multiplier + softcap. h bf16 [T, H] (final norm output, prenorm with gain w);
+    -> logits fp32 [T, V] = softcap * tanhf(acc * c), acc = Σ h W (fp32, any order), c = fp32(ws2 * out_mult / softcap)
+    computed on the host in double then rounded once. tanhf: CUDA's accurate tanhf (not bit-exact)."""
+    c = f32(float(ws2) * out_mult / softcap)
+    a, b = rows or (0, w.shape[0])
+    out = gemm_w4a16(h, w, ws, 1.0, (a, b))
+    return f32(softcap) * torch.tanh(out * c)
+
+
+# ------------------------------------------------------------------------------------------------ #1 / #6 W4A4
+
+def gemm_w4a4(a, as_, gs, w, ws, ws2, rows=None):
+    """#1 (decode, swap-AB, raw `mxf4nvf4` block-scaled MMA) / #6 (prefill, CUTLASS SM120 block-scaled) W4A4 GEMM.
+    a: NVFP4 activations codes u8 [T, K/2], scales e4m3 [T, K/16], gs fp32 [T] (their global scale); w / ws / ws2 the
+    NVFP4 weight. -> fp32 [T, N]: out[t, n] = (Σ_k A[t, k] W[n, k]) * alpha[t], A = e2m1 * e4m3 (exact), alpha[t] =
+    ws2 / gs[t] (fp32 IEEE division, once per row). fp32 accumulation, any order."""
+    r0, r1 = rows or (0, w.shape[0])
+    A = nvfp4_dequant(a, as_)
+    out = torch.empty(A.shape[0], r1 - r0)
+    for i in range(r0, r1, NCHUNK):
+        j = min(r1, i + NCHUNK)
+        out[:, i - r0:j - r0] = mm(A, nvfp4_dequant(w[i:j], ws[i:j]).T)
+    return out * (f32(ws2) / gs)[:, None]
+
+
+def swiglu_epilogue(gu, ffn):
+    """#1a / #6a gate|up epilogue: gu fp32 [T, 2 ffn] = the fused gate|up GEMM output (logically [gate | up]: the two
+    weights share ws2; the kernel interleaves their rows at load so a tile holds both halves of each column).
+      m = bf16(silu(gate) * up)          (silu: g / (1 + expf(-g)), then one fp32 multiply)
+      amax partials: per row and 128-column tile of m, max |m| (exact)
+    -> (m bf16 [T, ffn], amax fp32 [T, ffn / 128]). The down GEMM's prologue finishes the quant: down_act_quant.
+    (Phase 2 change: the per-token global scale needs the whole row's amax, which no single gate|up tile has, so the
+    epilogue stores bf16 m + partials instead of NVFP4 directly: 40 KB per row; 327 MB at an 8k-row prefill step.)"""
+    g, u = gu[:, :ffn], gu[:, ffn:]
+    m = (silu(g) * u).to(BF)
+    return m, m.float().abs().reshape(len(m), -1, PART).amax(-1)
+
+
+def down_act_quant(m, amax):
+    """#1b prologue of the down GEMM: gs = act_scale(max over the partials), (codes, scales) = nvfp4_quant(fp32(m), gs).
+    -> (codes u8 [T, ffn/2], scales e4m3 [T, ffn/16], gs fp32 [T]). Bit-exact."""
+    gs = act_scale(amax.amax(-1))
+    return (*nvfp4_quant(m.float(), gs), gs)
+
+
+# ------------------------------------------------------------------------------------------------ #12 KV write, copies
+
+def kv_page_write(k, v):
+    """#12 global-layer KV write (epilogue of #2a): k (after qk-norm), v fp32 [T, nkv, hd] -> NVFP4 with global scale
+    1.0: nvfp4_quant(x, 1.0) per 16 along head_dim. -> {'k': u8 [T, nkv, hd/2], 'ks': e4m3 [T, nkv, hd/16], 'v',
+    'vs'}, the kvpool PAGE_LAYOUT rows of one layer. Token at position p goes to page slot tbl[p // 256] * 256 + p %
+    256 (index math: kvpool.KVPool.put). Bit-exact."""
+    k8, ks = nvfp4_quant(k, 1.0)
+    v8, vs = nvfp4_quant(v, 1.0)
+    return {'k': k8, 'ks': ks, 'v': v8, 'vs': vs}
+
+
+def kv_page_read(rows):
+    """Dequantize page rows {'k', 'ks', 'v', 'vs'} [n, nkv, ...] -> (k, v) fp32 [n, nkv, hd] (exact; bf16-exact)."""
+    return nvfp4_dequant(rows['k'], rows['ks']), nvfp4_dequant(rows['v'], rows['vs'])
+
+
+def ring_slot(pos, R):
+    """Sliding ring slot of position pos: pos % R (R = 2112 = 2048 + 64 verify rows)."""
+    return pos % R
+
+
+def kv_ring_write(ring, layer, pos, k, v):
+    """#12 sliding KV write: ring bf16 [R, n_sliding, 2, nkv, hd] (K post-RoPE, V); rows of positions pos (int64 [T])
+    -> slots pos % R. k / v fp32 -> bf16. A prefill chunk writes only its last min(T, R) positions (its attention reads
+    the chunk's own keys from scratch). Bit-exact."""
+    R = ring.shape[0]
+    keep = slice(max(0, len(pos) - R), None)
+    s = ring_slot(pos[keep], R)
+    ring[s, layer, 0] = k[keep].to(BF)
+    ring[s, layer, 1] = v[keep].to(BF)
+
+
+def snapshot_copy(ring, P, W):
+    """#12 window snapshot: ring -> state 'win' bf16 [min(P, W), n_sliding, 2, nkv, hd], row i = position
+    P - rows + i (slot (P - rows + i) % R). Restore is the inverse copy. Exact."""
+    rows = min(P, W)
+    return ring[ring_slot(torch.arange(P - rows, P), ring.shape[0])].clone()
+
+
+def snapshot_restore(ring, win, P):
+    ring[ring_slot(torch.arange(P - len(win), P), ring.shape[0])] = win
+
+
+# ---------------------------------------------------------------------------------------------- #3 / #4 / #8 attention
+
+def attention(q, qpos, k, v, kpos, window=None, causal=True, gate=None, scale=None, block=None):
+    """#3 decode global (NVFP4 pages, split-K), #4 decode sliding (bf16 ring), #8 prefill (global causal / sliding
+    window / bidirectional ViT). One query group of one sequence:
+      q bf16 [Tq, nh, d] at positions qpos (int64 [Tq]); k / v [Tk, nkv, d] (bf16 values: ring rows, or NVFP4 page rows
+      dequantized, exact in bf16) at positions kpos (int64 [Tk], ascending); GQA: q head h reads kv head h // (nh/nkv).
+      Visible: kpos <= qpos (causal), and qpos - kpos < window (sliding); bidirectional (ViT): every key of the set.
+      block = b (DFlash-2 drafter, #11): keys at kpos >= b (the 16-row block itself) are visible to every query
+      regardless of position (is_causal false inside the block); context keys kpos < b follow the causal + window
+      rule (window 2048: (p + i) - t <= 2047).
+      Scores s = fp32(q . k) * fp32(d^-0.5).
+      Keys are split at kpos multiples of SPLIT = 512 (ViT: index multiples of 512 within the attended set). Per split:
+        m_s = max visible s (-inf if none); p = expf(s - m_s) (0 if not visible); l_s = R256 sum of p over the split's
+        512 slots (masked slots hold 0); o_s = Σ bf16(p) * v (fp32 accumulation, any order).
+      Combine in ascending split order (online softmax, fp32), from (m, l, o) = (-inf, 0, 0): mn = max(m, m_s);
+        a = expf(m - mn), b = expf(m_s - mn) (0 for -inf); l = l a + l_s b; o = o a + o_s b; m = mn. out = o / l.
+      Epilogue: gate bf16 [Tq, nh * d] given -> bf16(out * sigmoid(gate)) (text layers); else bf16(out).
+    -> bf16 [Tq, nh, d]. The splits sit at absolute positions, so prefill chunked == whole and decode rows == prefill
+    rows; verify rows sharing a launch don't change each other's result. Tolerance vs kref (expf, accumulation)."""
+    Tq, nh, d = q.shape
+    nkv = k.shape[1]
+    g = nh // nkv
+    scale = f32(d ** -0.5) if scale is None else f32(scale)
+    qf = q.float()
+    m = torch.full((Tq, nh), float('-inf'))
+    l = torch.zeros(Tq, nh)  # noqa: E741
+    o = torch.zeros(Tq, nh, d)
+    if causal or window:
+        lo, hi = int(kpos[0]) // SPLIT, int(kpos[-1]) // SPLIT
+        base = [s * SPLIT for s in range(lo, hi + 1)]
+        cut = torch.searchsorted(kpos, torch.tensor(base + [(hi + 1) * SPLIT])).tolist()
+    else:
+        base = None
+        cut = list(range(0, len(kpos), SPLIT)) + [len(kpos)]
+    for si in range(len(cut) - 1):
+        idx = torch.arange(cut[si], cut[si + 1])
+        if not len(idx):
+            continue
+        # fixed 512-slot block (keys at their offset inside the split): shapes don't depend on the query count
+        slot = (kpos[idx] - base[si]) if base is not None else idx - si * SPLIT
+        kb = torch.zeros(SPLIT, nkv, d)
+        vb = torch.zeros(SPLIT, nkv, d)
+        kb[slot], vb[slot] = k[idx].float(), v[idx].float()
+        vis = torch.zeros(Tq, SPLIT, dtype=torch.bool)
+        if base is not None:
+            kp = torch.full((SPLIT,), -1 << 40, dtype=torch.long)
+            kp[slot] = kpos[idx]
+            ok = torch.zeros(SPLIT, dtype=torch.bool)
+            ok[slot] = True
+            vis = ok[None] & (kp[None] <= qpos[:, None])
+            if window:
+                vis &= qpos[:, None] - kp[None] < window
+            if block is not None:
+                vis |= ok[None] & (kp[None] >= block)
+        else:
+            vis[:, slot] = True
+        for h in range(nkv):
+            qh = qf[:, h * g:(h + 1) * g].reshape(-1, d)                       # [Tq g, d]
+            s = mm(qh, kb[:, h].T).view(Tq, g, SPLIT) * scale
+            s = s.masked_fill(~vis[:, None], float('-inf'))
+            ms = s.amax(-1)
+            p = torch.where(vis[:, None], torch.exp(s - torch.where(ms > float('-inf'), ms, 0.0)[..., None]), 0.0)
+            ls = rowsum(p)
+            os_ = mm(bf(p).reshape(-1, SPLIT), vb[:, h]).view(Tq, g, d)
+            mo, lo_, oo = m[:, h * g:(h + 1) * g], l[:, h * g:(h + 1) * g], o[:, h * g:(h + 1) * g]
+            mn = torch.maximum(mo, ms)
+            safe = torch.where(mn > float('-inf'), mn, 0.0)
+            wo = torch.where(mo > float('-inf'), torch.exp(mo - safe), 0.0)
+            ws_ = torch.where(ms > float('-inf'), torch.exp(ms - safe), 0.0)
+            # sequential combine == "rescale the running sum" with the same roundings as the all-at-once formula when
+            # the running max doesn't move; the kernel uses the same running form (online softmax across splits)
+            l[:, h * g:(h + 1) * g] = lo_ * wo + ls * ws_
+            o[:, h * g:(h + 1) * g] = oo * wo[..., None] + os_ * ws_[..., None]
+            m[:, h * g:(h + 1) * g] = mn
+    out = o / l[..., None]
+    if gate is not None:
+        return (out.reshape(Tq, -1) * sigmoid(gate.float())).to(BF).view(Tq, nh, d)
+    return out.to(BF)
+
+
+# ------------------------------------------------------------------------------------------------ #10 ViT
+
+def layer_norm(x, w, b, eps=1e-5):
+    """ViT LayerNorm, fp32: mean = R256(x) / n; xc = x - mean; var = R256(xc * xc) / n;
+    y = (xc * (1 / sqrt(var + eps))) * w + b (w, b fp32 from bf16). Bit-exact."""
+    n = f32(x.shape[-1])
+    xc = x - (rowsum(x) / n)[:, None]
+    r = 1.0 / torch.sqrt(rowsum(xc * xc) / n + f32(eps))
+    return (xc * r[:, None]) * w + b
+
+
+def gelu(x):
+    """Exact (erf) GELU in fp32: 0.5 x (1 + erff(x / sqrt 2)) (CUDA erff; not bit-exact)."""
+    return F.gelu(x)
+
+
+def patch_embed(pixels, w, pos_table, idx, wt):
+    """#10 patch embedding + position embedding. pixels fp32 [n, 1176] (processor output), w fp32 (from bf16)
+    [width, 1176]: fp32 GEMM (CUDA cores or 3xTF32; the pixels are not bf16-exact, so no bf16 MMA here).
+    Position rows: 4 bilinear taps of the 32 x 32 table, ((t0 w0 + t1 w1) + t2 w2) + t3 w3 in fp32 (idx / wt:
+    ref.pos_embed_taps). -> fp32 [n, width]."""
+    t = pos_table[idx]                                    # [n, 4, width]
+    pos = ((t[:, 0] * wt[:, 0, None] + t[:, 1] * wt[:, 1, None]) + t[:, 2] * wt[:, 2, None]) + t[:, 3] * wt[:, 3, None]
+    return mm(pixels.float(), w.T) + pos
+
+
+def vit_linear(x, w, bias, ws2=None):
+    """#10 ViT linear, weight-only (phase 0 choice: bf16 activations): x bf16 [n, K]; w = the exact dequantized weight
+    (MXFP8 e4m3 x 2^e, or NVFP4 e2m1 x e4m3 for fc1 with ws2 in the epilogue, or BF16) as bf16 [N, K]; bias fp32.
+    -> fp32 acc * ws2 (if NVFP4) + bias. fp32 accumulation, any order."""
+    out = mm(x.float(), w.float().T)
+    if ws2 is not None:
+        out = out * f32(ws2)
+    return out + bias
+
+
+def video_pool(x, t, h, w):
+    """#10 Glimmer 1.5 2x2 video pool before the shuffle: x fp32 [t h w, D] raster per frame pair -> [t (h/2)(w/2), D],
+    ((x00 + x01) + x10) + x11 then * 0.25 (fp32; exact scaling)."""
+    d = x.shape[-1]
+    y = x.view(t, h // 2, 2, w // 2, 2, d)
+    return ((((y[:, :, 0, :, 0] + y[:, :, 0, :, 1]) + y[:, :, 1, :, 0]) + y[:, :, 1, :, 1]) * 0.25).reshape(-1, d)
+
+
+def pixel_shuffle(x, h, w):
+    """#10 2x2 pixel shuffle (index permutation, exact): [h w, d] -> [(h/2)(w/2), 4 d], feature c of sub-patch j
+    (raster in the 2x2 block) at 4 c + j."""
+    d = x.shape[-1]
+    x = x.view(h // 2, 2, w // 2, 2, d).permute(0, 2, 1, 3, 4).reshape(-1, 4, d)
+    return x.transpose(1, 2).reshape(-1, 4 * d)
+
+
+# ------------------------------------------------------------------------------------------------ #9 sampler
+
+def _fmix(h):
+    """murmur3 fmix32 on uint32 values held in int64."""
+    M = 0xFFFFFFFF
+    h = h & M
+    h ^= h >> 16
+    h = (h * 0x85EBCA6B) & M
+    h ^= h >> 13
+    h = (h * 0xC2B2AE35) & M
+    return h ^ (h >> 16)
+
+
+def gumbel_u(seed, step, V):
+    """#9 noise uniforms for one row: key = fmix(uint32(step) * 0x9E3779B1 + fmix(uint32(seed))) (uint32 wraparound),
+    h = fmix(uint32(v) * 0x85EBCA77 + key) per token v, u = (float(h >> 9) + 0.5) * 2^-23 in (0, 1), never 1.0
+    (lesson 8: 23 bits). Bit-exact (integer math + exact fp32 ops). -> fp32 [V]."""
+    M = 0xFFFFFFFF
+    key = _fmix((((step & M) * 0x9E3779B1) + int(_fmix(torch.tensor(seed & M)))) & M)
+    h = _fmix((torch.arange(V, dtype=torch.int64) * 0x85EBCA77 + key) & M)
+    return ((h >> 9).float() + 0.5) * f32(1.1920928955078125e-07)
+
+
+def process_logits(x, bias=None, counts=None, seen=None, rep=1.0, freq=0.0, pres=0.0, ban=(), bits=None):
+    """#9 logit processing, one row x fp32 [V] (a copy is returned), in this order (each fp32, bit-exact):
+      x += bias (dense fp32 [V])
+      repetition r != 1: for tokens seen in the prompt or generated: x / r if x > 0 else x * r
+      x -= freq * count + pres * (count > 0)   (count int [V] = times generated so far)
+      ban (min_tokens: EOS / EOT / stop ids) -> -inf;  grammar bitmask (int32 [ceil(V/32)], bit j of word w = token
+      32 w + j allowed) -> -inf where 0."""
+    x = x.clone()
+    if bias is not None:
+        x += bias
+    if counts is not None and (rep != 1.0 or freq or pres):
+        sn = seen | (counts > 0)
+        if rep != 1.0:
+            x = torch.where(sn, torch.where(x > 0, x / f32(rep), x * f32(rep)), x)
+        x -= f32(freq) * counts.float() + f32(pres) * (counts > 0).float()
+    if ban:
+        x[list(ban)] = float('-inf')
+    if bits is not None:
+        V = x.shape[0]
+        ok = (bits.long()[torch.arange(V) // 32] >> (torch.arange(V) % 32)) & 1
+        x = torch.where(ok != 0, x, float('-inf'))
+    return x
+
+
+def sample_threshold(x, temp, top_p, top_k, min_p):
+    """#9 kept-set threshold of one processed row (fp32): y = x / t (t = temp, or 1 when greedy); sorted descending;
+    top-k (0 < k < V): thr_k = k-th largest y (ties kept); top-p < 1: p = softmax over the top-k prefix (others -inf),
+    keep = #{i: (cumsum(p)_i - p_i) < top_p}, >= 1 (sequential fp32 cumsum in sorted order); thr = max(thr_k, y of the
+    keep-th); min-p > 0: thr = max(thr, max y + logf(min_p)). -> fp32 thr (-inf: everything kept)."""
+    V = x.shape[0]
+    t = f32(temp if temp > 0 else 1.0)
+    y = x / t
+    thr = f32(float('-inf'))
+    if (0 < top_k < V) or top_p < 1:
+        ys = y.sort(descending=True).values
+        k = top_k if 0 < top_k < V else V
+        thr = ys[k - 1]
+        if top_p < 1:
+            yk = torch.where(torch.arange(V) < k, ys, float('-inf'))
+            p = yk.softmax(-1)
+            keep = max(1, int(((p.cumsum(-1) - p) < top_p).sum()))
+            thr = torch.maximum(thr, ys[keep - 1])
+    if min_p > 0:
+        thr = torch.maximum(thr, y.amax() + math.log(min_p))
+    return thr
+
+
+def sample_pick(x, temp, thr, seed, step):
+    """#9 pick: greedy (temp <= 0): the first index of max x. Else y = x / temp, s = y - logf(-logf(u)) (u: gumbel_u)
+    over the kept set y >= thr (others -inf), token = first index of max s. The kernel reduces per 4096-token block
+    (max, first index) then takes the block winner with the largest value, the first block on ties: same as a global
+    first-argmax. Bit-exact given u (logf: CUDA's accurate logf; a near tie in s can flip on a 1-ulp difference)."""
+    if temp <= 0:
+        return int(x.argmax())
+    y = x / f32(temp)
+    s = y - torch.log(-torch.log(gumbel_u(seed, step, x.shape[0])))
+    s = torch.where(y >= thr, s, float('-inf'))
+    return int(s.argmax())
+
+
+def logprobs(x, tok, k):
+    """Logprob of tok and the top k (id, logprob) of the processed row x (before temperature / top-k / top-p):
+    log_softmax = (x - max) - logf(Σ expf(x - max)); ties by lowest id."""
+    lp = x.log_softmax(-1)
+    v, i = lp.topk(k) if k else (lp[:0], torch.zeros(0, dtype=torch.long))
+    return float(lp[tok]), list(zip(i.tolist(), v.tolist()))
+
+
+# ------------------------------------------------------------------------------------------------ #11 drafter pieces
+# Contracts follow dflash2.py (the DFlash-2 reference; its module doc is the spec). The drafter's linears are #2 /
+# #7 W4A16 at T = 16 rows per anchor (shapes in gemm_w4a16), its attention is `attention(..., window=2048,
+# block=p)` with 32 q / 8 kv heads, its norms are RMSNorm with gain w (not 1 + w), eps 1e-5.
+
+def drafter_conv(y, delta, base, group=16, rows=16):
+    """#11 DFlash-2 two-tap grouped conv (dflash2.conv) along each block of 16 rows: y fp32 [n, H] (whole blocks),
+    delta fp32 [n, 2 taps, H / group] (one side of `normed input @ kernel_projection^T`, viewed [n, side, tap, group]),
+    base fp32 [2 taps, H] (one side of base_kernel): c_ij[ch] = base[j, ch] + delta[i, j, ch // group];
+    out_i = c_i0 * y_i + c_i1 * y_(i-1), y_(i-1) = 0 for the first row of each block (two products, one add, fp32).
+    Side 0 convolves a sublayer's input, side 1 its output."""
+    n, H = y.shape
+    c = base.view(1, 2, H // group, group) + delta[..., None]           # [n, tap, groups, 16]
+    yg = y.view(n, H // group, group)
+    prev = torch.cat([torch.zeros_like(yg[:1]), yg[:-1]]).view(-1, rows, H // group, group)
+    prev[:, 0] = 0
+    return (c[:, 0] * yg + c[:, 1] * prev.view_as(yg)).view(n, H)
+
+
+def drafter_qk(x, w, pos, eps=1e-5, theta=500000.0):
+    """#11 drafter q / k epilogue: x fp32 [T, heads, 128] -> (x * rms_rsqrt(x, eps)) * w (gain w = q_norm / k_norm,
+    fp32 from bf16), then NEOX RoPE over all 128 dims at positions pos (rope_tables / rope). -> fp32 (bf16 for the
+    attention kernel). Context keys use their own positions, block rows p .. p + 15."""
+    x = (x * rms_rsqrt(x, eps)[..., None]) * w
+    cos, sin = rope_tables(pos, x.shape[-1], theta)
+    return rope(x, cos, sin)
+
+
+def drafter_embed(packed, scales, ws2):
+    """#11 the target table lent to the drafter: embed_tokens rows as stored, e2m1 * scale * ws2 (fp32, that order),
+    WITHOUT the target's weightless RMSNorm (dflash2.Drafter.embed). Bit-exact."""
+    return nvfp4_dequant(packed, scales) * f32(ws2)
+
+
+def drafter_head(h, w, ws, ws2, k=16):
+    """#11 the target lm_head lent to the drafter: raw logits u = Σ bf16(h) W * ws2 (gemm_w4a16), no output multiplier
+    and no softcap (the softcapped logits cost 20-50% acceptance), then the top 16 per row (selector_top).
+    -> (u fp32 [B, 16], ids int64 [B, 16])."""
+    return selector_top(gemm_w4a16(h.to(BF), w, ws, ws2), k)
+
+
+def selector_top(logits, k=16):
+    """#11 candidate selection: top-k (16) per row, descending; ties by lowest id. -> (values fp32 [B, k], ids int64
+    [B, k]). Bit-exact given the logits."""
+    v, i = logits.topk(k, -1)
+    return v, i
+
+
+def codebook_scores(u, g, pred_rows, cand_rows):
+    """#11 selector lattice (dflash2.Drafter.lattice): u fp32 [B, 16] raw candidate logits (drafter_head), g fp32
+    [B, 256] = h hidden_projection^T, pred_rows / cand_rows: bf16 [B, 16, 256] rows of predecessor_codebook (the
+    previous row's candidates; x0 for the first row) / successor_codebook (this row's candidates), gathered exactly.
+    S [B, 16 pred, 16 cand] = u[:, None, :] + (pred * g) @ cand^T (fp32; the rank-256 dot in any order)."""
+    A = pred_rows.float() * g[:, None]
+    return u[:, None, :] + A @ cand_rows.float().transpose(1, 2)

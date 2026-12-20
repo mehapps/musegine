@@ -393,16 +393,23 @@ class TrackIO(kvpool.HostIO):
 
 
 def test_writer_thread(tmp_path, monkeypatch):
-    """Slow writer (0.3 s per file): a restore of a still-queued state and its spilled pages reads their host copies at
-    once, == the data; with a read running the writer doesn't start a file's tensors; a copy whose ready() is False is
-    not handed to the writer (poll), a blocking flush waits for it; every host buffer is freed on the main thread; the
-    writer has no CUDA calls; after flush every file reads back."""
+    """Held writer (blocked until released; no wall-clock timing, so CPU load can't fail it): a restore of a still-
+    queued state and its spilled pages reads their host copies at once, == the data; with a read running the writer
+    doesn't start a file's tensors; a copy whose ready() is False is not handed to the writer (poll), a blocking
+    flush waits for it; every host buffer is freed on the main thread; the writer has no CUDA calls; after flush
+    every file reads back."""
     real = kvpool._write
+    hold = threading.Event()
 
     def slow(path, meta, tensors, pause=None):
-        time.sleep(0.3)
+        hold.wait()
         real(path, meta, tensors, pause)
+
+    def patient(self):  # (the 2 s reader timeout, made long enough that a loaded CPU can't hit it here)
+        with self.rdc:
+            self.rdc.wait_for(lambda: not self.rd, timeout=120)
     monkeypatch.setattr(kvpool, '_write', slow)
+    monkeypatch.setattr(kvpool.KVPool, '_pause', patient)
     io = TrackIO()
     p = pool(tmp_path, pages=10, io=io)
     others = []
@@ -421,12 +428,11 @@ def test_writer_thread(tmp_path, monkeypatch):
     assert p.reserve(x, 10 * PAGE)                             # spills the target's 2 pages (queued)
     p.release(x)
     assert len(p.pending) >= 5 and not p.nodes
-    t0 = time.time()
-    tbl, P, st = p.restore(keys)
-    dt = time.time() - t0
-    assert P == len(keys) and dt < 0.25 and sum(not it.done.is_set() for it in p.pending.values()) >= 3, dt
+    tbl, P, st = p.restore(keys)                               # returns while every write is still held
+    assert P == len(keys) and len(p.pending) >= 5 and not any(it.done.is_set() for it in p.pending.values())
     assert eq(st['win'], s['win']) and eq(st['dwin'], s['dwin']) and same(p, tbl, data, 0, P)
     p.release(tbl)
+    hold.set()
     p.flush()
     k3 = torch.arange(20000, 20000 + 300)                      # reads first
     t, _ = seq(p, k3)
