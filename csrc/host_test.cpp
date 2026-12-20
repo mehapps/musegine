@@ -1,0 +1,279 @@
+// CPU tests of csrc/index.h (ARCHITECTURE §10.4): tile orders checked by emulating the mma.sync fragment semantics
+// (CUTLASS SM120_16x8x64_TN_VS / SM80 m16n8k16 layouts) on repacked weights, the e2m1 -> bf16 lookup, page / ring
+// / split math, and the host rounding / hash / sincos functions against kref (driven by tests/test_phase2_build.py).
+//   host_test selftest                         -> prints "ok" or the first mismatch, exit 1
+//   host_test quant in.f32 gs codes.u8 scales.u8   (kref.nvfp4_quant, per 16-block; codes unpacked one per byte)
+//   host_test gumbel seed step V out.f32
+//   host_test sincos in.f32 out.f32            (sin, cos interleaved)
+#include <cstdio>
+#include <cstdlib>
+#include <random>
+#include <vector>
+
+#include "index.h"
+
+using namespace mg;
+
+static int fails = 0;
+#define CHECK(c, ...)                         \
+  do {                                        \
+    if (!(c)) {                               \
+      if (fails++ < 10) {                     \
+        std::printf("FAIL %s:%d ", __FILE__, __LINE__); \
+        std::printf(__VA_ARGS__);             \
+        std::printf("\n");                    \
+      }                                       \
+    }                                         \
+  } while (0)
+
+static std::mt19937 rng(1234);
+static uint8_t rnd8() { return uint8_t(rng() & 255); }
+static uint8_t rnd_scale() { return uint8_t(rng() % 0x7E); }  // e4m3 0 .. 448 (no NaN)
+
+static double nib(const std::vector<uint8_t>& codes, int64_t row_bytes, int64_t row, int64_t k) {
+  uint8_t b = codes[row * row_bytes + k / 2];
+  return e2m1_value(uint8_t((b >> (4 * (k & 1))) & 15));
+}
+
+static uint32_t u32_at(const std::vector<uint8_t>& v, int64_t off) {
+  uint32_t r;
+  std::memcpy(&r, v.data() + off, 4);
+  return r;
+}
+
+// ---------------------------------------------------------------------------------------------- W4A4 fragments
+static void test_w4a4(int map) {
+  const int N = 64, K = 192, T = 8, KB = K / 64;
+  const int64_t half = N / 2;
+  std::vector<uint8_t> w(N * K / 2), ws(N * K / 16), a(T * K / 2), as(T * K / 16);
+  for (auto& x : w) x = rnd8();
+  for (auto& x : ws) x = rnd_scale();
+  for (auto& x : a) x = rnd8();
+  for (auto& x : as) x = rnd_scale();
+  std::vector<uint8_t> wp(w.size()), sp(ws.size());
+  for (int64_t i = 0; i < int64_t(wp.size()); ++i) {
+    int64_t row, byte;
+    w4a4_code_src(i, K, map, half, &row, &byte);
+    wp[i] = w[row * (K / 2) + byte];
+  }
+  for (int64_t i = 0; i < int64_t(sp.size()); ++i) {
+    int64_t row, byte;
+    w4a4_scale_src(i, K, map, half, &row, &byte);
+    sp[i] = ws[row * (K / 16) + byte];
+  }
+  for (int nb = 0; nb < N / 16; ++nb) {
+    double D[16][8] = {};
+    for (int kb = 0; kb < KB; ++kb) {
+      const int64_t tile = int64_t(nb) * KB + kb;
+      // what each lane holds (as the kernel loads it)
+      uint32_t areg[32][4], sfa[32], breg[32][2], sfb[32];
+      for (int L = 0; L < 32; ++L) {
+        for (int r = 0; r < 4; ++r) areg[L][r] = u32_at(wp, tile * 512 + L * 16 + r * 4);
+        sfa[L] = u32_at(sp, tile * 64 + sfa_row(L) * 4);
+        const int n = L / 4, t = L % 4;
+        for (int r = 0; r < 2; ++r) breg[L][r] = u32_at(a, w4a4_b_off(n, K, kb, t, r));
+        sfb[L] = u32_at(as, int64_t(n) * (K / 16) + kb * 4);
+      }
+      // the MMA's view (CUTLASS layouts): A(m, k) lane (k / 8) % 4 + 4 (m % 8), reg m / 8 + 2 (k / 32), nibble k % 8
+      for (int m = 0; m < 16; ++m)
+        for (int n = 0; n < 8; ++n)
+          for (int k = 0; k < 64; ++k) {
+            int La = (k / 8) % 4 + 4 * (m % 8), ra = m / 8 + 2 * (k / 32);
+            double av = e2m1_value(uint8_t((areg[La][ra] >> (4 * (k % 8))) & 15));
+            int Ls = (m / 8) + 4 * (m % 8);  // SFA: lane bit 0 = row half, lane / 4 = row % 8
+            double sa = e4m3_value(uint8_t(sfa[Ls] >> (8 * (k / 16))));
+            int Lb = (k / 8) % 4 + 4 * n, rb = k / 32;
+            double bv = e2m1_value(uint8_t((breg[Lb][rb] >> (4 * (k % 8))) & 15));
+            double sb = e4m3_value(uint8_t(sfb[4 * n] >> (8 * (k / 16))));
+            D[m][n] += av * sa * bv * sb;
+          }
+    }
+    for (int m = 0; m < 16; ++m) {
+      int64_t row = logical_row(int64_t(nb) * 16 + m, map, half);
+      for (int n = 0; n < 8; ++n) {
+        double ref = 0;
+        for (int k = 0; k < K; ++k)
+          ref += nib(w, K / 2, row, k) * e4m3_value(ws[row * (K / 16) + k / 16]) * nib(a, K / 2, n, k) *
+                 e4m3_value(as[n * (K / 16) + k / 16]);
+        CHECK(ref == D[m][n], "w4a4 map %d tile %d row %d tok %d: %g vs %g", map, nb, m, n, D[m][n], ref);
+      }
+    }
+  }
+}
+
+// --------------------------------------------------------------------------------------------- W4A16 fragments
+static double bf16_bits(uint32_t h) {
+  uint32_t b = (h & 0xFFFF) << 16;
+  float f;
+  std::memcpy(&f, &b, 4);
+  return f;
+}
+
+static void test_w4a16() {
+  const int N = 32, K = 512, T = 8, KB = K / 64;
+  std::vector<uint8_t> w(N * K / 2), ws(N * K / 16);
+  std::vector<uint16_t> x(T * K);
+  for (auto& v : w) v = rnd8();
+  for (auto& v : ws) v = rnd_scale();
+  for (auto& v : x) v = uint16_t((rng() & 0x7FFF) % 0x4400 + 0x3000) | uint16_t((rng() & 1) << 15);  // modest bf16s
+  std::vector<uint8_t> wp(w.size()), sp(ws.size());
+  for (int64_t i = 0; i < int64_t(wp.size()); ++i) {
+    int64_t row, byte;
+    w4a16_code_src(i, K, &row, &byte);
+    wp[i] = w[row * (K / 2) + byte];
+  }
+  for (int64_t i = 0; i < int64_t(sp.size()); ++i) {
+    int64_t row, byte;
+    w4a16_scale_src(i, K, &row, &byte);
+    sp[i] = ws[row * (K / 16) + byte];
+  }
+  for (int nb = 0; nb < N / 16; ++nb) {
+    double D[16][8] = {};
+    for (int kb = 0; kb < KB; ++kb) {
+      const int64_t tile = int64_t(nb) * KB + kb;
+      double A[4][32][4][2], B[4][32][2][2];  // [step][lane][reg][elem]
+      for (int L = 0; L < 32; ++L) {
+        const int g = L / 4, t = L % 4;
+        uint32_t c[4];
+        for (int r = 0; r < 4; ++r) c[r] = u32_at(wp, tile * 512 + L * 16 + r * 4);
+        int64_t so = (int64_t(nb) * (K / 256) + kb / 4) * 256 + L * 8 + 2 * (kb % 4);
+        double sg = e4m3_value(sp[so]), sh = e4m3_value(sp[so + 1]);
+        uint32_t ag[8], ah[8];
+        e2m1x8_to_bf16x8(c[0], ag);
+        e2m1x8_to_bf16x8(c[1], ag + 4);
+        e2m1x8_to_bf16x8(c[2], ah);
+        e2m1x8_to_bf16x8(c[3], ah + 4);
+        for (int s = 0; s < 4; ++s) {
+          uint32_t regs[4] = {ag[2 * s], ah[2 * s], ag[2 * s + 1], ah[2 * s + 1]};  // a0..a3 as the kernel passes them
+          double sc[4] = {sg, sh, sg, sh};
+          for (int r = 0; r < 4; ++r)
+            for (int e = 0; e < 2; ++e) A[s][L][r][e] = bf16_bits(regs[r] >> (16 * e)) * sc[r];
+          const uint16_t* xr = x.data() + int64_t(g) * K + kb * 64 + 16 * t;  // the lane's 32 bytes
+          for (int r = 0; r < 2; ++r)
+            for (int e = 0; e < 2; ++e) B[s][L][r][e] = bf16_bits(xr[4 * s + 2 * r + e]);
+        }
+      }
+      // m16n8k16 semantics: A(g, 2t + e) = a0, A(g + 8, ..) = a1, A(g, 2t + 8 + e) = a2, A(g + 8, ..) = a3;
+      // B(2t + e, g) = b0, B(2t + 8 + e, g) = b1
+      for (int s = 0; s < 4; ++s)
+        for (int m = 0; m < 16; ++m)
+          for (int n = 0; n < 8; ++n)
+            for (int kk = 0; kk < 16; ++kk) {
+              int t = (kk % 8) / 2, e = kk % 2, hi = kk / 8;
+              double av = A[s][4 * (m % 8) + t][(m / 8) + 2 * hi][e];
+              double bv = B[s][4 * n + t][hi][e];
+              D[m][n] += av * bv;
+            }
+    }
+    for (int m = 0; m < 16; ++m)
+      for (int n = 0; n < 8; ++n) {
+        int64_t row = int64_t(nb) * 16 + m;
+        double ref = 0;
+        for (int k = 0; k < K; ++k)
+          ref += nib(w, K / 2, row, k) * e4m3_value(ws[row * (K / 16) + k / 16]) * bf16_bits(x[int64_t(n) * K + k]);
+        CHECK(std::fabs(ref - D[m][n]) <= 1e-9 * (1 + std::fabs(ref)), "w4a16 row %d tok %d: %.17g vs %.17g",
+              int(row), n, D[m][n], ref);
+      }
+  }
+  // the permutation covers each real k of a 64-chunk exactly once
+  int seen[64] = {};
+  for (int s = 0; s < 4; ++s)
+    for (int t = 0; t < 4; ++t)
+      for (int q = 0; q < 2; ++q)
+        for (int e = 0; e < 2; ++e) seen[w4a16_real_k(s, t, q, e)]++;
+  for (int k = 0; k < 64; ++k) CHECK(seen[k] == 1, "w4a16_real_k covers %d %d times", k, seen[k]);
+}
+
+static void test_lut() {
+  for (int it = 0; it < 200000; ++it) {
+    uint32_t w = uint32_t(rng());
+    uint32_t o[4];
+    e2m1x8_to_bf16x8(w, o);
+    for (int i = 0; i < 8; ++i) {
+      double v = bf16_bits(o[i / 2] >> (16 * (i % 2)));
+      uint8_t c = uint8_t((w >> (4 * i)) & 15);
+      double ref = e2m1_value(c);
+      uint32_t bits = (o[i / 2] >> (16 * (i % 2))) & 0xFFFF;
+      CHECK(v == ref && ((bits >> 15) == uint32_t(c >> 3)), "lut word %08x elem %d: %g vs %g", w, i, v, ref);
+    }
+  }
+}
+
+static void test_slots() {
+  int32_t tbl[4] = {7, 2, 9, 0};
+  CHECK(page_slot(tbl, 0) == 7 * 256, "page_slot 0");
+  CHECK(page_slot(tbl, 300) == 2 * 256 + 44, "page_slot 300");
+  CHECK(page_slot(tbl, 1023) == 255, "page_slot 1023");
+  CHECK(ring_slot(2112 + 5, 2112) == 5, "ring_slot");
+  CHECK(split_of(511) == 0 && split_of(512) == 1, "split_of");
+  CHECK(group_of(16383, G_GLOBAL) == 0 && group_of(16384, G_GLOBAL) == 1, "group_of");
+  CHECK(first_key(5000, 2048) == 2953 && first_key(100, 2048) == 0 && first_key(5000, 0) == 0, "first_key");
+  CHECK(visible(5000, 2953, 2048) && !visible(5000, 2952, 2048) && !visible(5000, 5001, 0), "visible");
+  for (int L = 0; L < 32; ++L) CHECK(sfa_row(L) == (L >> 2) + 8 * (L & 1), "sfa_row");
+  // attention warp rows cover each (token, head) of their tokens exactly once: 16 / hpg tokens x hpg heads
+  for (int hpg : {16, 4, 1}) {
+    int seen[16][32] = {};
+    for (int r = 0; r < 16; ++r) seen[attn_row_tok(r, hpg)][attn_row_head(r, hpg, 1)]++;
+    int tok = hpg == 1 ? 16 : 16 / hpg;
+    for (int t = 0; t < tok; ++t)
+      for (int hh = 0; hh < (hpg == 1 ? 1 : hpg); ++hh)
+        CHECK(seen[t][hpg == 1 ? 1 : hpg + hh] == 1, "attn rows hpg %d tok %d head %d", hpg, t, hh);
+  }
+}
+
+static std::vector<float> read_f32(const char* path) {
+  FILE* f = std::fopen(path, "rb");
+  if (!f) std::exit(2);
+  std::fseek(f, 0, SEEK_END);
+  long n = std::ftell(f) / 4;
+  std::fseek(f, 0, SEEK_SET);
+  std::vector<float> v(n);
+  if (std::fread(v.data(), 4, n, f) != size_t(n)) std::exit(2);
+  std::fclose(f);
+  return v;
+}
+template <typename T>
+static void write_v(const char* path, const std::vector<T>& v) {
+  FILE* f = std::fopen(path, "wb");
+  std::fwrite(v.data(), sizeof(T), v.size(), f);
+  std::fclose(f);
+}
+
+int main(int argc, char** argv) {
+  if (argc < 2) return 2;
+  std::string mode = argv[1];
+  if (mode == "selftest") {
+    test_w4a4(ROWS_PLAIN);
+    test_w4a4(ROWS_SWIGLU);
+    test_w4a16();
+    test_lut();
+    test_slots();
+    std::printf(fails ? "%d failures\n" : "ok\n", fails);
+    return fails ? 1 : 0;
+  }
+  if (mode == "quant" && argc == 6) {
+    auto x = read_f32(argv[2]);
+    float gs = std::strtof(argv[3], nullptr);
+    std::vector<uint8_t> codes(x.size()), sc(x.size() / 16);
+    for (size_t b = 0; b < sc.size(); ++b) sc[b] = nvfp4_block_sw(x.data() + 16 * b, gs, codes.data() + 16 * b);
+    write_v(argv[4], codes);
+    write_v(argv[5], sc);
+    return 0;
+  }
+  if (mode == "gumbel" && argc == 6) {
+    uint32_t key = gumbel_key(std::strtoull(argv[2], nullptr, 10), std::strtoull(argv[3], nullptr, 10));
+    int V = std::atoi(argv[4]);
+    std::vector<float> u(V);
+    for (int v = 0; v < V; ++v) u[v] = gumbel_u(key, uint32_t(v));
+    write_v(argv[5], u);
+    return 0;
+  }
+  if (mode == "sincos" && argc == 4) {
+    auto a = read_f32(argv[2]);
+    std::vector<float> out(2 * a.size());
+    for (size_t i = 0; i < a.size(); ++i) sincos_rope(a[i], &out[2 * i], &out[2 * i + 1]);
+    write_v(argv[3], out);
+    return 0;
+  }
+  return 2;
+}

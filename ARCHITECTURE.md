@@ -111,7 +111,8 @@ resized to fit ≤ 256 cells of 56×56 px (e.g. 896×896 → 64×64 = 4,096 ViT 
 19,968), NVFP4 W4A16 except the conv and selector parts, sliding window 2048, block 16 (anchor + 15 drafts), mask token
 201818, taps from target layers 1, 13, 25, 37, 49 (fc 5 × 6656 → 6656), candidate selector rank 256 over the target
 lm_head's top-16 per row, `is_causal: false` inside the block. It shares the target's embedding (raw rows, **without**
-the embedding norm) and lm_head. ~2.77B parameters.
+the embedding norm) and lm_head. ~2.77B parameters. (Phase 2: `model.forward(taps=True)` returns the residual stream after target layers
+1, 13, 25, 37, 49, i.e. HF `hidden_states[L + 1]`, fp32.)
 
 **Uncensored edit** (6.8 MB, [v: file]): per layer i ∈ 0..51 and kind ∈ {attn, mlp}: `V.layers.i.kind.V` (6656, fp32,
 unit norm), `s` = 1.0 everywhere, plus `direction` r (from layer 28) and the gains it used (`gain.i.kind` ≈ 1 + w of
@@ -173,7 +174,9 @@ layers 0/28/51 [m]).
      per-tile partials of vᵀy and Σy² (deterministic, no atomics). The post-norm/residual step, which already reduces
      the row and is fused into the next GEMM's prologue at decode, sums the partials and applies `y − s c v` while
      normalizing. No extra kernel and no extra pass over y. Cost: one FMA per output element + a few dozen partials per row.
-     Prefill: the same split, with per-(row, N-tile) partials.
+     Prefill: the same split, with per-(row, N-tile) partials. (Phase 2, tests/kref.py: only the vᵀy partials are
+     stored, one per 128-column tile in a fixed lane order, and y is stored fp32; the norm-apply step reduces Σy'² from
+     y' itself while it reads the row, which avoids the Σy² − c² cancellation.)
    - Behind a setting (`MG_EDIT=path`; off = stock Glimmer). The edit file's hash joins the cache key.
 5. **One global-KV pool, paged; a private ring per running sequence for the sliding layers.** Pool pages are 256 tokens
    and cover all 13 global layers (958,464 B per page). Each running sequence also owns a BF16 ring of R = 2,112
@@ -200,7 +203,7 @@ layers 0/28/51 [m]).
 | DFlash-2 drafter | 1.870 GB | 1.74 | 1.74 |
 | global KV pool, 2M tokens | 13 layers × 2 heads × 128 × (K+V) × 0.5625 B = 3,744 B/token | 7.31 (1M used) | 7.31 (all used) |
 | per running seq: sliding ring + drafter ring | (39 × 1,024 B + 20,480 B) × 2,112 = 127.6 MB | 0.12 | 0.95 |
-| prefill workspace, 8k-row step | fp32 residual 218 MB + q/gate/attn-out 200 MB + SwiGLU NVFP4 92 MB + scratch | 0.8 [e] | 0.8 |
+| prefill workspace, 8k-row step | fp32 residual 218 MB + q/gate/attn-out 200 MB + SwiGLU bf16 327 MB (phase 2, #1) + scratch | 0.8 [e] | 0.8 |
 | vision peak (max image / one video chunk) | 16,384 patches: MLP 294 MB + qkv 150 MB + per-layer dequant 74 MB + acts | 0.6 [e] | 0.6 |
 | decode buffers + CUDA graphs | buckets B ∈ {1,2,3,4,6,8} × verify widths | 0.4 [e] | 0.5 |
 | CUDA context, allocator slack | | 0.8 [e] | 0.8 |
@@ -323,7 +326,7 @@ csrc/             CUDA C++ kernels (one AOT torch extension, §3.1); tests/kref.
 
 | # | kernel | built from | exists for SM120 NVFP4? | notes |
 |---|---|---|---|---|
-| 1 | W4A4 skinny GEMM, T ≤ 64 rows: MLP gate\|up fused + SwiGLU + NVFP4 act-quant epilogue; down + edit partials | raw PTX `mxf4nvf4` MMA, swap-AB (weights as M, ≤ 8/16 rows as N); CUDA-core dequant variant for comparison | no off-the-shelf kernel with these epilogues; CUTLASS's SM120 block-scaled GEMMs are tile-based, M ≥ 64–128 [?] | 78% of decode bytes; pick the variant by sweep |
+| 1 | W4A4 skinny GEMM, T ≤ 64 rows: MLP gate\|up fused + SwiGLU + NVFP4 act-quant epilogue (phase 2: bf16 m + per-128-column amax partials; the down GEMM's prologue finishes the dynamic act-quant, because the per-token scale needs the whole row's amax); down + edit partials | raw PTX `mxf4nvf4` MMA, swap-AB (weights as M, ≤ 8/16 rows as N); CUDA-core dequant variant for comparison | no off-the-shelf kernel with these epilogues; CUTLASS's SM120 block-scaled GEMMs are tile-based, M ≥ 64–128 [?] | 78% of decode bytes; pick the variant by sweep |
 | 2 | W4A16 skinny GEMM: q\|k\|v\|gate fused (+ qk-norm, ×3.87, RoPE, KV write in epilogue), o_proj + edit partials, lm_head + ×mult + softcap | exact dequant to bf16 in registers, bf16 `mma.sync` swap-AB | no | 22% of decode bytes; lm_head (0.76 GB) is the largest single matrix |
 | 3 | decode attention, global: NVFP4 pages, split-K over ≤ 1M keys, 16 q heads per KV head share each K/V load, verify rows share it too | hand-written, fixed-order split combine | FlashInfer has NVFP4-KV attention for Blackwell [card: GETTING_STARTED], benchmark only | 3.7 GB read per step at 1M |
 | 4 | decode attention, sliding: BF16 ring, 2,048 keys | hand-written | trivial | fused with #3's launch where the layer allows |
@@ -332,14 +335,37 @@ csrc/             CUDA C++ kernels (one AOT torch extension, §3.1); tests/kref.
 | 7 | prefill W4A16 GEMM (attention projections, lm_head for draft rows) | CuTe: NVFP4 tiles dequantized to bf16 in smem, bf16 MMA | n/a | exact dequant |
 | 8 | prefill attention: global causal over NVFP4 pages (K/V dequant in smem), sliding window 2,048; bidirectional variant for the ViT (head_dim 96) | FA2-style, `mma.sync` bf16, TMA loads | no NVFP4-page prefill kernel we know of [?] | the long-context prefill bottleneck: 213k·p FLOP per token; FP8 variant as a KL-gated lever |
 | 9 | device sampler: softcapped logits, top-k/p/min-p, penalties, logit_bias, grammar bitmask, Gumbel | hand-written; logic from qwengine `sample.py` | n/a | keep the 23-bit uniform fix (lesson 8) |
-| 10 | ViT: per-layer exact dequant (MXFP8/NVFP4 → bf16), bf16 GEMMs, #8's bidirectional attention, 2-D RoPE, pos-emb interp, 2×2 video pool, pixel shuffle, adapter | CuTe bf16 GEMM + small kernels | n/a | compute-bound, ~0.2 s for a max image |
+| 10 | ViT: per-layer exact dequant (MXFP8/NVFP4 → bf16), bf16 GEMMs (phase 2: the patch embedding stays fp32, since pixel values aren't bf16-exact), #8's bidirectional attention, 2-D RoPE, pos-emb interp, 2×2 video pool, pixel shuffle, adapter | CuTe bf16 GEMM + small kernels | n/a | compute-bound, ~0.2 s for a max image |
 | 11 | DFlash-2: #1/#2 at T = 16, grouped conv, selector top-16, codebook gather | hand-written; structure from qwengine's fused drafter | n/a | |
 | 12 | page/snapshot copy, NVFP4 KV quant on write | hand-written | trivial | |
 
 **Kernel rules**: decode/verify kernels reduce in an order independent of the row count, so batched rows and verify
 rows equal the row computed alone, bit for bit (spec on == off, batched == alone). Prefill attention splits keys at
-absolute positions, so chunked == whole. Index math (page addressing, ring slots, swizzles, split boundaries) lives
+absolute positions, so chunked == whole (phase 2: every attention kernel, decode included, splits at multiples of 512
+keys and combines the splits in ascending order; tests/kref.py `attention`). Index math (page addressing, ring slots, swizzles, split boundaries) lives
 in `__host__ __device__` functions so CPU tests cover it. Startup captures every graph a request can reach (lesson 10).
+
+**Phase 2 cuda (as built in csrc/, compiled only; window A confirms):**
+- Build: CUTLASS submodule pinned at v4.9.0 (used for the SM120 fragment layouts; no CUTLASS GEMM is instantiated,
+  see #6/#7). Dev box: pip CUDA 13.2.86 + torch 2.15.0+cu132 headers/libs under third_party/ (gitignored,
+  csrc/toolchain.py); `python setup.py build_ext --inplace`; `csrc/build_gate.py` writes csrc/BUILD_GATE.md.
+- #1/#2/#6/#7: each output element is one warp's ascending MMA chain over all of K (no split-K) on weights repacked at
+  load into MMA-fragment tile order (index.h). Decode streams weights into registers, prefill stages them through
+  smem; the per-element chain is the same, so decode rows == prefill rows bit for bit. The prefill GEMMs are
+  hand-written on those tiles, not CUTLASS (its scale-factor layout differs from the act-quant contract's [T, K/16],
+  and the epilogues need both halves of a gate|up column): **pending the user's OK** against §3.1. gate|up decode at
+  T > 32 runs the prefill kernel (a 256-row CTA = one amax partial). A CUDA-core W4A4 variant (T ≤ 4) is built for
+  the sweep; it is not bit-equal to the MMA path.
+- Edit partials are computed by the post-norm/residual kernel from y in kref.edit_partials' order (bit-identical),
+  not in the writer's epilogue, and #2a's qk-norm / RoPE / KV write is a per-row kernel after the q|k|v|gate GEMM:
+  CTAs owning whole 128-column tiles or heads over all of K would leave 52 / 68 CTAs at decode. Decode launches per
+  layer: 9 (the next pre-norm is fused into the post-norm kernel); prologue fusion toward ≤ 6 is a window-A item.
+- Attention: online update inside a 512-key split; splits fold into groups of G (global 32 = 16,384 keys; sliding,
+  ViT, drafter 1 = kref's single-level combine), groups into the row, ascending. Decode writes group partials and a
+  combine kernel folds them. Tolerance vs kref; decode == prefill, chunked == whole, verify == single stay bit-exact.
+  Prefill sliding rows reach the ring after the chunk's attention (scratch_to_ring), decode / verify rows before.
+- RoPE sin / cos: an fdlibm-style double routine (CUDA's cosf / sinf keep a local-memory slow path the gate forbids),
+  within 1 ulp of torch. Sampler top-p: integer radix select + fixed-point mass (deterministic).
 
 ## 7. Weights plan (sizes [v] from the safetensors headers)
 | part | checkpoint | runs as | where | size |
@@ -373,8 +399,33 @@ checkpoint's pages are dropped from the page cache.
 - **Batched.** Up to 8 decoding requests speculate in one drafter round and one verify of B × n rows. Past ~64 rows
   the verify turns compute-bound (B × 16 × 50 GFLOP vs ~9 ms of memory time), so the gate prices widths per batch size.
 - **Edit and acceptance.** The edit changes the target's taps slightly; acceptance is measured with the edit on.
-- **Unknown until measured:** Glimmer's acceptance. Phase 4 records taps from `ref.py` on CPU and replays the drafter
-  offline (qwengine's method) before any GPU time.
+- **Drafter math (phase 2, [v]: SGLang PR #59492 code; `dflash2.py`, `tests/test_phase2_dflash.py` within 9e-5 of
+  a line-by-line restatement).** Taps = the residual *after* target layers 1, 13, 25, 37, 49 (= inputs of layers 2, 14,
+  26, 38, 50; the config's ids are HF layer outputs and SGLang maps them to i + 1), concatenated [5 × 6656], edit
+  included. The block attends bidirectionally (`is_causal: false`) over itself plus context keys within 2,047 of each
+  row. The drafter embeds with the target's raw embed_tokens rows (no weightless norm) and scores candidates with the
+  target lm_head's **raw** logits (no ×0.196, no softcap). Scoring with the softcapped logits instead loses 20–50% of
+  τ (offline, every prompt), which confirms the raw choice.
+- **Acceptance (phase 2, [m] offline CPU: `spec_eval.py`, `ref.py` target NVFP4 as trained + the edit, 10 prompts ×
+  {greedy, T = 1.0}, 32 live rounds each at width 16).** Tokens per round (accepted drafts + 1). Width w = the first
+  w − 1 of the 16-block's drafts, read from the same rounds (coupled):
+
+  | category (prompts) | greedy w = 4 / 8 / 16 | T = 1 w = 4 / 8 / 16 |
+  |---|---|---|
+  | code (3) | 2.86 / 3.89 / 4.47 | 2.49 / 3.09 / 3.49 |
+  | prose (2) | 2.30 / 2.69 / 3.14 | 2.30 / 2.89 / 3.27 |
+  | tools + json (3) | 3.20 / 5.27 / 7.66 | 3.31 / 5.23 / 8.11 |
+  | reasoning (2) | 3.44 / 5.64 / 7.94 | 3.47 / 5.53 / 7.42 |
+
+  Caveats: outputs are short (100–270 tokens), so the reasoning message dominates them. At effort low/high that
+  message restates the prompt, which the drafter copies easily. Prose after the reasoning message is lower: T = 1
+  2.42 at w = 16 (55 rounds). Two tool prompts ended their turn in 10–20 rounds. Width: τ keeps growing to 16 in
+  every category, and with dense verify costs the gate (bin rates re-fit: 85% of drafts have conf ≥ 0.95 and are kept
+  99% of the time) verifies all 15 in most rounds. Its job here is the drafter-off switch for prose. Greedy
+  speculative output == `ref.forward`'s argmax chain on 111/117 and 93/97 tokens. The first divergences (top-2 gaps
+  0.79 and 0.22) are the CPU reference's row-grouping noise under W4A4 dynamic act quant: the CPU path is not
+  row-invariant, while the GPU kernels are by rule (§6). With the unquantized math, spec == plain token for token
+  (`tests/test_phase2_dflash_spec.py`).
 
 ## 9. Speed targets
 **Decode bytes per step at B=1** [e]: weights 14.91 GB + sliding window 39 × 2,048 × 1,024 B = 81.8 MB + global KV
@@ -403,7 +454,7 @@ per task of Qwen4-35B-A3B (66.2K vs 205.1K, AA) [card], so 100 tok/s here ≈ 31
 | decode B=1 short, spec off | 310 | 119 | ≥ 95 | 105 |
 | decode B=1 at 128k / 1M, spec off | 284 / 245 | 115 / 95 | ≥ 90 / ≥ 75 | 100 / 85 |
 | aggregate B=4 / B=8 short, spec off | 953 / – | 470 / 920 | ≥ 380 / ≥ 700 | 420 / 800 |
-| spec B=1: code / tools+json / prose | 981 / 498–542 / 457 | – | ≥ 350 / ≥ 220 / ≥ 170 (re-set after phase 4's offline acceptance) | 500 / 300 / 220 |
+| spec B=1: code / tools+json / prose / reasoning | 981 / 498–542 / 457 / – | – | ≥ 200 / ≥ 450 / ≥ 145 / ≥ 440 (phase 2, below) | 345 / 590 / 240 / 610 |
 | spec, copy-heavy edit | 1,761 | – | ≥ 800 | 1,200 |
 | warm agent turn, +2k on 130k / 512k (GPU park) | 0.30–0.31 s (54k / 234k) | 0.73 / 1.9 s | ≤ 0.9 / ≤ 2.3 s | 0.6 / 1.2 (FP8 attn) |
 | same, restored from SSD | 0.43 s at 54k, 0.70 s at 234k | +0.5 / +2 s read | ≤ 1.5 / ≤ 4 s | |
@@ -412,6 +463,15 @@ per task of Qwen4-35B-A3B (66.2K vs 205.1K, AA) [card], so 100 tok/s here ≈ 31
 | max image (4,096 tokens) TTFT | 5.1–5.4 s (16.7 MP) | ~1 s | ≤ 1.5 s | |
 | 5-min video (600 frames, ~79k tokens) TTFT | n/a | decode 3–5 s (NVDEC) + ViT 0.78 PFLOP ≈ 5 s + LM 18 s | ≤ 35 s | 25 s |
 | decode while another request runs a long prefill | ~3 tok/s [e] (interleaved 4k chunks) | – | ≥ 15 tok/s (mixed steps, 60 ms budget) | 25 |
+
+**Spec targets (phase 2, from §8's offline acceptance).** Speed = plain × τ / round cost, where a 16-wide round
+costs ≈ 1.36 plain steps [e]: a 1.2 verify plus a 0.16 drafter round (§8). Target = 0.85 × 95 tok/s × τ_low / 1.36.
+Here τ_low is the lowest measured τ at w = 16 (greedy, T = 1, or prose after the reasoning message), and 0.85 covers
+host and round costs that the estimate leaves out (qwengine landed at ~0.8–0.85 of its estimates). Stretch = 105 ×
+greedy τ / 1.36. The τ_low values are code 3.49, tools 7.66, prose 2.42, reasoning 7.42. Code drops from ≥ 350 to
+≥ 200: the old figure assumed qwengine's 4.8 tokens/round on code, and Glimmer's drafter measures 3.5–4.5. Tools and
+reasoning rise, but with low confidence (short outputs that echo the prompt). Window B re-measures all of them on
+real outputs.
 
 **Known regressions / later work.** Cold long prompts: ~35 s for 128k and ~10–16 min for a cold 1M prompt (today
 9 s / ~75 s), because 13 full-attention layers at 32 heads see every key. Accepted for now (decision 14.2); warm turns
@@ -469,8 +529,13 @@ teacher-forced prompt takes ~10 min [e], which is fine offline.
      Bit-exact where the math allows: dequant, act/KV quant, copies, sampler with fixed noise, batched == alone,
      verify row == single row. Tolerance elsewhere: GEMMs and attention vs fp32 within bf16-output error. Plus
      `compute-sanitizer` memcheck/racecheck on small shapes, and the engine vs `ref.py` KL gate.
-   - KL thresholds (qwengine's): mean KL ≤ 0.01, per-stage KL ≤ 0.25, top-1 ≥ 95%, each against a ±1-ulp self-noise
-     baseline.
+   - KL thresholds: ~~qwengine's mean KL ≤ 0.01, per-stage KL ≤ 0.25, top-1 ≥ 95%~~ replaced for this model (phase 2):
+     W4A4 activations everywhere amplify any one-rounding difference (layer 0: attention output 1.4e-3 off ref.py →
+     MLP output 2.6%), so ref's own ±1-bf16-ulp self-noise is ~5× qwengine's (chat 0.125 vs 0.025) and the absolute
+     thresholds are unreachable. The gate is a noise band instead (tests/kl_gate.py): ref.py with its embeddings nudged
+     ±1 bf16 ulp under ≥ 3 seeds, each vs plain ref, at text positions. Per prompt the engine passes if its mean KL ≤
+     1.05 × the largest seed mean, its max KL ≤ the largest seed max, and its top-1 ≥ the smallest seed top-1 − 2
+     points. Edit on and off (`--stock`) both run.
 5. **Long context and state** (no oracle runs here):
    - 1M needle. The haystack prefix is shared and needles are inserted at depths, so the cost per needle is the
      suffix only; 2 at ~1M, 6 at 256k.

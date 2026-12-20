@@ -1,0 +1,123 @@
+// Host side of the extension: launch helper (PDL through cudaLaunchKernelEx on the current stream), argument
+// checks, and the op declarations registered in reg.cpp. Ops never allocate: every output and workspace is passed in.
+#pragma once
+#include <c10/cuda/CUDAStream.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <torch/library.h>
+
+#include <cstdlib>
+#include <optional>
+
+namespace mg {
+
+using at::Tensor;
+using OptT = std::optional<at::Tensor>;
+
+inline bool pdl_enabled() {
+  static const bool on = [] {
+    const char* e = std::getenv("MG_PDL");
+    return !(e && e[0] == '0');
+  }();
+  return on;
+}
+
+template <typename... KArgs, typename... Args>
+void launch(void (*kern)(KArgs...), dim3 grid, dim3 block, size_t smem, Args&&... args) {
+  if (grid.x == 0 || grid.y == 0 || grid.z == 0) return;
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = grid;
+  cfg.blockDim = block;
+  cfg.dynamicSmemBytes = smem;
+  cfg.stream = c10::cuda::getCurrentCUDAStream();
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = pdl_enabled() ? 1 : 0;
+  cfg.attrs = attr;
+  cfg.numAttrs = 1;
+  C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kern, std::forward<Args>(args)...));
+}
+
+// opt a kernel into > 48 KB of dynamic shared memory, once per call site (and per enclosing template instance)
+#define MG_ALLOW_SMEM(kern, bytes)                                                                              \
+  do {                                                                                                          \
+    static const bool once_ = [] {                                                                              \
+      C10_CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<const void*>(kern),                                   \
+                                          cudaFuncAttributeMaxDynamicSharedMemorySize, (bytes)));               \
+      return true;                                                                                              \
+    }();                                                                                                        \
+    (void)once_;                                                                                                \
+  } while (0)
+
+#define MG_CHECK_CUDA(t) TORCH_CHECK((t).is_cuda() && (t).is_contiguous(), #t " must be a contiguous CUDA tensor")
+#define MG_CHECK_DT(t, dt) TORCH_CHECK((t).scalar_type() == (dt), #t " has the wrong dtype")
+
+template <typename T>
+inline T* ptr(const Tensor& t) {
+  return reinterpret_cast<T*>(t.data_ptr());
+}
+template <typename T>
+inline T* optr(const OptT& t) {
+  return t.has_value() ? reinterpret_cast<T*>(t->data_ptr()) : nullptr;
+}
+
+// ---- ops (signatures match the schemas in reg.cpp)
+void repack(const Tensor& src, const Tensor& dst, int64_t kind, int64_t K, int64_t map, int64_t half);
+void gemm_w4a4(const Tensor& w, const Tensor& ws, const Tensor& a, const Tensor& as, const Tensor& gs, double ws2,
+               int64_t epi, const Tensor& out, const OptT& amax, int64_t variant);
+void gemm_w4a16(const Tensor& w, const Tensor& ws, const Tensor& x, double ws2, double softcap, int64_t epi,
+                const OptT& bias, const Tensor& out, int64_t variant);
+
+void embed_rows(const Tensor& ids, const Tensor& codes, const Tensor& scales, double ws2, double eps, const Tensor& x);
+void prenorm(const Tensor& x, const Tensor& gain, double eps, int64_t mode, const OptT& h, const OptT& codes,
+             const OptT& scales, const OptT& gs);
+void post_edit_residual(const Tensor& x, const Tensor& y, const OptT& v, const OptT& cparts, double s,
+                        const Tensor& gain, double eps, const OptT& z, int64_t next, const OptT& gain2, double eps2,
+                        const OptT& h, const OptT& codes, const OptT& scales, const OptT& gs);
+void edit_partials(const Tensor& y, const Tensor& v, const Tensor& parts);
+void down_act_quant(const Tensor& m, const Tensor& amax, const Tensor& codes, const Tensor& scales, const Tensor& gs);
+void qkvg_post(const Tensor& acc, int64_t nh, int64_t nkv, double qk_scale, double eps, const OptT& inv,
+               const Tensor& pos, const OptT& row_slot, const OptT& row_flags, const Tensor& q, const Tensor& gate,
+               const OptT& ring, int64_t layer, const OptT& pk, const OptT& pks, const OptT& pv, const OptT& pvs,
+               const OptT& tbl, int64_t glayer, const OptT& k_out, const OptT& v_out, const OptT& k_scr,
+               const OptT& v_scr, const OptT& kq, const OptT& kqs, const OptT& vq, const OptT& vqs);
+void scratch_to_ring(const Tensor& k_scr, const Tensor& v_scr, const Tensor& pos, const Tensor& row_slot,
+                     const Tensor& row_flags, const Tensor& ring, int64_t layer);
+void kv_quant_rows(const Tensor& k, const Tensor& v, const Tensor& kc, const Tensor& ks, const Tensor& vc,
+                   const Tensor& vs);
+void ring_window_copy(const Tensor& ring, const Tensor& win, int64_t P, int64_t dir);
+
+void attention(const Tensor& q, const OptT& gate, const Tensor& out, const OptT& pos, const OptT& row_slot,
+               const Tensor& cta, int64_t nkv, double scale, int64_t window, int64_t G, int64_t kind,
+               const OptT& pk, const OptT& pks, const OptT& pv, const OptT& pvs, const OptT& tbl, int64_t glayer,
+               const OptT& ring, int64_t layer, const OptT& k_scr, const OptT& v_scr, const OptT& kg,
+               const OptT& vg, const OptT& idx, const OptT& part_o, const OptT& part_ml, const OptT& row_cta);
+
+void sample(const Tensor& logits, const Tensor& temp, const Tensor& top_p, const Tensor& top_k, const Tensor& min_p,
+            const Tensor& rep, const Tensor& freq, const Tensor& pres, const Tensor& seed, const Tensor& step,
+            const OptT& bias, const OptT& counts, const OptT& seen, const OptT& bits, const OptT& ban,
+            const OptT& lp_k, const Tensor& token, const OptT& thr, const OptT& lp_tok, const OptT& lp_ids,
+            const OptT& lp_val);
+
+void dequant_mxfp8(const Tensor& w, const Tensor& e8, const Tensor& out);
+void dequant_nvfp4(const Tensor& c, const Tensor& s, const Tensor& out);
+void vit_gemm(const Tensor& a, const Tensor& b, const OptT& bias, double ws2, int64_t epi, const OptT& out,
+              const OptT& out_bf);
+void patch_embed(const Tensor& px, const Tensor& w, const Tensor& table, const Tensor& idx, const Tensor& wt,
+                 int64_t hw, const Tensor& out);
+void layer_norm(const Tensor& x, const Tensor& w, const Tensor& b, double eps, const OptT& out, const OptT& out_bf);
+void vit_qkv_post(const Tensor& qkv, const Tensor& cos_t, const Tensor& sin_t, int64_t hw, const Tensor& q,
+                  const Tensor& k, const Tensor& v);
+void video_pool(const Tensor& x, int64_t t, int64_t h, int64_t w, const Tensor& out);
+void pixel_shuffle(const Tensor& x, int64_t t, int64_t h, int64_t w, const Tensor& out);
+
+void drafter_conv(const Tensor& y, const Tensor& delta, const Tensor& base, const Tensor& out);
+void head_norm_rope(const Tensor& x, const OptT& w, double eps, const OptT& inv, const Tensor& pos, const OptT& out,
+                    const OptT& out_f, const OptT& ring, int64_t layer, int64_t kv, const OptT& row_slot);
+void drafter_embed(const Tensor& ids, const Tensor& codes, const Tensor& scales, double ws2, const Tensor& x);
+void swiglu_bf16(const Tensor& gu, const Tensor& m);
+void topk_rows(const Tensor& logits, int64_t k, const Tensor& vals, const Tensor& ids);
+void codebook_scores(const Tensor& u, const Tensor& g, const Tensor& pred_cb, const Tensor& succ_cb,
+                     const Tensor& pred_ids, const Tensor& cand_ids, const Tensor& S);
+
+}  // namespace mg

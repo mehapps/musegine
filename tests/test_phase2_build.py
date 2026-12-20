@@ -1,0 +1,163 @@
+"""Phase 2, CPU: the CUDA build without a GPU (ARCHITECTURE §3.1, §10.4).
+- csrc/index.h compiled as plain C++ (csrc/host_test.cpp): weight tile orders checked by emulating the mma.sync
+  fragment layouts on repacked weights, the e2m1 -> bf16 lookup, page / ring / split math; plus its host rounding,
+  noise hash and RoPE sin / cos against tests/kref.py.
+- The build gate (csrc/build_gate.py: sm_120a, no spills / local memory / smem over the limit) when the toolkit is
+  present, and the extension package importing cleanly on a host without CUDA.
+Run with CUDA_VISIBLE_DEVICES= (nothing here opens a CUDA context)."""
+
+import os
+import shutil
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+import torch
+
+from tests import kref
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CSRC = os.path.join(ROOT, 'csrc')
+
+
+@pytest.fixture(scope='module')
+def host_test(tmp_path_factory):
+    if shutil.which('g++') is None:
+        pytest.skip('no g++')
+    exe = str(tmp_path_factory.mktemp('ht') / 'host_test')
+    subprocess.run(
+        [
+            'g++',
+            '-std=c++20',
+            '-O2',
+            '-ffp-contract=off',
+            '-Wall',
+            '-Werror',
+            f'-I{CSRC}',
+            os.path.join(CSRC, 'host_test.cpp'),
+            '-o',
+            exe,
+        ],
+        check=True,
+    )
+    return exe
+
+
+def test_index_selftest(host_test):
+    r = subprocess.run([host_test, 'selftest'], capture_output=True, text=True)
+    assert r.returncode == 0 and r.stdout.strip() == 'ok', r.stdout
+
+
+def _quant_cases():
+    g = torch.Generator().manual_seed(0)
+    x = torch.randn(64, 256, generator=g) * torch.logspace(-4, 3, 64)[:, None]
+    grid = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, 7.0, -0.1, -0.75, 0.0, -0.0, 6.0, 5.9, 0.5, 3.0])
+    x[0, :16] = grid  # amax 7 -> scale e4m3(7/6): q lands near the e2m1 ties
+    x[1, :16] = grid * 6 / 7
+    x[2, :16] = 0  # zero block: scale 0, codes +0
+    x[3, 16:32] = -1e-30  # scale rounds to 0: q = +0
+    x[4, :16] = torch.tensor([448 * 6.0] * 16)
+    return x
+
+
+@pytest.mark.parametrize('gs', [1.0, 37.5, 2688.0 / 3.1])
+def test_nvfp4_block_matches_kref(host_test, tmp_path, gs):
+    x = _quant_cases()
+    gs = float(np.float32(gs))
+    x.numpy().astype(np.float32).tofile(tmp_path / 'x.f32')
+    subprocess.run(
+        [host_test, 'quant', str(tmp_path / 'x.f32'), repr(gs), str(tmp_path / 'c.u8'), str(tmp_path / 's.u8')],
+        check=True,
+    )
+    codes = torch.from_numpy(np.fromfile(tmp_path / 'c.u8', dtype=np.uint8)).view(x.shape)
+    sc = torch.from_numpy(np.fromfile(tmp_path / 's.u8', dtype=np.uint8)).view(x.shape[0], -1)
+    kc, ks = kref.nvfp4_quant(x, torch.tensor(gs))
+    assert torch.equal(kref.pack(codes), kc)
+    assert torch.equal(sc, ks.view(torch.uint8))
+
+
+@pytest.mark.parametrize('seed,step', [(0, 0), (12345, 7), (2**40 + 3, 2**33 + 1)])
+def test_gumbel_matches_kref(host_test, tmp_path, seed, step):
+    V = 5000
+    subprocess.run([host_test, 'gumbel', str(seed), str(step), str(V), str(tmp_path / 'u.f32')], check=True)
+    u = torch.from_numpy(np.fromfile(tmp_path / 'u.f32', dtype=np.float32))
+    assert torch.equal(u, kref.gumbel_u(seed, step, V))
+    assert float(u.min()) > 0 and float(u.max()) < 1
+
+
+def test_rope_sincos_within_one_ulp(host_test, tmp_path):
+    pos = torch.cat([torch.arange(0, 4096), torch.randint(0, 1 << 20, (4096,)), torch.tensor([(1 << 20) - 1])])
+    inv = 1.0 / 500000.0 ** (torch.arange(0, 128, 2, dtype=torch.float32) / 128)
+    a = (pos.float()[:, None] * inv).flatten()
+    a.numpy().tofile(tmp_path / 'a.f32')
+    subprocess.run([host_test, 'sincos', str(tmp_path / 'a.f32'), str(tmp_path / 'sc.f32')], check=True)
+    sc = torch.from_numpy(np.fromfile(tmp_path / 'sc.f32', dtype=np.float32)).view(-1, 2)
+    ref_s, ref_c = torch.sin(a.double()).float(), torch.cos(a.double()).float()
+    for got, want, tw in ((sc[:, 0], ref_s, a.sin()), (sc[:, 1], ref_c, a.cos())):
+        ulp = (torch.nextafter(want.abs(), torch.tensor(2.0)) - want.abs()).clamp(min=2.0**-149)
+        assert float(((got - want).abs() / ulp).max()) <= 1.0  # vs the correctly rounded value
+        ulp_t = (torch.nextafter(tw.abs(), torch.tensor(2.0)) - tw.abs()).clamp(min=2.0**-149)
+        assert float(((got - tw).abs() / ulp_t).max()) <= 2.0  # vs torch's float32 sin / cos (kref)
+
+
+def _toolkit():
+    sys.path.insert(0, CSRC)
+    import toolchain
+
+    try:
+        toolchain.cuda_home()
+        toolchain.torch_includes()
+        return True
+    except SystemExit:
+        return False
+
+
+@pytest.mark.skipif(not _toolkit(), reason='no CUDA toolkit / cu132 torch headers (see csrc/toolchain.py)')
+def test_build_gate():
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES='')
+    r = subprocess.run(
+        [sys.executable, os.path.join(CSRC, 'build_gate.py'), '--jobs', '3', '--table', os.devnull],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=ROOT,
+    )
+    assert r.returncode == 0, r.stdout[-4000:] + r.stderr[-2000:]
+    assert ' 0 failures' in r.stdout
+
+
+def test_extension_registers_every_op():
+    """Load the built .so with the toolkit's cudart and the cu132 torch libs (no CUDA context): every schema in
+    reg.cpp binds to its C++ signature, and a CPU tensor is rejected by the argument checks."""
+    import re
+
+    lib = [
+        os.path.join(ROOT, 'third_party/cuda-13.2/nvidia/cu13/lib'),
+        os.path.join(ROOT, 'third_party/torch-cu132-lib'),
+    ]
+    sys.path.insert(0, ROOT)
+    import musegine_ext
+
+    if musegine_ext.so_path() is None or not all(os.path.isdir(d) for d in lib):
+        pytest.skip('extension not built / cu132 libs absent')
+    names = re.findall(r'm\.def\("(\w+)\(', open(os.path.join(CSRC, 'reg.cpp')).read())
+    code = (
+        'import torch, musegine_ext as m\n'
+        'assert m.load_error() is None, m.load_error()\n'
+        f'for n in {names!r}: getattr(torch.ops.musegine, n).default._schema\n'
+        't = torch.zeros(1, 128)\n'
+        'try:\n    torch.ops.musegine.edit_partials(t, t[0], torch.zeros(1, 1))\n    raise SystemExit("no check")\n'
+        'except RuntimeError as e:\n    assert "CUDA tensor" in str(e), e\n'
+        'print(len(' + repr(names) + '))\n'
+    )
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES='', LD_LIBRARY_PATH=os.pathsep.join(lib))
+    r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, env=env, cwd=ROOT)
+    assert r.returncode == 0 and r.stdout.strip() == str(len(names)), r.stdout + r.stderr[-3000:]
+
+
+def test_extension_imports_without_cuda():
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES='')
+    code = 'import musegine_ext as m; print(m.available())'
+    r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, env=env, cwd=ROOT)
+    assert r.returncode == 0 and r.stdout.strip() == 'False', r.stderr

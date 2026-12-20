@@ -8,3 +8,12 @@ logs/
 data/*.pt
 .hypothesis/
 third_party_ref/
+
+# phase 2 cuda: local toolkit and link libs (never committed)
+third_party/cuda-13.2/
+third_party/torch-cu132-lib/
+third_party/torch-cu132-include/
+third_party/dl/
+build/
+data/gpu_ref/
+*.so
