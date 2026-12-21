@@ -251,6 +251,7 @@ def test_parks(tmp_path):
     longer = torch.cat((keys, torch.tensor([1, 2, 3])))
     tbl, S, st = p.restore(longer)
     assert S == B and st is sb and same(p, tbl, data, 0, B) and tbl.pages[:3] == pb.tbl.pages[:3]
+    assert p.restores == {'gpu': 1, 'disk': 0}                 # (/metrics counters)
     p.release(tbl)
     assert p.parked_bytes() == pa.nbytes + pb.nbytes
     assert p.release_parked(1) == pa.nbytes and p.parks == [pb] and not files(p, '.state')  # dominated: dropped
@@ -263,6 +264,7 @@ def test_parks(tmp_path):
     assert not p.parks and len(files(p, '.state')) == 1        # kept B to SSD, the one-off dropped
     tbl, S, st = p.restore(longer)
     assert S == B and set(st) == {'win', 'dwin'} and eq(st['win'], sb['win']) and same(p, tbl, data, 0, B)
+    assert p.restores == {'gpu': 1, 'disk': 1}
     p.release(tbl)
     # pool pressure: parks hold pages, can_admit counts them, reserve releases them
     q = KVPool(6 * PAGE, 'cpu', 'w', cache_dir=None)

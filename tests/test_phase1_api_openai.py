@@ -468,9 +468,7 @@ def test_responses_misc(cl):
                 dict(background=True), dict(store=True), dict(context_management=[{'type': 'compaction'}]),
                 dict(input=[{'type': 'item_reference', 'id': 'x'}]), dict(input=[{'type': 'compaction'}]),
                 dict(input=[{'type': 'additional_tools', 'tools': []}]), dict(input=[{'type': 'web_search_call'}]),
-                dict(tools=[{'type': 'file_search'}]), dict(tools=[{'type': 'web_search'}]),
-                dict(tools=[{'type': 'code_interpreter'}]), dict(tools=[{'type': 'image_generation'}]),
-                dict(tools=[{'type': 'mcp'}]), dict(input=[]), dict(truncation='middle'), dict(reasoning={'effort': 'x'}),
+                dict(input=[]), dict(truncation='middle'), dict(reasoning={'effort': 'x'}),
                 dict(input=[{'role': 'user', 'content': [{'type': 'input_image', 'file_id': 'f'}]}])):
         assert resp(cl, **bad).status_code == 400, bad
 
@@ -499,3 +497,21 @@ def test_models(cl):
     assert c.get('/v1/models').json()['data'][0]['id'] == C.S.served
     assert c.get(f'/v1/models/{C.S.served}').status_code == 200 and c.get('/v1/models/nope').status_code == 404
     assert c.get('/health').json() == {'ok': True} and 'musegine_requests_total' in c.get('/metrics').text
+
+
+def test_qwengine_parity(cl):
+    """window C prep, parity with prod qwengine: Responses hosted tools are dropped (LiteLLM's /v1/messages bridge sends
+    web_search_preview), `timings: true`, the weights fingerprint, the restore counters in /metrics."""
+    tok, eng, c, seen = cl
+    for t in ('web_search_preview', 'web_search', 'file_search', 'code_interpreter', 'image_generation', 'mcp'):
+        r = resp(cl, tools=[{'type': t}, {'type': 'function', 'name': 'get_weather', 'parameters': W}])
+        assert r.status_code == 200, (t, r.text)
+        assert t not in prompt(cl) and 'get_weather' in prompt(cl)
+    assert chat(cl, tools=[{'type': 'web_search'}]).status_code == 400  # (chat: unknown tool type, as qwengine)
+    r = chat(cl, timings=True).json()
+    tm = r['timings'][0]
+    assert tm['src'] == 'cold' and tm['cached_tokens'] == 0 and tm['ttft_s'] >= 0 and r['system_fingerprint'].startswith('fp_')
+    ch = sse(chat(cl, timings=True, stream=True, stream_options={'include_usage': True}).text)
+    assert ch[-1]['usage'] and ch[-1]['timings'][0]['src'] == 'cold'
+    assert 'timings' not in chat(cl).json()
+    assert 'musegine_queue_depth ' in c.get('/metrics').text

@@ -18,11 +18,19 @@ async def health(request):
 
 
 async def metrics(request):
-    s = common.S.sched
+    s, eng = common.S.sched, common.S.eng
     g = dict(sched.M, queue_depth=s.depth() if s else 0, running=s.running() if s else 0,
-             batch_size=len(s.decoding) if s else 0, slots=getattr(common.S.eng, 'slots', 0),
-             parked=len(getattr(common.S.eng, 'parked', ())))
-    gauges = ('queue_depth', 'running', 'batch_size', 'slots', 'parked')
+             batch_size=len(s.decoding) if s else 0, slots=getattr(eng, 'slots', 0),
+             parked=len(getattr(eng, 'parked', ())))
+    pool = getattr(eng, 'pool', None)
+    if pool is not None:  # (the gate scripts read the restore counters: qwengine's disk_state_total)
+        g.update(kv_free_pages=pool.free_pages(), parked_bytes=pool.parked_bytes(),
+                 gpu_restores=pool.restores['gpu'], disk_restores=pool.restores['disk'])
+        if pool.dev.type == 'cuda':
+            import torch
+            g['vram_allocated_bytes'] = torch.cuda.memory_allocated()
+    gauges = ('queue_depth', 'running', 'batch_size', 'slots', 'parked', 'kv_free_pages', 'parked_bytes',
+              'vram_allocated_bytes')
     lines = []
     for k, v in g.items():
         kind = 'gauge' if k.startswith('last_') or k in gauges else 'counter'

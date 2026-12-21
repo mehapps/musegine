@@ -339,6 +339,7 @@ class KVPool:
         self.root = H(wid.encode(), b'\0', edit.encode(), b'\0', FORMAT.encode())
         self.nodes, self.pnode, self.evict, self.clock = {}, {}, {}, 0  # key -> Node; page -> Node; ref-1 Nodes
         self.parks = []
+        self.restores = {'gpu': 0, 'disk': 0}  # (counters: restores from a GPU park / an SSD state; /metrics)
         self.dir, self.files, self.used_bytes = None, {}, 0      # path -> [size, last use] (every root)
         self.dpage, self.dext, self.states = {}, {}, {}          # page key -> (path, slot); path -> keys; P -> {k: path}
         self.pending, self.q, self.readers = {}, None, None      # path -> _Item (FIFO)
@@ -737,12 +738,14 @@ class KVPool:
                 self.clock += 1
                 src.used = self.clock
                 tbl = self.fork(src.tbl, S)
+                self.restores['gpu'] += tbl is not None
                 return (tbl, S, src.state) if tbl is not None else (None, 0, None)
             tbl, n = self.match(keys, S // PAGE)
             if n == S // PAGE * PAGE and self.reserve(tbl, S) and (r := self._read_state(src, S)) is not None:
                 if S > n:
                     for name, x in self.t.items():
                         self.io.to_device(_u8(x[tbl.pages[-1], :S - n]), _u8(r['p.' + name]))
+                self.restores['disk'] += 1
                 return tbl, S, {name[2:]: self._dev(v) for name, v in r.items() if name.startswith('x.')}
             self.release(tbl)
             upto = S - 1

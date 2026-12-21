@@ -436,3 +436,23 @@ def count_tokens(g):
 
 def now():
     return int(time.time())
+
+
+def fingerprint():
+    """fp_ + the weights id (changes with the weights), as qwengine's system_fingerprint."""
+    wid = getattr(getattr(S.eng, 'pool', None), 'wid', None)
+    return 'fp_' + (wid[:12] if isinstance(wid, str) else 'musegine')
+
+
+def timings(r):
+    """`timings: true` (non-standard, qwengine's benchmark field): one request's latency breakdown in seconds; src =
+    where its prefix came from (cold | gpu | disk)."""
+    st, t = r.stats, {}
+    if getattr(r, 'queue_s', None) is not None:
+        t['queue_s'] = r.queue_s
+    if r.t_first is not None:
+        t['ttft_s'] = r.t_first - r.t_arrive
+    if 'decode_s' in st:
+        t['decode_s'] = st['decode_s']
+    t.update(cached_tokens=r.cached, src=st.get('src', 'cold' if not r.cached else 'gpu'))
+    return {k: round(v, 4) if isinstance(v, float) else v for k, v in t.items()}

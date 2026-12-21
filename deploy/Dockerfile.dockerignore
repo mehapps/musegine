@@ -1,0 +1,11 @@
+# BuildKit reads this for deploy/Dockerfile: the context is the repo root, but only the build inputs go in (the
+# venvs, third_party toolkits, data/*.pt and logs stay out).
+*
+!deploy/requirements.lock
+!setup.py
+!csrc/*.cu
+!csrc/*.cuh
+!csrc/*.h
+!csrc/*.cpp
+!csrc/toolchain.py
+!musegine_ext/__init__.py

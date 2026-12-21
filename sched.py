@@ -29,6 +29,8 @@ SHORT_FIRST = os.environ.get('MG_SHORT_FIRST', '1') == '1'
 SHORT_MAX = int(os.environ.get('MG_SHORT_MAX', 16384))
 SHORT_MIX = int(os.environ.get('MG_SHORT_MIX', 8192))  # a suffix this short gets full chunks while decodes run
 SLOW_S = float(os.environ.get('MG_SLOW_STEP_S', 0.5))   # a step this long is counted (and logged, first 100)
+PRIORITY = os.environ.get('MG_PRIORITY', '1') == '1'    # 0: request priority ignored, arrival order (qwengine prod's
+#                                                         QW_PRIORITY=0 since 2026-12-05; deploy/compose sets it)
 
 M = dict(requests=0, preemptions=0, short_preemptions=0, prompt_tokens=0, cached_tokens=0, completion_tokens=0,
          steps=0, decode_rows=0, prefill_rows=0, step_s=0.0, slow_steps=0, errors=0, ooms=0, cancelled=0,
@@ -102,6 +104,8 @@ class Scheduler:
             if r.order is None:  # a preempted request keeps its place in line
                 r.order = next(self.n)
                 r.t_submit = time.time()
+                if not PRIORITY:
+                    r.prio = 0
             heapq.heappush(self.heap, (-r.prio, r.order, r))
             self.retry = 0.0
             self.cv.notify()

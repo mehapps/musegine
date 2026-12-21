@@ -1,0 +1,75 @@
+# LOCAL DEPLOYMENT CONFIG. Compose override that adds musegine as service `musegine` (container llm-musegine-1 when
+# the project dir is named llm) next to the stack in the project dir, the parent of this repo's checkout:
+#   docker compose -f docker-compose.yaml -f musegine/deploy/compose.musegine.yaml up -d --no-deps musegine
+# Relative paths resolve against the project dir (dir of the first -f file), not this file's dir. Start / stop it via
+# musegine/deploy/canary.sh (window C) and cutover.sh, not by hand: it publishes the same host port as qwengine
+# (127.0.0.1:30000) and needs the whole GPU, so only one of the two may run.
+# The gateway reaches it under the network alias `qwengine` (the name the gateway config already uses), so going live
+# or rolling back is stop one container, start the other: the gateway config is not edited.
+#
+# Every MG_ setting the server reads (server.py, api/, sched.py, engine.py, model.py, kvpool.py, dflash2.py), code
+# default:
+#   MG_HOST 127.0.0.1 | MG_PORT 30000 | MG_SERVED muse-glimmer-1.5-30b (/v1/models id; any request model name works)
+#   MG_DEVICE auto (cuda when the extension loads on sm_120, else cpu) | MG_EXT_SO (set by the image)
+#   MG_MODEL ~/llm/models/Muse-Glimmer-1.5-30B-NVFP4 | MG_EDIT unset = STOCK weights (path = the uncensored edit)
+#   MG_DRAFTER <MG_MODEL>-assistant | MG_SPEC 1 | MG_SLOTS 4 | MG_POOL_TOKENS 0 (= 2M on the GPU)
+#   MG_CHUNK 2040 (window P3) | MG_VRAM_MARGIN_GB 2.0 | MG_PARK_FREE_GB 1.5 | MG_GRAPHS 1 | MG_THREADS 4
+#   MG_CACHE_DIR ~/llm/musecache | MG_CACHE_GB 512 | MG_CACHE_MIN_FREE_GB 30 | MG_CACHE_PIN_MB 512 (decision 14.10)
+#   MG_DISK_MIN 2048 | MG_SNAP_MIN 2048 | MG_SNAP_EVERY 16384 | MG_DEFAULT_MAX_TOKENS 131072
+#   MG_PRIORITY 1 | MG_SHORT_FIRST 1 | MG_SHORT_MAX 16384 | MG_SHORT_MIX 8192 | MG_NOROOM_S 30 | MG_SLOW_STEP_S 0.5
+#   kernels: MG_ATTN_PREFILL_V2 1 | MG_ATTN_FP8 0 | MG_VERIFY_CTA 1 | MG_VERIFY_MMA_FROM (data/verify_cost.json)
+#     | MG_GEMM_CC 0 | MG_GLUE_V1 0; measured tables read from /app/data: gemm_variants.json, attn_variants.json,
+#     verify_cost.json (windows A / P3 / spec #3)
+#   debug: MG_SPEC_STATS 0 | MG_FAKE 0
+# Below: the ones this deployment sets, as ${VAR:-value} so the shell can override one for a run (canary.sh).
+services:
+  musegine:
+    image: musegine:local
+    gpus: all
+    user: "${MG_UID:-1000}:${MG_GID:-1000}"   # so musecache files stay owned by the host user
+    ports: ["127.0.0.1:30000:30000"]
+    networks:
+      default:
+        aliases: [qwengine]
+    environment:
+      TZ: ${TZ:-UTC}
+      MG_HOST: 0.0.0.0          # inside the container only; the host side is published on 127.0.0.1
+      MG_PORT: "30000"
+      MG_DEVICE: cuda           # fail fast (no silent CPU fallback) when the extension or the GPU is missing
+      MG_SERVED: ${MG_SERVED:-muse-glimmer-1.5-30b}
+      MG_MODEL: /models/muse
+      MG_EDIT: ${MG_EDIT-/models/edit/abliteration_edit.safetensors}   # the uncensored edit; MG_EDIT= for stock
+      MG_DRAFTER: /models/drafter
+      MG_SPEC: ${MG_SPEC:-1}
+      MG_SLOTS: ${MG_SLOTS:-8}               # window B ran (and soaked) 8 slots: B8 487 tok/s, VRAM floor 1.75 GiB
+      MG_CHUNK: ${MG_CHUNK:-2040}            # window P3: prefill attention 1.29-1.31x vs 2048
+      MG_PRIORITY: ${MG_PRIORITY:-0}         # as prod qwengine (QW_PRIORITY=0 since 2026-12-05): arrival order
+      MG_CACHE_DIR: /musecache
+      MG_CACHE_GB: ${MG_CACHE_GB:-512}                  # decision 14.10
+      MG_CACHE_MIN_FREE_GB: ${MG_CACHE_MIN_FREE_GB:-30}
+      MG_ATTN_FP8: ${MG_ATTN_FP8:-0}         # FP8 prefill attention: off until the user decides (window FP8)
+      MG_SPEC_STATS: ${MG_SPEC_STATS:-0}     # debug (canary only)
+      HOME: /cache/home
+      XDG_CACHE_HOME: /cache
+    volumes:
+      # a copy of ./musegine made by try.sh / canary.sh / cutover.sh; never edit by hand. MG_CODE=./musegine-canary:
+      # canary.sh only
+      - ${MG_CODE:-./musegine-live}:/app:ro
+      - ./models/Muse-Glimmer-1.5-30B-NVFP4:/models/muse:ro
+      - ./models/Muse-Glimmer-1.5-30B-NVFP4-assistant:/models/drafter:ro
+      - ./models/Muse-Glimmer-1.5-30B-Uncensored-edit:/models/edit:ro
+      - ./musecache:/musecache
+      - ~/.cache/musegine:/cache
+    healthcheck:
+      # /health answers only after load + graph capture (uvicorn starts after Engine()), so a 200 means ready.
+      # start_period covers the load (~33 s in window A), the first start's weights hash (~19 GB) and the captures.
+      test: ["CMD", "python", "-c", "import json,urllib.request as u; assert json.load(u.urlopen('http://127.0.0.1:30000/health', timeout=5))['ok']"]
+      interval: 15s
+      timeout: 10s
+      retries: 4
+      start_period: 900s
+    stop_grace_period: 60s
+    logging:
+      driver: json-file
+      options: { max-size: "100m", max-file: "5" }
+    restart: unless-stopped

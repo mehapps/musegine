@@ -255,3 +255,13 @@ def test_outbox_hold():
         S.Outbox.release()
         loop.call_soon_threadsafe(loop.stop)
         th.join()
+
+
+def test_priority_off(tok, monkeypatch):
+    """MG_PRIORITY=0 (prod's setting, qwengine QW_PRIORITY=0): every request queues in arrival order."""
+    monkeypatch.setattr(S, 'PRIORITY', False)
+    sch = S.Scheduler(engine(tok), start=False)
+    a, b = make(tok, 'a', 8, 1), make(tok, 'vip', 8, 1, prio=10)
+    sch.submit(a)
+    sch.submit(b)
+    assert b.prio == 0 and [x[2] for x in sorted(sch.heap)] == [a, b]

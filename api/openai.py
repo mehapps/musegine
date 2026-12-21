@@ -201,6 +201,9 @@ def tools_of(tools, responses=False):
                 raise BadRequest('shell: only the local (client-executed) environment is supported')
             out.append({'type': 'function', 'function': BUILTIN[k]})
             builtin[k] = k
+        elif (ty in HOSTED or ty.startswith(('web_search', 'computer_'))) and responses:
+            continue  # dropped, the model never sees it (qwengine prod): a 400 would fail every turn of a client that
+            #           always declares one, e.g. web_search_preview from LiteLLM's /v1/messages bridge
         elif ty in HOSTED or ty.startswith(('web_search', 'computer_')):
             raise BadRequest(f'tool type {ty!r} needs a hosted service the engine does not have')
         else:
@@ -382,7 +385,7 @@ def call_entry(call, ext, cid=None):
 
 def head_of(b, rid):
     return {'id': rid, 'created': C.now(), 'model': b.get('model') or C.S.served,
-            'system_fingerprint': 'fp_musegine', 'service_tier': b.get('service_tier') or 'default'}
+            'system_fingerprint': C.fingerprint(), 'service_tier': b.get('service_tier') or 'default'}
 
 
 async def chat_completions(request):
@@ -393,6 +396,7 @@ async def chat_completions(request):
     except BadRequest as e:
         return err(400, str(e))
     ext, legacy, lp_on = g.extra, g.extra['legacy'], g.sp.logprobs is not None
+    want_tm = b.get('timings') is True  # non-standard: per-request latency breakdown (benchmarks), as qwengine
     head = head_of(b, 'chatcmpl-' + uuid.uuid4().hex[:24])
 
     def usage():
@@ -427,7 +431,10 @@ async def chat_completions(request):
                 msg['tool_calls'] = [call_entry(c, ext) for c in calls]
             choices.append({'index': i, 'message': msg, 'logprobs': {'content': lps[i]} if lp_on else None,
                             'finish_reason': finish_of(st, legacy)})
-        return JSONResponse(dict(head, object='chat.completion', choices=choices, usage=usage()))
+        out = dict(head, object='chat.completion', choices=choices, usage=usage())
+        if want_tm:
+            out['timings'] = [C.timings(r) for r in run.reqs]
+        return JSONResponse(out)
 
     inc = (b.get('stream_options') or {}).get('include_usage')
 
@@ -486,7 +493,9 @@ async def chat_completions(request):
                 break
         else:
             if inc:
-                yield 'data: ' + json.dumps(dict(head, object='chat.completion.chunk', choices=[], usage=usage())) + '\n\n'
+                tm = {'timings': [C.timings(r) for r in run.reqs]} if want_tm else {}
+                yield 'data: ' + json.dumps(dict(head, object='chat.completion.chunk', choices=[], usage=usage(),
+                                                 **tm)) + '\n\n'
         yield 'data: [DONE]\n\n'
     return StreamingResponse(sse(), media_type='text/event-stream')
 
@@ -551,7 +560,7 @@ async def completions(request):
     except BadRequest as e:
         return err(400, str(e))
     head = {'id': 'cmpl-' + uuid.uuid4().hex[:24], 'object': 'text_completion', 'created': C.now(),
-            'model': b.get('model') or C.S.served, 'system_fingerprint': 'fp_musegine'}
+            'model': b.get('model') or C.S.served, 'system_fingerprint': C.fingerprint()}
     flat = [(k, i) for k in range(len(runs)) for i in range(best)]
     pre = lambda k: prompts[k][1] if echo else ''
 
