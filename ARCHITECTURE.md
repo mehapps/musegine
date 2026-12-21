@@ -627,6 +627,311 @@ in `__host__ __device__` functions so CPU tests cover it. Startup captures every
     two e4m3 halves costs 2x the FP8 MMAs = the bf16 rate). Bigger chunks: once the weights leave DRAM once, a chunk's
     GEMMs gain nothing from more rows, and 2,040 keeps the attention waves exact.
 
+- **Cold prefill** (fp8 prefill attention v2 + the cold-prompt analysis; CPU-built, gate clean, not yet timed;
+  window: `window_cold.sh`).
+  - Physics, exact math on this card. Global attention is 13 x 32 heads x 128 x 4 = 213k FLOP per (query, key) pair,
+    x N^2 / 2 for a cold N-token prompt: 7.3 PFLOP at 256k, 29.3 at 512k, 117 at 1M. The linears are 50.3 GFLOP a
+    token (q|k|v|gate 6.0 + o 2.8 bf16-activation W4A16, gate|up 27.6 + down 13.8 W4A4), not 59; sliding attention
+    1.3. Ceilings: e4m3 419 TFLOPS (unmeasured here; `--bench-cold` measures every kind with `mma_peak`), bf16 210
+    (our q|k|v|gate GEMM: 213), NVFP4 >= 895 (our gate|up GEMM measures 895, so 838 is not the ceiling; if the
+    peak is 1,676, gate|up / down sit at ~53%). q|k|v|gate / o can't leave the bf16 rate exactly (below), so the
+    linear floor is ~42 us a token for them + 25-46 for gate|up / down; today's chunk base is 120 us a token (0.245 s
+    a 2,040-row chunk: GEMMs 189 ms, sliding attention 33, glue ~22).
+  - Floor (attention at 419, linears at today's rates / at their ceilings) vs today (fp8 v1 at 218, measured 260k
+    65 s): 256k 49 / 42 s vs 65; 512k 133 / 120 s vs ~197; 1M 406 / 380 s vs ~663 (921 measured with bf16).
+    90 s at 1M is ~4x under the floor: not reachable without approximate attention.
+  - What v1 lost (window fp8 #2: 218 TFLOPS = 52% of 419): attn_prefill8_kernel<true> dequantized every NVFP4 K / V
+    sub-chunk in every CTA (64 cvt a thread, 255 CTAs per kv head re-doing the same work) between two barriers with
+    the tensor pipe idle, and each warp's QK^T -> softmax -> P V chain ran in order (two warps per SM sub-partition,
+    both barrier-locked into the same phase).
+  - v2 (`attn_prefill8x_kernel`, `MG_ATTN_FP8X`: 2 pipelined, 1 two-stage, 0 = v1, 3 = ping-pong (r2, default);
+    mode 1 only): per
+    layer, `kv8_fill_kernel` dequantizes the context's K / V once into an e4m3 scratch (blk8: the bytes store_pages8
+    writes into smem), and the attention kernel streams it with cp.async: K and V in two stages each (98.5 KB with
+    the 8 group states), one barrier per 64-key sub-chunk, no conversions. Pipelined, each warp issues sub-chunk n +
+    1's QK^T MMAs before sub-chunk n's softmax (SASS: the 32 MMAs sit ahead of the MUFU block; 252 regs, no spills),
+    so the softmax runs under tensor work. The scratch (`MG_KV8_MB`, default 64, caching allocator; 512 B a key per
+    sequence) holds a piece of P keys per sequence (a multiple of the 4,096-key group: 128k at one sequence); longer
+    contexts take one fill + one attention launch per piece, the row state carrying over in row_ws (each CTA resets it
+    in the piece holding its first group, writes its output in the piece holding its last). Model.py passes the
+    eager groups as a host table `kvs` (first row, keys); without it, when the scratch can't hold one group per
+    sequence, can't be allocated, or the stream is capturing, the op runs v1.
+  - Bits: per warp v2 runs v1's arithmetic (the same qk8 / softmax_pv8, split from attend_chunk8, on the same smem
+    bytes; the flattened loop visits v1's sub-chunks with v1's resets and folds, CPU-simulated over 3,000 random
+    contexts and piece sizes), so outputs equal v1 bit for bit and v1's FP8 gates (kl8, kl8long, needle, copy) carry
+    over. Matrix: fp8x 1 / 2 == fp8 whole, chunked, two sequences in one call, 4,096-key pieces; bench: == at every
+    context.
+  - Expected (not measured): v2 ~330-370 TFLOPS (MMA-bound with the softmax hidden; the barrier and one sub-chunk of
+    pipeline fill per CTA remain). Cold 256k ~52 s, 512k ~147 s, 1M ~460 s (+~3% at 1M for kept chats, below).
+  - W4A16 (q|k|v|gate 59 + o 29 ms a chunk, at the bf16 rate): no exact faster form. x is bf16 (8 significant bits)
+    and e4m3 holds 4; W = e2m1 x e4m3 per 16 needs 6 bits as e4m3 (as K / V above); the mixed f8f6f4 MMA keeps W
+    in e2m1 but its block scales are ue8m0 per 32, and the e4m3-per-16 weight scale can't fold into A (it varies with
+    n). Splitting x into two e4m3 halves costs two FP8 MMAs = the bf16 rate. Measured inexact variants (CPU, real
+    weights of layers 3 / 25 / 51, 1,200 real residual rows; rel rms error of the q|k|v|gate output vs W4A16; bf16
+    rounding of x itself is 0.0011-0.0017): e4m3 x (per-token scale) with exact W 0.016-0.025 (no MMA runs it); e4m3 x
+    and e4m3 W (plain e4m3 MMA, 2x) 0.022-0.033, worth ~44 ms a chunk (256k -5.6 s, 1M -22 s) but needs its own KL
+    gate and 2x the weight bytes or an in-kernel convert; NVFP4 x (W4A4 like gate|up, 4x) 0.051-0.097. Not built.
+  - Overlap (chunk n + 1's GEMMs under chunk n's attention, or attention beside another layer's GEMM): both are
+    tensor-bound at 85-100% of their pipes, so a second stream only fills the gaps (attention's 3 waves are exact,
+    PDL already overlaps prologues); a few % for two in-flight chunks' workspaces and a wavefront schedule. Not done.
+  - Bigger chunks when alone: no gain. The GEMMs already read the weights once a chunk (raster) and run at 890-895 /
+    210 TFLOPS, attention and glue scale with rows, and 2,040 rows = 3 exact attention waves (4,080 = 6).
+  - Cold e2e trace: no host gap (meta staging waits only for the step before last; snapshot SSD writes are async:
+    host copy on a side stream + a writer thread). Kept chats cut a 64-row chunk every 16,384 tokens (8 x 2,040 +
+    64); at long context that chunk costs one attention wave (16 CTAs, one CTA's full time on 170 SMs: ~1/25 of the
+    attention per 16k), but 16,384 rows need 24.1 waves anyway, so it is the wave tail, not the cut. Recovering it
+    needs a split-K fp8 path for small chunks (also the prompt's last chunk and 512-row mixed chunks). Not done.
+  - Also: `mma_peak` op (bf16 / e4m3 / mxf4nvf4 MMA loops), `--bench-cold`, gpu_window_b.py step `cold` (TTFT at
+    64k / 256k / 512k / ~1M, kept chats -> data/window_cold.json).
+
+- **Cold prefill r2** (fp8 prefill attention at 50% of the e4m3 peak -> ping-pong warpgroups; CPU-built, gate clean,
+  not yet timed; window: `window_attn8.sh`).
+  - Measured (window cold): mma.sync peaks bf16 256, e4m3 510, nvfp4 2,036 TFLOPS; fp8 v2 (`MG_ATTN_FP8X=1`) 255 =
+    50% of e4m3 at 32k-512k, v2 pipe 243. Cold TTFT 64k 9.8 s, 256k 61 s, 512k 186 s, 1M 600 s; at 1M global
+    attention is ~85% of it.
+  - Where the other 50% went (per SM sub-partition = warps w and w + 4, per 64-key sub-chunk): each warp issues 64
+    m16n8k32 MMAs (~28 pipe cycles each at 510: ~1,800 cycles a warp, ~3,600 for both) and ~750 other instructions
+    (32 ldmatrix, softmax ~450 with 34 expf at ~8 SASS each, P -> e4m3 16 cvt, o rescale 64 FMUL, V permutes 64).
+    So issue (~1,500 of 3,600 slots), MUFU (~550 cycles), registers (no spills), smem (swizzled ldmatrix, 16 KB a
+    sub-chunk from L2) and cp.async are not the limit. The limit is ordering: mma.sync issues in order, so a warp
+    sits on its MMAs until they are queued and only then runs its softmax, which needs all 32 QK^T results; the CTA
+    barrier per sub-chunk keeps both warps of a sub-partition in the same phase, so the tensor pipe idles while both
+    run their softmax (about as long as it runs: the measured 50%). v2 pipe issued the next QK^T before the softmax: same in-order
+    stall, one more score tile of registers, so slower. And ptxas wrapped each of the softmax's 34 expf in its own
+    branch (the `live && s != -inf ? expf : 0` guard; BSSY / BRA per exp in the SASS), so the exps ran one latency
+    chain at a time.
+  - Change 1, ping-pong (`attn_prefill8pp_kernel`, `MG_ATTN_FP8X=3`, the new default; 1 / 2 / 0 keep v2 / v2 pipe /
+    v1): FlashAttention-3's ping-pong on mma.sync. Warps 0-3 and 4-7 (one of each per sub-partition) take turns on
+    the tensor pipe through two named barriers (bar.sync / bar.arrive, 256 threads); a turn = QK^T of sub-chunk i +
+    P V of sub-chunk i - 1 (64 MMAs), and the other group runs its softmax and folds meanwhile. No CTA barrier per
+    sub-chunk. Warpgroup 0 issues the cp.async loads at the start of its turn i (K i + 1, V i into the stages the
+    other group left in its turn i - 1) and waits for them before its turn i + 1, after which the other group reads
+    them; same 98.5 KB of smem. Per warp: the same qk8 / softmax8 / pv8 / folds / resets in v2's order (QK^T i moves
+    ahead of P V i - 1 and touches no state), so outputs equal v1 / v2 bit for bit. tests/test_fp8_attn.py::
+    test_pingpong_schedule replays the barrier order: arrivals balance syncs, every turn's stages hold its sub-chunks.
+  - Change 2, branch-free exps (softmax8, so v1 / v2 / 3 all get it): `expf(live ? s - m : -inf)` and `expf(m_old ==
+    -inf ? -inf : m_old - m)`. CUDA's expf maps -inf to +0 exactly (FFMA.SAT range clamp, ex2(-inf) = 0, read off the
+    SASS), so the values equal the guarded forms bit for bit; the 32 exps now sit in one straight block.
+  - Not done: exp2 with log2e folded into the q scale and ex2.approx instead of expf (changes every p, so kref and the
+    gates; with the softmax under the other group's MMAs the ~190 saved issue slots a sub-chunk buy nothing);
+    skipping the o rescale when the max holds (bit-exact, 64 FMUL, hidden the same way); larger Q tiles per warp (254
+    registers already); a TMA / producer warp (sm_120a has TMA and setmaxnreg, both compile, no wgmma; loads are ~32
+    cp.async a warp per sub-chunk of ~750 instructions).
+  - Expected (not measured): ~380-420 TFLOPS at >= 32k (tensor pipe busy but for turn hand-offs and the folds every
+    512 keys). At 400: attention 7.3 PFLOP at 256k 29 -> 18 s, 1M 117 PFLOP 459 -> 293 s: cold 256k ~51 s, 512k
+    ~145 s, 1M ~435 s. Numerics unchanged (outputs == v1), so the fp8 gates carry over; the window re-runs them only
+    with MG_ATTN8_GATES=1. Prod compose pins MG_ATTN_FP8X=1: set 3 after the window.
+  - Measured (window r2): fp8x 3 313 TFLOPS at 32k-512k (v2 293, pipe 307; peaks e4m3 507, bf16 254); the
+    branch-free exps alone took v1 221 -> 288, ping-pong added ~7%. Cold TTFT 256k 56.1 s, 1M 505.6 s.
+
+- **Cold prefill r3** (CPU-built, gate clean, not yet timed; window: `window_attn8.sh`, all exact).
+  - Why ping-pong gained only 7% (hypothesis, tested by the window): during a turn only one warp per sub-partition
+    issues MMAs, and qk8 runs each score tile's 4-deep accumulate chain nearly back to back (SASS: 2-8 MMAs between
+    dependent ones), so if one warp can't keep the pipe full on short chains the turn is latency-bound; in v2 both
+    warps issued at once and covered each other. `--bench-cold` now measures one e4m3 warp per sub-partition with
+    8 / 4 / 2 / 1 chains (mma_peak kinds 3-6), which settles it.
+  - fp8 (`MG_ATTN_FP8X` 4 / 5, default 5; 3 = r2): turn8 interleaves QK^T i and P V i - 1 k-step by k-step (8 QK^T +
+    8 P V MMAs per step; every accumulator keeps its MMA order); 5 also skips the o rescale when every live row's
+    max held (alpha == 1: o x 1 == o; warp vote). Not done: two Q tiles per warp (o alone would take 128 of 255
+    registers), setmaxnreg (compiles on sm_120a, but both warpgroups are consumers with the same needs; no producer
+    to take registers from), a third warpgroup (12 warps x 8.3 KB of group state = 100 KB of smem, 170 registers),
+    K / V layout (swz8 puts the 8 rows of every ldmatrix phase in 8 different 16-byte chunks: conflict-free).
+  - Sliding prefill (bf16 ring, 39 layers, 32.9 ms a 2,040-row chunk at >= 2k context = 81 TFLOPS, 32% of bf16):
+    attn_prefill_kernel<KS_RING> loaded K / V with plain loads between two barriers (each thread's 8 loads, then
+    the stores, the tensor pipe idle), and attend_chunk had the same per-exp branches. Now (`MG_ATTN_RING_PF`,
+    default 1) K / V stream by cp.async in the same 32 KB: V of sub-chunk n lands under its QK^T, K of n + 1 under
+    its softmax + P V (attend_chunk split into qk16 / softmax_pv16, same ops), and attend_chunk's exps are branch
+    free (all bf16 attention kernels: same bits, so decode == prefill holds). Ping-pong for bf16 not done: its MMA
+    work per sub-chunk is twice fp8's for the same softmax, so the lockstep loses less, and r2 showed the exps and
+    stalls were the bigger part. Expected ~81 -> ~140-170 TFLOPS: ~33 -> ~17 ms a chunk (ctx 0 chunk 211 -> ~200
+    ms; ~2 s at 256k, ~8 s at 1M).
+  - Expected fp8 (not measured): 5 vs 3 +5-15% if the latency hypothesis holds (~330-360 TFLOPS); 1M ~505 -> ~460 s.
+  - Waves: the ping-pong and sliding kernels run one 256-thread CTA per SM (99 KB smem, 254 registers); a 2,040-row
+    chunk is 255 CTAs x 2 KV heads = 510 = 3.0 waves on 170 SMs, also per key piece (each piece is one launch).
+  - Measured (window r3): one e4m3 warp per sub-partition reaches 506 / 495 / 455 TFLOPS with 8 / 2 / 1 chains, so
+    the chain-latency hypothesis was wrong; fp8x 4 / 5 no gain (code default back to 3); sliding cp.async x1.10.
+
+- **Cold prefill r4** (measurement, not speed; window: `window_ncu.sh`).
+  - Nsight Compute 2026.1.0.9 (CUDA 13.2 redist tarball, sha256-checked) under third_party/ncu (gitignored); no pip
+    wheel exists. The window profiles one launch each (`gpu_kernels.py --ncu-target`): fp8 ping-pong at 128k, sliding
+    at 32k, gate|up W4A4 and q|k|v|gate prefill GEMMs, `--set full` -> logs/ncu_*.ncu-rep / .txt / _raw.csv.
+  - Blocked as is: the driver has RmProfilingAdminOnly: 1, and windows run as uid 1000, so ncu would fail with
+    ERR_NVGPUCTRPERM; the script detects it and skips. To open it (user's call): `echo 'options nvidia
+    NVreg_RestrictProfilingToAdminUsers=0' | sudo tee /etc/modprobe.d/nvidia-profiling.conf`, `sudo update-initramfs -u`,
+    reboot (or reload the nvidia modules); or run that one step as root.
+  - Fallback, always run: `MG_ATTN_PROF=1` launches clock()-instrumented instances of the ping-pong (`attn_prefill8pp_
+    kernel<4>`) and sliding (`attn_prefill_kernel<KS_RING, false, true, true>`) kernels (prod instances unchanged, 254
+    registers, no spills); lane 0 of each warp adds per-phase cycles into a device array read by the `attn_prof` op.
+    `--attn-prof` prints cycles per warp per sub-chunk by phase (wait for turn / load issue / turn / folds / softmax;
+    sliding: wait K, V issue, QK^T, wait V, K issue, softmax + P V) next to the MMA-only cycles at the measured peak
+    -> data/gpu_attn_prof.json. GEMMs have no instrumented build (ncu only).
+
+- **Cold prefill r5** (from the r4 clock() profile; CPU-built, gate clean, not yet timed; window: `window_attn8.sh`,
+  now with `--attn-prof`; all exact).
+  - Measured (r4, cycles per warp per 64-key sub-chunk): ping-pong 128k 6,262 (MMA-only 2,016 a warp, 4,032 the
+    sub-partition): turn 3,330, softmax 1,409, load issue 740 (group 0 only: ~1,480 there), folds 672, wait 66.
+    Sliding 32k 18,354 (MMA-only 3,818): folds / prologue / epilogue 4,996, softmax + P V 4,794, QK^T 3,264, V issue
+    2,650, K issue 2,625.
+  - Readings: group 0 issued its loads between its barrier and its turn, so for ~1,480 cycles a sub-chunk neither
+    group issued MMAs (the turn time also holds the other group's queued MMAs draining, so the pipe-busy share is
+    4,032 / 6,262 = 64%, the measured 62% of peak). Every fold / epilogue did load -> store per element through a
+    pointer the compiler can't disambiguate: one serialized round trip per element, 64 per fold (L2 for row_ws,
+    which sliding layers fold into every 512 keys) and 32 per output row; the fp8 smem state was also 8-way bank
+    conflicted (row stride 128 floats, a lane's columns differ only in t). Sliding issue: kv_src re-read pos /
+    row_slot from global (the cp.async asm's memory clobber blocks hoisting) and took an int64 modulo per copy.
+  - Changes: (1) `MG_ATTN_FP8X=6`: loads leave the turn path, split by group (group 0 K i + 1, group 1 V i + 1, each
+    after its own turn and arrive; the r2 hazards hold, test_pingpong_schedule[ls] replays them with copies in
+    flight until the issuer's wait). (2) fold_into_smem and the prefill epilogues (out_row) load a batch of values
+    before storing (all kernels; same arithmetic). (3) fp8 group states swizzled (column c ^ 16 (row & 1)) and folded
+    with float4 (conflict-free; fold_smem_smem<D, true> reads them). (4) Sliding cp.async with the per-CTA values
+    hoisted and one modulo per sub-chunk (issue_ring1_async; same source rows).
+  - Expected (not measured): ping-pong 6 ~350-390 TFLOPS; sliding ~18.4k -> ~10-11k cycles a sub-chunk (~1.7x,
+    ~33 -> ~19 ms a chunk). --attn-prof profiles 3, 6 and sliding.
+  - Window r5: fp8x 6 failed chunked == whole / two sequences (277-16,256 elements; whole passed): group 1 copied
+    V i + 1 over V i - 1 right after leaving turn i, while its slower warps (a warp without a row skips the MMAs:
+    partial CTAs, which whole runs of 8-row multiples don't have) were still in that turn's P V. Fix: a group-1
+    barrier (bar 3, 128 threads) before its V copies; K needs none (K i - 1 was last read in turn i - 1). The replay
+    test now models warps leaving a turn at different times and fails on the r5 order
+    (test_pingpong_schedule_catches_r5_race). window_attn8.sh leaves matrix-failed fp8x variants out of the bench.
+  - Window r5b (rebuilt .so): fp8x 6 still failed with the same counts (deterministic, so not that race) and gained
+    ~0.7% (13,101 vs 13,191 us at 128k): deleted (kernel instances, switch, tests, bench rows). fp8 3 / 4 / 5 flat at
+    322-326 TFLOPS, 3 kept. Sliding cp.async x1.18-1.20 (94 / 124 TFLOPS). Cold 256k 51.3 s, 1M 482.9 s. Sliding
+    phases: QK^T 25%, softmax + P V 30%, folds / prologue / epilogue 28% (4,556 cycles a sub-chunk), V issue 10%, K 6%.
+
+- **Cold prefill r6** (sliding folds; CPU-built, gate clean, not yet timed; window: `window_attn8.sh`; exact).
+  - What the 28% was: sliding layers have G = 1, so every 512 keys the PF kernel folded the split into a group state
+    in smem and that group state into the row state in row_ws (global, 34 MB at a 2,040-row chunk, often missing
+    L2): ~5 global read-modify-write passes of 8 KB per warp per row block, the row state's reset (2,080 global
+    stores a warp) and the epilogue's reads of it, all on each warp's path between sub-chunks (the clock() phase
+    also absorbs the P V MMAs draining at each fold, which read o).
+  - Change (PF kernel, used when G == 1): the row state lives in the warp's smem state (8.3 KB, the old group-state
+    slot) and the one-split group state in registers: fold_into_reset applies fold_into_smem's operations to a reset
+    state (o 0, m -inf, l 0) in place, then fold_into_smem folds it into the smem row state, which the epilogue
+    reads. Same folds, same order, same values: same bits (matrix: ring PF == plain loads == decode). No global
+    traffic but the output.
+  - Expected: phase 6 from ~4.6k to ~1-1.5k cycles a sub-chunk, sliding ~124 -> ~150 TFLOPS at 32k (~33 -> ~26 ms
+    a chunk at the r3 baseline, more with r5's gains).
+
+- **Cold prefill r7** (fp8 global prefill attention; CPU-built, gate clean, not yet timed; window: `window_attn8.sh`,
+  which now also runs the fp8 gates: 7 changes numerics).
+  - Measured before (r6): ping-pong ~322-326 TFLOPS = 64% of the measured e4m3 `mma.sync` peak (510), flat across
+    contexts; variants 4 / 5 / 6 within +-1%.
+  - SASS instruction mix of `attn_prefill8pp_kernel<0>` (fp8x 3), per warp per 64-key sub-chunk, unmasked path: turn
+    235 (64 QMMA.F32, 32 LDSM, 64 PRMT for the V fragments, ~75 address / barrier); softmax8 663 (34 MUFU, 136 FFMA,
+    164 FMUL, 106 FADD, 102 FSEL, 38 FMNMX, 34 SHF, 16 F2FP, 8 PRMT, 8 SHFL: each expf is 8 instructions, the o
+    rescale is 64 FMUL + 64 FSEL for the live select, the scale multiply 32 FMUL); group-0 loads ~175 (8 LDGSTS + ~165
+    address / predicate incl. LDC of kv8_k0; ~88 averaged over both groups); folds + resets ~70 amortized. ~1,060 a
+    warp, 6% of them MMAs.
+  - Issue-slot math per sub-partition per sub-chunk (2 warps, one in its turn while the other runs its softmax):
+    ~2,120 issue slots, MUFU 68 x 8 = 544 cycles, ALU pipe (FSEL / FMNMX / SHF / PRMT / LOP / F2FP) ~1,100, FMA pipe
+    ~800, against 4,008 tensor cycles at the measured peak and 6,122 measured. The two warps do share the dispatch
+    port and MUFU, but at ~35% / ~9% busy: not issue-bound and not MUFU-bound. What binds is each warp's serial chain
+    (turn + folds + softmax + group 0's loads ~ 3,500 cycles for group 0 vs the other group's 2,004-cycle turn: the
+    profile's turn 3,280 / softmax 1,415 / folds 620 / loads 724), so the pipe idles, and the MMA rate itself.
+  - The bigger finding: 510 is GeForce's fp32-accumulate rate, half the f16-accumulate rate (RTX Blackwell whitepaper:
+    5090 FP8 419 vs 838 dense TFLOPS at boost; the same 2:1 the bf16 GEMMs sit under at 254). So ping-pong ran at ~32%
+    of the tensor pipe's fp8 peak. `--bench-cold` now measures it (mma_peak kind 7, e4m3 with f16 accumulate).
+  - Change 1, `MG_ATTN_FP8X=6` (exact, == 3 bit for bit): K / V by bulk copies. kv8_fill_kernel<HM> writes the
+    scratch head-major in the smem layout (row kp - k0 of head h at ((j nkv + h) P + kp - k0) x 128, chunks at swz8;
+    kp & 7 == (kp - k0) & 7 since pieces start at multiples of 4,096), and zero-fills the rows of a covered sub-chunk
+    past a sequence's keys, so a sub-chunk of one head is 8 KB contiguous: one `cp.async.bulk` per K / V. Thread 0
+    issues each batch (prologue K 0; K i + 1 / V i at group 0's turn i) with `mbarrier.arrive.expect_tx` on mbar[b &
+    1]; both groups `try_wait.parity` batch nw ((nw >> 1) & 1) before turn i (group 1's wait is already complete; it
+    is the acquire). The loads leave every warp's chain but warp 0's (~70 instructions there, incl. the proxy
+    fence). Keys a CTA can't see now carry real (finite) scratch rows instead of zeros: masked to p = 0, so the bits
+    are unchanged (P8 = +0 times finite V). tests/test_fp8_attn.py::test_pingpong_bulk_mbarriers replays the parity
+    scheme with copies landing at issue and group 1 waiting as late as the barriers allow.
+  - Change 2, `MG_ATTN_FP8X=7` (6 + new numerics, `kref.attn_prefill_fp8(fast=True)`, `kref.attn_fp8_fast()` makes
+    the torch / emulated paths follow it): QK^T as `mma...f16.e4m3.e4m3.f16` (qk8h: f16 accumulators, rounded each
+    k32 step), K x 4 instead of 32 so |raw| <= 32 |q.k| stays far below 65,504 for every row of this model (q =
+    rms(q) x 3.87 and k = rms(k) fix the L2 norms at 43.8 / 11.3: worst ~22k incl. NVFP4 / e4m3 rounding; the
+    full-range random pages case is out of that range and doesn't run 7). softmax8f works in log2 units on the raw
+    scores: m = max(m, max raw x c2), c2 = scale log2(e) / 32; alpha = 2^(m_old - m), spelled 1 when the max held (and for a
+    row with nothing yet), so o x 1 / l x 1 + 0 are exact, a sub-chunk a row can't see is a no-op whatever MUFU gives
+    for 2^0 (chunked == whole), and there are no live selects; the o rescale is skipped when a warp's alphas are all
+    1; P = 2^fma(raw, c2, 8 - m) = 256 p (the P scale rides in
+    the exponent; l carries it, out = o / l); psum by a tree; MUFU ex2.approx. Folds use 2^ (fold_ml<L2>, 2^0 spelled 1 for the same reason). P V
+    stays fp32-accumulate (long sums of small p). 231 SASS instructions for the softmax, + 64 FMUL when a max moved (was 663), turn 248 (32 of
+    the 64 QMMAs at twice the rate: 1,503 MMA cycles a warp at peak, was 2,004).
+  - Accuracy (CPU, kref): fast vs the bf16 contract 0.026146 rel rms vs 0.026137 for mode 1 (test_close_to_bf16_contract
+    holds it within 1.1x); the f16 sums add ~10x less error than the e4m3 rounding of Q and K. The GPU gates (needle,
+    kl8, kl8long 16k / 64k / 128k, copy) run in the window with fp8x 7. Relaxations: as mode 1 (decode stays bf16);
+    a fallback to attn_prefill8_kernel (scratch can't be allocated / graph capture) runs mode 1's numerics.
+  - Per warp per sub-chunk now ~570-630 instructions (was ~1,060); per sub-partition ~1,200 issue slots vs 3,006
+    tensor cycles at peak. Expected (not measured): if the chain still binds as in r6 (turn ~1.6x its MMA time),
+    ~3,800 cycles a sub-chunk vs 6,122: ~450-520 TFLOPS in v1-FLOP terms (x1.4-1.6); cold 1M ~481 -> ~330-370 s.
+  - Not done: V stored transposed in the scratch so P V's B fragments come from plain ldmatrix (drops the turn's 64
+    PRMT; needs the f8_pv_key order in the stored rows); P V in f16 per sub-chunk (2x for the other half of the MMAs,
+    but needs a P scale that can't overflow 64 keys x 256 x max|V| and +64 conversions); dropping the 512-key splits
+    for a single running state (folds ~10% of the r6 profile; changes the split contract, and pieces would carry the
+    raw state). ILV / SKIP not combined with 7.
+
+- **Cold prefill r7b** (after window r7; CPU-built, gate clean, not yet timed; window: `window_attn8.sh`).
+  - Window r7 (measured): f16-accumulate e4m3 peak 1,018 TFLOPS (2x 511); fp8x 6 == 3 bit for bit at 325 TF (bulk
+    loads alone ~0); fp8x 7 406-413 TF (x1.27 over ping-pong); cold 256k 45.7 s, 1M 400 s (was 51 / 481). Gates
+    with 7: needle, copy, kl8long 16k / 64k / 128k pass (0.614 / 0.086 / 0.0066 vs noise 0.628 / 0.088 / 0.0077);
+    kl8 license fails (0.3267 vs noise 0.3083 x 1.05; mode 1 had 0.2874), the other 6 short prompts pass (7 vs mode 1:
+    3 lower, 4 higher). The matrix's fp8x 7 checks never ran: cached references (data/gpu_ref) predated r['f8f'].
+  - Why: kref fast reproduces the GPU (7 vs v1 rel rms 4.9e-3 predicted, 5.05e-3 measured at ctx 0), so the f16
+    model is right. On model-shaped rows 7 moves 0.0008 rel rms from mode 1 (all of it the f16 sums; K x 4 and exp2
+    0.00003) with the same distance to the bf16 contract (0.02525 both): a different error, not a larger one. Per-k32
+    f16 accumulators summed in fp32 (the suggested fix) only take 0.0008 -> 0.0006 for +192 instructions a sub-chunk
+    (128 conversions + 96 FADD; no f16 + f16 -> f32 instruction exists), pairs 0.0007 for +64: not worth it.
+  - Change: `MG_ATTN_FP8X=8` (VAR bit 5, I8): QK^T as `mma...s32.s8.s8.s32`, GeForce's other full-rate path (same
+    2x as f16 accumulate), exact integer sums. Q per row (token, head): Qi = s8(q x fp32(127 / amax)) (load_qi8; the
+    row's amax by two shuffles); K = s8(k x fp32(127 / 12)) in kv8_fill_kernel<true, 2> (|k| <= 12 for this model's
+    rms-normed keys; saturating); raw (exact in fp32) -> softmax8f with a c2 per row = fp32(scale) fp32(log2 e /
+    KI8) x fp32(amax / 127). Everything after the scores is 7's. kref `attn_prefill_fp8(i8=True)` /
+    `attn_fp8_i8()`. CPU accuracy vs the bf16 contract: 0.0225 / 0.0227 vs mode 1 0.0253 / 0.0258 (seeds 3 / 7;
+    test_close_to_bf16_contract now requires i8 < mode 1): the finer per-row Q steps beat e4m3's 3-bit mantissa and
+    nothing is rounded in the sums. `--bench-cold` adds the s8 peak (mma_peak kind 8) and "pp bulk s8qk"; the matrix
+    runs 7 and 8 against their krefs with chunked / two sequences / pieces exact; --attn-prof adds 8; the window
+    takes 8 for the engine runs and gates (else 7).
+  - Harness: get_ref tags each cached reference with a hash of its ref() source and recomputes on a mismatch (the
+    three fp8 caches were rebuilt with --prepare -k fp8).
+  - VRAM (free 0.50 GiB in kl8long / copy with 7 vs 1.45 in window fp8): not 7. The drop is already there in window
+    cold (FP8X=1) after the needle (2.6 vs 3.54 GiB): it came with the v2 scratch, which was allocated at P x 512 B a
+    key x sequences, a size that changes with the context in 2 MB steps (likely cause, unverified: the caching
+    allocator holding many sizes). The scratch is now always the MG_KV8_MB cap (64 MB): one block, reused (layout unchanged, P x per_key
+    <= cap). Expected back to ~1.45 GiB; the window's free-memory lines confirm.
+
+- **Cold prefill r7b gate** (window `window_kl8long.sh`: fp8 matrix cases + kl8long only). Window r7b: s8qk 409 TF
+  (f16qk 413; s8 peak 1,018 TOPS), cold 256k 45.8 s / 1M 401 s with 8, VRAM floor back to 1.38 GiB; gates with 8:
+  kl8 all 7 pass (license 0.2646 vs noise 0.3083), needle / copy pass, kl8long 64k 0.0615 vs noise 0.0531 (fail),
+  16k / 128k pass. The 64k band itself had moved 0.136 / 0.0876 / 0.0531 over three windows: the ~64k / ~128k texts
+  were rebuilt each run from the repo's changing source. Now: frozen in data/kl8long_docs.json (65,034 / 127,467
+  tokens; gitignored, built once by `_long_docs`), 8 nudge seeds (was 4), and fp8x 3 / 7 / 8 scored against the same
+  band in one step (MG_KL8LONG_FP8X; mean_pct = share of seeds with a lower mean KL); mode 2 dropped from this step.
+
+- **Prefill perf r2** (W4A4 prefill GEMM mainloop; CPU-built, gate clean, not yet timed; window: `window_gemm4.sh`).
+  - Where v1 stands (window cold, measured): mxf4nvf4 `mma.sync` peak 2,036 TFLOPS; gu 1,211 us = 895 TFLOPS, down
+    610 us = 890 (44%), at 2,040 rows with RASTER + OCC2. Both land on the same rate although down's weights sit in
+    L2 and gu's stream from DRAM once, so the cap is per CTA tile, not DRAM.
+  - Limiter: L2 -> SM bytes. A v1 CTA (256 rows x 64 tokens) loads 36 B (32 codes + 4 scales) per row and per token
+    each 64-k step for 2.1 MFLOP: 182 FLOP/B, so 895 TFLOPS already pulls ~4.9 TB/s out of L2 (5,000 CTAs x 1.1 MB =
+    5.5 GB a gu call). Not the limit: smem (fragment LDS + cp.async writes ~2.9 clk an MMA vs ~3.6 at peak; ~36% busy
+    at today's rate), issue (~100 instructions per 16 MMAs a warp), MMAs in flight (16 independent accumulators a warp,
+    4 warps a sub-partition), scales (one LDS per A tile and per n-tile; `scale_vec::4X` = one ue4m3 per 16 values
+    is NVFP4 itself: 2X is ue8m0 per 32 (MXFP4), other numerics, so the scales can't be fed coarser), epilogue (~5%).
+  - Change: `w4a4_prefill2` (`MG_GEMM_V2`: 0 = v1, default; 1 = 4 stages, 64 KB; 2 = 6 stages, 96 KB): CTA 256 rows
+    x 128 tokens, 8 warps as 4 (rows) x 2 (tokens), warp tile 4 row tiles x 8 n-tiles (128 accumulators, 204-213
+    regs, one CTA per SM). 303 FLOP/B (-40% L2 bytes per FLOP); a register file of 32k fp32 accumulators per SM caps
+    the tile there (max R x N at R + N fixed). Each A fragment feeds 8 MMAs, each B fragment 4 (v1: 2); B fragments
+    by ldmatrix.x4 (b0 / b1 of two n-tiles), activation scales stored transposed (one LDS.128 = 4 n-tiles' sb,
+    conflict-free 8 WN + 4 word rows), copy pointers precomputed. SASS mainloop: 32 MMAs, 13 shared loads, 4
+    LDGSTS, one barrier per k-step. The SwiGLU / amax epilogue is v1's, run per token-warp column (its amax reduction
+    takes that column's threads). RASTER applies; OCC2 is v1 only.
+  - Bits: every element is still one warp's acc chain over k-steps 0..KS-1 of the same mma on the same fragment
+    registers; only the tile and warp layout change, so v2 == v1 == decode, batched == alone, chunked == whole.
+    CPU: tests/test_phase2_build.py emulates v2's copies (every thread) and fragment reads (incl. ldmatrix lane
+    semantics) for every warp, lane, k-step and CTA and checks each register holds the bytes w4a4_decode loads for
+    that (row tile, token, k-step), the warp tiles cover the CTA once, and the epilogue rows / tokens match; GPU:
+    the w4a4 matrix runs v2 (4 / 6 stages, both grid orders) == default, and the bench == old.
+  - Expected (not measured): at the same ~4.9 TB/s of L2 the cap moves to ~1,480 TFLOPS; with one CTA per SM (no
+    epilogue overlap) ~1,200-1,350: gu ~1,211 -> ~850 us, down ~610 -> ~450 (down is 2.45 waves either way). Chunk
+    at 0 ~0.231 -> ~0.20 s (~10k tok/s); every chunk at any context ~-28 ms. 1,500+ would need more bytes cut:
+    clusters / multicast (not on SM120 GeForce as far as CUTLASS goes) or a bigger register budget per tile.
+
 **cuda wiring (as built in model.py `Cuda` / engine.py, CPU-checked through emulated ops; window A runs it):**
 - `Model(dir, edit, device='cuda')`: weights go to the GPU at load, NVFP4 text linears repacked by the `repack` op
   into the A4 / A16 tile orders (q|k|v|gate and gate|up fused; gate|up rows interleaved), embed_tokens raw (gathered

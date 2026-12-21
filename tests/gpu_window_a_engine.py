@@ -17,7 +17,8 @@ kernel matrix (tests/gpu_kernels.py). Steps, in order (stop at the first failure
   vram      lowest free VRAM seen across the steps (>= 1.5 GiB), allocator peak; every step's result also carries
             free_gib (after it) and peak_gib (allocator peak during it)
   kl8       fp8 prefill attention gate: MG_ATTN_FP8 = 0 / 1 / 2 vs ref.py on the short prompts (CPU band)
-  kl8long   fp8 vs the bf16 GPU engine on long16k / ~64k / ~128k (tail 2,048), band = bf16 with +-1-ulp nudges x 4
+  kl8long   fp8x 3 / 7 / 8 vs the bf16 GPU engine on long16k / frozen ~64k / ~128k (tail 2,048), band = bf16 with
+            +-1-ulp nudges x 8
   copy      ~60k-token verbatim copy, fp8 vs bf16 (the fp8 window; needle there runs with MG_ATTN_FP8=1)
 
     python tests/gpu_window_a_engine.py --list              # CPU: the steps and their estimated durations
@@ -51,7 +52,7 @@ GAP = 0.25          # tokens: a divergence where the CPU path's top-2 logit gap 
 FREE_MIN = 1.5 * 2 ** 30
 STEPS = [('load', 120), ('sweep', 60), ('kl', 150), ('tokens', 10), ('batched', 30), ('drafter', 20), ('decode', 40),
          ('prefill', 60), ('vision', 10), ('needle', 240), ('vram', 1),
-         ('kl8', 60), ('kl8long', 330), ('copy', 60)]  # (name, est. GPU seconds); kl8 / kl8long / copy: window_fp8.sh
+         ('kl8', 60), ('kl8long', 900), ('copy', 60)]  # (name, est. GPU seconds); kl8 / kl8long / copy: window_fp8.sh
 OPT_IN = ('kl8', 'kl8long', 'copy')  # only with -k (the fp8 window)
 SHORT = ['Write a haiku about the sea.', 'What is 17 * 23? Answer briefly.', 'List three prime numbers.']
 
@@ -407,19 +408,20 @@ def step_kl8(c):
     return ok, report
 
 
-LONG_TAIL, LONG_SEEDS = 2048, (1, 2, 3, 4)
+LONG_TAIL, LONG_SEEDS = 2048, tuple(range(1, 9))  # (8 seeds, as the CPU short-prompt band)
+# window r7b: the ~64k / ~128k texts are frozen here (the repo's own source, which kept changing: the 64k band read
+# 0.136 / 0.0876 / 0.0531 in three windows). Built once by _long_docs from the tree, then always loaded (gitignored).
+LONG_DOCS = os.path.join(ROOT, 'data', 'kl8long_docs.json')
+LONG_Q = '\n\nWhich file above defines the attention kernels, and what do they do?'
 
 
-def _long_prompts(c):
-    """long16k (data/prompts.pt) and ~64k / ~128k prompts (tiny: ~1k / ~2k): this repo's source text, sorted files
-    concatenated to the target length, as one user turn with a question at the end."""
-    tok = c.eng.tok
-    out = [('long16k', [p for p in torch.load(os.path.join(ROOT, 'data/prompts.pt'), weights_only=False)
-                        if p['name'] == 'long16k'][0]['ids'])] if c.gpu else []
+def _long_docs(tok, sizes):
+    """{name: document} for (name, target tokens) in sizes: sorted source files concatenated to ~target tokens."""
     files = sorted(os.path.join(dp, f) for dp, _, fs in os.walk(ROOT) for f in fs
                    if f.endswith(('.py', '.cuh', '.md'))
                    and not any(x in dp for x in ('third_party', '.venv', 'build', 'logs')))
-    for name, target in ((('long64k', 64000), ('long128k', 128000)) if c.gpu else (('long1k', 1000), ('long2k', 2000))):
+    docs = {}
+    for name, target in sizes:
         parts, n = [], 0
         for f in files:
             t = open(f, errors='replace').read()
@@ -428,18 +430,38 @@ def _long_prompts(c):
             if n >= target:
                 break
         doc = '\n\n'.join(parts)
-        doc = doc[:int(len(doc) * min(1.0, target / n))]  # (~target tokens: cut the text, keep the question)
-        out.append((name, prompt_ids(tok, doc + '\n\nWhich file above defines the attention kernels, and what do '
-                                         'they do?')))
+        docs[name] = doc[:int(len(doc) * min(1.0, target / n))]  # (~target tokens: cut the text, keep the question)
+    return docs
+
+
+def _long_prompts(c):
+    """long16k (data/prompts.pt) and the frozen ~64k / ~128k prompts (data/kl8long_docs.json; tiny: ~1k / ~2k built
+    from the tree), as one user turn with a question at the end."""
+    tok = c.eng.tok
+    out = [('long16k', [p for p in torch.load(os.path.join(ROOT, 'data/prompts.pt'), weights_only=False)
+                        if p['name'] == 'long16k'][0]['ids'])] if c.gpu else []
+    if not c.gpu:
+        docs = _long_docs(tok, (('long1k', 1000), ('long2k', 2000)))
+    elif os.path.exists(LONG_DOCS):
+        docs = json.load(open(LONG_DOCS))
+    else:
+        docs = _long_docs(tok, (('long64k', 64000), ('long128k', 128000)))
+        with open(LONG_DOCS, 'w') as f:
+            json.dump(docs, f)
+    out += [(name, prompt_ids(tok, doc + LONG_Q)) for name, doc in docs.items()]
     return [(n, torch.as_tensor(i)) for n, i in out]
+
+
+LONG_FP8X = tuple(int(x) for x in os.environ.get('MG_KL8LONG_FP8X', '3,7,8').split(',') if x.strip())
 
 
 def step_kl8long(c):
     """fp8 prefill attention at long context on the GPU (the CPU long16k ref is too slow): teacher-forced logits of
-    long16k / ~64k / ~128k prompts, scored on their last LONG_TAIL text positions, fp8 mode 1 and 2 vs the bf16 GPU
-    engine. Band (§10.4 rule on the GPU): the bf16 engine with its embeddings nudged +-1 bf16 ulp under LONG_SEEDS vs
-    plain bf16 (deterministic kernels: the nudge is the only noise). Pass: mode 1 mean KL <= 1.05 x the worst seed
-    mean and top-1 >= the lowest seed top-1 - 2 points on every prompt (mode 2 and mode 1 vs mode 2 reported)."""
+    long16k / ~64k / ~128k prompts, scored on their last LONG_TAIL text positions, fp8 mode 1 under each MG_ATTN_FP8X
+    of LONG_FP8X (MG_KL8LONG_FP8X, default 3,7,8) vs the bf16 GPU engine. Band (§10.4 rule on the GPU): the bf16
+    engine with its embeddings nudged +-1 bf16 ulp under LONG_SEEDS vs plain bf16 (deterministic kernels: the nudge
+    is the only noise). Pass (each variant): mean KL <= 1.05 x the worst seed mean and top-1 >= the lowest seed top-1
+    - 2 points on every prompt; mean_pct = share of seeds with a lower mean KL."""
     from tests import kl_gate
     e = c.eng
     report, ok = {}, True
@@ -460,21 +482,18 @@ def step_kl8long(c):
                 band.append(score(_all_logits(c, ids, keep_from=t0, nudge_seed=sd, chunk=ch)))
         r = dict(tokens=len(ids), scored=int(keep.sum()), noise_mean_kl=max(b['mean_kl'] for b in band),
                  noise_top1=min(b['top1'] for b in band), seeds=band)
-        lg = {}
-        for mode in (1, 2):
-            with _env(MG_ATTN_FP8=mode):
-                lg[mode] = _all_logits(c, ids, keep_from=t0, chunk=ch)
-            m = score(lg[mode])
+        for x in LONG_FP8X:  # window r7b: every fp8 variant against the same band (mean_pct: seeds it beats)
+            with _env(MG_ATTN_FP8=1, MG_ATTN_FP8X=x):
+                m = score(_all_logits(c, ids, keep_from=t0, chunk=ch))
             m['mean_pct'] = 100 * sum(b['mean_kl'] < m['mean_kl'] for b in band) / len(band)
             m['pass'] = (m['mean_kl'] <= kl_gate.MEAN_X * r['noise_mean_kl']
                          and m['top1'] >= r['noise_top1'] - kl_gate.TOP1_PTS)
-            r[f'mode{mode}'] = m
-        r['mode1_vs_mode2'] = score(lg[1], ref=lg[2])
+            r[f'fp8x{x}'] = m
+            ok &= m['pass'] or not c.gpu  # (tiny: random weights, only that it runs)
         r['s'] = round(time.perf_counter() - t, 1)
-        ok &= r['mode1']['pass'] or not c.gpu  # (tiny: random weights, only that it runs)
         report[name] = r
         print(name, json.dumps(r, default=lambda x: round(x, 5)), flush=True)
-        del base, lg
+        del base
         c.free()
     return ok, report
 

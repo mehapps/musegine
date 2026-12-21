@@ -31,6 +31,8 @@ inline bool pdl_enabled() {
 // MG_L2_PF_DEEP_MB defaults back to round 1 (1, 0: measured no gain); MG_ATTN_COOP=3 (default) coop / coop2 per row
 // by the op's coop2_from, 2 coop2 only, 1 coop only.
 // fp8 prefill attention (default off, KL-gated): MG_ATTN_FP8=1 the global prefill rows' QK^T and P V in e4m3, 2 P V only.
+// cold prefill: MG_ATTN_FP8X (mode 1 with a kvs table; same bits) 2 pipelined v2 kernel (default), 1 two-stage v2, 0 the
+// first fp8 kernel; MG_KV8_MB its e4m3 K / V scratch (default 64).
 inline int env_int(const char* name, int def) {
   const char* e = std::getenv(name);
   return e && *e ? std::atoi(e) : def;
@@ -112,13 +114,15 @@ void kv_quant_rows(const Tensor& k, const Tensor& v, const Tensor& kc, const Ten
                    const Tensor& vs);
 void ring_window_copy(const Tensor& ring, const Tensor& win, int64_t P, int64_t dir);
 
+void mma_peak(const Tensor& out, int64_t kind, int64_t iters);
+void attn_prof(const Tensor& out, bool reset);
 void attention(const Tensor& q, const OptT& gate, const Tensor& out, const OptT& pos, const OptT& row_slot,
                const Tensor& cta, int64_t nkv, double scale, int64_t window, int64_t G, int64_t kind,
                const OptT& pk, const OptT& pks, const OptT& pv, const OptT& pvs, const OptT& tbl, int64_t glayer,
                const OptT& ring, int64_t layer, const OptT& k_scr, const OptT& v_scr, const OptT& kg,
                const OptT& vg, const OptT& idx, const OptT& part_o, const OptT& part_ml, const OptT& row_cta,
                const OptT& row_ws, int64_t coop2_from,
-               const OptT& tmask);
+               const OptT& tmask, const OptT& kvs);
 
 void sample(const Tensor& logits, const Tensor& temp, const Tensor& top_p, const Tensor& top_k, const Tensor& min_p,
             const Tensor& rep, const Tensor& freq, const Tensor& pres, const Tensor& seed, const Tensor& step,

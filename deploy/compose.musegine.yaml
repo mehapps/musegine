@@ -43,6 +43,8 @@ services:
       MG_SPEC: ${MG_SPEC:-1}
       MG_SLOTS: ${MG_SLOTS:-8}               # window B ran (and soaked) 8 slots: B8 487 tok/s, VRAM floor 1.75 GiB
       MG_CHUNK: ${MG_CHUNK:-2040}            # window P3: prefill attention 1.29-1.31x vs 2048
+      MG_ATTN_FP8: ${MG_ATTN_FP8:-1}         # fp8 prefill attention: passes kl8 + kl8long 16k/64k/128k + needles + copy (12-20)
+      MG_ATTN_FP8X: ${MG_ATTN_FP8X:-7}       # f16-accumulate QK (user OK 12-21; misses short "license" gate at 1.06x): ~410 TF; cold 256k 45.7 s, 1M 400 s
       MG_PRIORITY: ${MG_PRIORITY:-0}         # as prod qwengine (QW_PRIORITY=0 since 2026-12-05): arrival order
       MG_CACHE_DIR: /musecache
       MG_CACHE_GB: ${MG_CACHE_GB:-512}                  # decision 14.10

@@ -248,3 +248,93 @@ def test_image_extension_guard(tmp_path):
     assert musegine_ext.stale(str(so), CSRC) is None
     (tmp_path / 'CSRC_SHA').write_text('0' * 64)
     assert 'rebuild the image' in musegine_ext.stale(str(so), CSRC)
+
+
+@pytest.mark.parametrize('wn', [1, 2])
+def test_w4a4_prefill2_fragments_equal_decode(wn):
+    """prefill perf r2: emulate w4a4_prefill2's copies into a stage (gemm.cuh index math, every thread) and its
+    fragment reads (LDS.128 a, LDS sa, ldmatrix.x4 b0 / b1, transposed LDS.128 sb) for every warp, lane, k-step and
+    CTA; each register must hold the same global bytes the decode kernel (w4a4_decode) loads for that (row tile, token,
+    k-step), the warp tiles must cover the CTA once, and the epilogue's (row, token) of acc[r][j] must match the
+    fragments' tile. With the mma itself and the ascending k-step chain unchanged, that makes v2 == decode bit for
+    bit (the GPU matrix checks the same on hardware)."""
+    WM, RT, NT = 4, 4, 8
+    NTH, TOK, TILES, BSW = WM * wn * 32, 64 * wn, RT * WM, 8 * wn + 4
+    A_B, AS_B, B_B = TILES * 512, TILES * 64, TOK * 48
+    STAGE = A_B + AS_B + B_B + 8 * BSW * 4
+    assert STAGE == RT * WM * 576 + 64 * wn * 48 + 8 * (8 * wn + 4) * 4  # smem.h w4a4_prefill2_smem
+    N, K, T = 2 * 16 * TILES, 192, TOK + 77  # 2 row blocks, 3 k-steps, a partial token tile
+    KS = K // 64
+
+    def sfa_row(lane):
+        return (lane >> 2) + 8 * (lane & 1)
+
+    for rblk in range(N // (16 * TILES)):
+        cta_rt = rblk * TILES
+        for tblk in range((T + TOK - 1) // TOK):
+            tok0 = tblk * TOK
+            seen = set()
+            for s in range(KS):
+                sm = {}
+
+                def put(dst, buf, src, n):
+                    for b in range(n):
+                        assert dst + b not in sm and 0 <= dst + b < STAGE
+                        sm[dst + b] = (buf, src + b)
+
+                for tid in range(NTH):
+                    for q in range(TILES * 32 // NTH):
+                        i = tid + q * NTH
+                        tl, c = i // 32, i % 32
+                        put(tl * 512 + c * 16, 'w', (cta_rt + tl) * KS * 512 + c * 16 + s * 512, 16)
+                    for q in range(TOK * 2 // NTH):
+                        i = tid + q * NTH
+                        n, c = i // 2, i % 2
+                        put(A_B + AS_B + n * 48 + c * 16, 'a', min(tok0 + n, T - 1) * (K // 2) + c * 16 + s * 32, 16)
+                    if tid < TILES * 4:
+                        put(A_B + (tid // 4) * 64 + (tid % 4) * 16, 'ws', (cta_rt + tid // 4) * KS * 64 + (tid % 4) * 16 + s * 64, 16)
+                    if tid < TOK:
+                        put(A_B + AS_B + B_B + ((tid % 8) * BSW + tid // 8) * 4, 'as', min(tok0 + tid, T - 1) * (K // 16) + s * 4, 4)
+
+                def rd(off, n):
+                    return [sm[off + b] for b in range(n)]
+
+                for warp in range(WM * wn):
+                    wm, wnn = warp // wn, warp % wn
+                    b_lane = lambda L: A_B + AS_B + (64 * wnn + 8 * (L >> 4) + (L & 7)) * 48 + ((L >> 3) & 1) * 16  # noqa: E731
+                    for lane in range(32):
+                        g, t = lane >> 2, lane & 3
+                        sb_lane = A_B + AS_B + B_B + (g * BSW + 8 * wnn) * 4
+                        b0, b1, sb = [None] * NT, [None] * NT, [None] * NT
+                        for jj in range(NT // 2):
+                            r4 = [rd(b_lane(8 * m + g) + jj * 16 * 48 + 4 * t, 4) for m in range(4)]  # ldmatrix.x4
+                            b0[2 * jj], b1[2 * jj], b0[2 * jj + 1], b1[2 * jj + 1] = r4
+                        for q in range(NT // 4):
+                            v = rd(sb_lane + q * 16, 16)
+                            for i in range(4):
+                                sb[4 * q + i] = v[4 * i:4 * i + 4]
+                        for r in range(RT):
+                            rt = cta_rt + wm * RT + r
+                            a = rd(wm * RT * 512 + lane * 16 + r * 512, 16)
+                            sa = rd(A_B + wm * RT * 64 + sfa_row(lane) * 4 + r * 64, 4)
+                            assert a == [('w', (rt * KS + s) * 512 + lane * 16 + b) for b in range(16)]  # decode: wp
+                            assert sa == [('ws', (rt * KS + s) * 64 + sfa_row(lane) * 4 + b) for b in range(4)]
+                            for j in range(NT):
+                                base = tok0 + 64 * wnn + 8 * j  # == the epilogue's tok0 + 64 wn + 8 j
+                                n = min(base + g, T - 1)  # decode: aoff (rows past T read row T - 1, never stored)
+                                assert b0[j] == [('a', n * (K // 2) + s * 32 + 4 * t + b) for b in range(4)]
+                                assert b1[j] == [('a', n * (K // 2) + s * 32 + 16 + 4 * t + b) for b in range(4)]
+                                assert sb[j] == [('as', n * (K // 16) + s * 4 + b) for b in range(4)]
+                                if s == 0 and lane == 0:
+                                    assert (rt, base) not in seen
+                                    seen.add((rt, base))
+            assert seen == {(cta_rt + i, tok0 + 8 * j) for i in range(TILES) for j in range(TOK // 8)}
+
+
+def test_w4a4_prefill2_sb_and_ldmatrix_conflict_free():
+    """prefill perf r2: the transposed activation-scale LDS.128 (8 distinct rows, stride 8 WN + 4 words) and the
+    48-byte B rows read by ldmatrix (8 rows of 16 B a phase) each touch 32 distinct banks."""
+    for wn in (1, 2):
+        bsw = 8 * wn + 4
+        assert sorted((g * bsw + w) % 32 for g in range(8) for w in range(4)) == list(range(32))
+    assert sorted((r * 12 + w) % 32 for r in range(8) for w in range(4)) == list(range(32))

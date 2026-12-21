@@ -148,4 +148,61 @@ void pixel_shuffle(const Tensor& x, int64_t t, int64_t h, int64_t w, const Tenso
          ptr<const float>(x), int(t), int(h), int(w), D, ptr<__nv_bfloat16>(out));
 }
 
+// cold prefill: tensor-pipe peak per MMA kind (the ceilings the floor analysis uses; window_cold.sh measures them).
+// Every warp runs CH independent accumulator chains of `iters` MMAs on register operands; out gets one value per
+// thread so nothing is dead. kind 0 bf16 m16n8k16, 1 e4m3 m16n8k32, 2 e2m1 mxf4nvf4 m16n8k64 (all fp32 accumulate).
+// cold prefill r3: kinds 3-6 = e4m3 with 8 / 4 / 2 / 1 chains on ONE warp per SM sub-partition (128-thread CTAs, one
+// per SM: 64 KB of dynamic smem): whether a single warp's MMA stream fills the pipe, and the chain depth it needs
+// (the ping-pong kernel issues one warp per sub-partition at a time)
+// cold prefill r7: kind 7 = e4m3 with f16 accumulate (8 warps x 8 chains), GeForce's full-rate fp8 path; 8 = s8 x s8 -> s32
+template <int KIND, int CH = 8>
+__global__ void __launch_bounds__(256) mma_peak_kernel(float* out, int iters) {
+  float d[CH][4] = {};
+  const uint32_t a = 0x3c003c00u ^ threadIdx.x, b = 0x38003800u ^ (threadIdx.x << 3);
+  const uint32_t av[4] = {a, a ^ 1u, a ^ 2u, a ^ 3u};
+  for (int i = 0; i < iters; ++i)
+#pragma unroll
+    for (int c = 0; c < CH; ++c) {
+      if constexpr (KIND == 0) mma_bf16(d[c], av[0], av[1], av[2], av[3], b, b ^ 1u);
+      else if constexpr (KIND == 1) mma_e4m3(d[c], av[0], av[1], av[2], av[3], b, b ^ 1u);
+      else if constexpr (KIND == 7) mma_e4m3_f16(reinterpret_cast<uint32_t*>(d[c]), av[0], av[1], av[2], av[3], b,
+                                                 b ^ 1u);
+      else if constexpr (KIND == 8) mma_s8(reinterpret_cast<int*>(d[c]), av[0], av[1], av[2], av[3], b, b ^ 1u);
+      else mma_nvf4(d[c], av, b, b ^ 1u, 0x38383838u, 0x38383838u);
+    }
+  float s = 0.f;
+#pragma unroll
+  for (int c = 0; c < CH; ++c) s += d[c][0] + d[c][1] + d[c][2] + d[c][3];
+  out[blockIdx.x * blockDim.x + threadIdx.x] = s;
+}
+
+// out: fp32 [ctas * 256]; FLOP = ctas * 8 warps * 8 chains * iters * (4,096 << kind)
+void mma_peak(const Tensor& out, int64_t kind, int64_t iters) {
+  MG_CHECK_CUDA(out);
+  MG_CHECK_DT(out, at::kFloat);
+  TORCH_CHECK(out.numel() % 256 == 0 && kind >= 0 && kind <= 8 && iters > 0, "mma_peak: out [ctas * 256], kind 0-8");
+  if (kind == 7 || kind == 8) {  // (FLOP as kind 1)
+    if (kind == 7) launch(mma_peak_kernel<7>, dim3(unsigned(out.numel() / 256)), dim3(256), 0, ptr<float>(out), int(iters));
+    else launch(mma_peak_kernel<8>, dim3(unsigned(out.numel() / 256)), dim3(256), 0, ptr<float>(out), int(iters));
+    return;
+  }
+  if (kind >= 3) {  // out [ctas * 128], one CTA of 4 warps per SM
+    const dim3 g1(unsigned(out.numel() / 128));
+    constexpr int SM = 64 << 10;
+    MG_ALLOW_SMEM((mma_peak_kernel<1, 8>), SM);
+    MG_ALLOW_SMEM((mma_peak_kernel<1, 4>), SM);
+    MG_ALLOW_SMEM((mma_peak_kernel<1, 2>), SM);
+    MG_ALLOW_SMEM((mma_peak_kernel<1, 1>), SM);
+    if (kind == 3) launch(mma_peak_kernel<1, 8>, g1, dim3(128), SM, ptr<float>(out), int(iters));
+    else if (kind == 4) launch(mma_peak_kernel<1, 4>, g1, dim3(128), SM, ptr<float>(out), int(iters));
+    else if (kind == 5) launch(mma_peak_kernel<1, 2>, g1, dim3(128), SM, ptr<float>(out), int(iters));
+    else launch(mma_peak_kernel<1, 1>, g1, dim3(128), SM, ptr<float>(out), int(iters));
+    return;
+  }
+  const dim3 g(unsigned(out.numel() / 256));
+  if (kind == 0) launch(mma_peak_kernel<0>, g, dim3(256), 0, ptr<float>(out), int(iters));
+  else if (kind == 1) launch(mma_peak_kernel<1>, g, dim3(256), 0, ptr<float>(out), int(iters));
+  else launch(mma_peak_kernel<2>, g, dim3(256), 0, ptr<float>(out), int(iters));
+}
+
 }  // namespace mg

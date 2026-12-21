@@ -1,0 +1,142 @@
+{
+ "pp128k": {
+  "us": 13196.1,
+  "est_clock_ghz": 2.874,
+  "subchunks": 8422912,
+  "cycles_per_subchunk": 6123,
+  "mma_only_cycles_per_subchunk_per_warp_at_peak": 2005,
+  "phases": {
+   "wait for turn": {
+    "cycles_per_subchunk": 65,
+    "share": 0.011
+   },
+   "load issue": {
+    "cycles_per_subchunk": 724,
+    "share": 0.118
+   },
+   "turn (QK^T i + P V i-1)": {
+    "cycles_per_subchunk": 3280,
+    "share": 0.536
+   },
+   "arrive + folds": {
+    "cycles_per_subchunk": 620,
+    "share": 0.101
+   },
+   "softmax": {
+    "cycles_per_subchunk": 1415,
+    "share": 0.231
+   },
+   "prologue / epilogue": {
+    "cycles_per_subchunk": 19,
+    "share": 0.003
+   }
+  },
+  "note": "per warp; 2 warps share a sub-partition, so 2 x the MMA-only figure is the sub-partition tensor time a sub-chunk needs"
+ },
+ "pp128k_x7": {
+  "us": 10321.2,
+  "est_clock_ghz": 2.815,
+  "subchunks": 8422912,
+  "cycles_per_subchunk": 4691,
+  "mma_only_cycles_per_subchunk_per_warp_at_peak": 1473,
+  "phases": {
+   "wait for turn": {
+    "cycles_per_subchunk": 605,
+    "share": 0.129
+   },
+   "load issue": {
+    "cycles_per_subchunk": 389,
+    "share": 0.083
+   },
+   "turn (QK^T i + P V i-1)": {
+    "cycles_per_subchunk": 1945,
+    "share": 0.415
+   },
+   "arrive + folds": {
+    "cycles_per_subchunk": 577,
+    "share": 0.123
+   },
+   "softmax": {
+    "cycles_per_subchunk": 1154,
+    "share": 0.246
+   },
+   "prologue / epilogue": {
+    "cycles_per_subchunk": 20,
+    "share": 0.004
+   }
+  },
+  "note": "per warp; 2 warps share a sub-partition, so 2 x the MMA-only figure is the sub-partition tensor time a sub-chunk needs"
+ },
+ "pp128k_x8": {
+  "us": 10508.5,
+  "est_clock_ghz": 2.835,
+  "subchunks": 8422912,
+  "cycles_per_subchunk": 4811,
+  "mma_only_cycles_per_subchunk_per_warp_at_peak": 1484,
+  "phases": {
+   "wait for turn": {
+    "cycles_per_subchunk": 645,
+    "share": 0.134
+   },
+   "load issue": {
+    "cycles_per_subchunk": 418,
+    "share": 0.087
+   },
+   "turn (QK^T i + P V i-1)": {
+    "cycles_per_subchunk": 1988,
+    "share": 0.413
+   },
+   "arrive + folds": {
+    "cycles_per_subchunk": 580,
+    "share": 0.121
+   },
+   "softmax": {
+    "cycles_per_subchunk": 1160,
+    "share": 0.241
+   },
+   "prologue / epilogue": {
+    "cycles_per_subchunk": 19,
+    "share": 0.004
+   }
+  },
+  "note": "per warp; 2 warps share a sub-partition, so 2 x the MMA-only figure is the sub-partition tensor time a sub-chunk needs"
+ },
+ "slide32k": {
+  "us": 493.2,
+  "est_clock_ghz": 2.643,
+  "subchunks": 134640,
+  "cycles_per_subchunk": 13166,
+  "mma_only_cycles_per_subchunk_per_warp_at_peak": 3695,
+  "phases": {
+   "wait K + barrier": {
+    "cycles_per_subchunk": 22,
+    "share": 0.002
+   },
+   "V issue": {
+    "cycles_per_subchunk": 1709,
+    "share": 0.13
+   },
+   "QK^T": {
+    "cycles_per_subchunk": 4095,
+    "share": 0.311
+   },
+   "wait V + barrier": {
+    "cycles_per_subchunk": 12,
+    "share": 0.001
+   },
+   "K issue": {
+    "cycles_per_subchunk": 952,
+    "share": 0.072
+   },
+   "softmax + P V": {
+    "cycles_per_subchunk": 4648,
+    "share": 0.353
+   },
+   "folds / prologue / epilogue": {
+    "cycles_per_subchunk": 1728,
+    "share": 0.131
+   }
+  },
+  "note": "per warp; 2 warps share a sub-partition, so 2 x the MMA-only figure is the sub-partition tensor time a sub-chunk needs"
+ }
+}

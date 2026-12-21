@@ -30,8 +30,10 @@ TORCH_LIBRARY(musegine, m) {
         "float scale, int window, int G, int kind, Tensor? pk, Tensor? pks, Tensor? pv, Tensor? pvs, Tensor? tbl, "
         "int glayer, Tensor? ring, int layer, Tensor? k_scr, Tensor? v_scr, Tensor? kg, Tensor? vg, Tensor? idx, "
         "Tensor(b!)? part_o, Tensor(c!)? part_ml, Tensor? row_cta, Tensor(d!)? row_ws, int coop2_from, "
-        "Tensor? tmask=None) -> ()",
+        "Tensor? tmask=None, Tensor? kvs=None) -> ()",
         &mg::attention);
+  m.def("mma_peak(Tensor(a!) out, int kind, int iters) -> ()", &mg::mma_peak);
+  m.def("attn_prof(Tensor(a!) out, bool reset) -> ()", &mg::attn_prof);
   m.def("sample(Tensor(a!) logits, Tensor temp, Tensor top_p, Tensor top_k, Tensor min_p, Tensor rep, Tensor freq, "
         "Tensor pres, Tensor seed, Tensor step, Tensor? bias, Tensor? counts, Tensor? seen, Tensor? bits, "
         "Tensor? ban, Tensor? lp_k, Tensor(b!) token, Tensor(c!)? thr, Tensor(d!)? lp_tok, Tensor(e!)? lp_ids, "

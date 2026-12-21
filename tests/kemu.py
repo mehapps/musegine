@@ -328,7 +328,7 @@ class Emu:
     # -------------------------------------------------------------------- attention
     def _attention(self, q, gate, out, pos, row_slot, cta, nkv, scale, window, G, kind, pk, pks, pv, pvs, tbl,
                    glayer, ring, layer, k_scr, v_scr, kg, vg, idx, part_o, part_ml, row_cta, row_ws, coop2_from,
-                   tmask=None):
+                   tmask=None, kvs=None):
         """kref.attention per sequence (consecutive CTAs with the same (z, w) are one call over their rows: kref's
         grouping, and the kernel's result doesn't depend on how rows split into CTAs). row_ws (perf round 2: the
         8-warp prefill kernel's row states) is overwritten with NaN, as the kernel overwrites it, so a caller that
@@ -341,6 +341,12 @@ class Emu:
                 'attention: row_ws is fp32 direct-mode scratch (global / sliding)'
             assert row_ws.numel() >= n, f'attention: row_ws {row_ws.numel()} < T nh (D + 2) = {n} floats'
             row_ws.view(-1)[:n].fill_(float('nan'))
+        if kvs is not None:  # cold prefill (fp8 v2 scratch table): host (first row, keys) per sequence; same bits
+            assert kvs.device.type == 'cpu' and kvs.dtype == torch.int32 and kvs.dim() == 2 and kvs.shape[1] == 2 \
+                and 1 <= kvs.shape[0] <= 4 and kind == 0 and row_ws is not None and part_o is None, \
+                'attention: kvs is a CPU int32 [1..4, 2] table of direct-mode global rows'
+            seqs = {int(z): int(pos[w - 1]) + 1 for _, _, z, w in self._seqs(cta)}
+            assert {int(a): int(b) for a, b in kvs.tolist()} == seqs, f'attention: kvs {kvs.tolist()} != {seqs}'
         if kind == 2:  # ViT: gathered sets
             ix = idx.long()
             for x0, x1, z, w in self._seqs(cta):
@@ -408,7 +414,8 @@ class Emu:
         f8 = kref.attn_fp8_mode() if kind == 0 and row_ws is not None else 0  # (ops_attn.cu: the 8-warp kernel)
         if f8:
             o = kref.attn_prefill_fp8(q[x0:x1], qp, k, v, kpos, gate=gate[x0:x1] if gate is not None else None,
-                                      scale=scale, G=G, qk8=f8 == 1)
+                                      scale=scale, G=G, qk8=f8 == 1, fast=kref.attn_fp8_fast(),
+                                      i8=kref.attn_fp8_i8())
         else:
             o = kref.attention(q[x0:x1], qp, k, v, kpos, window=win,
                                gate=gate[x0:x1] if gate is not None else None, scale=scale)

@@ -15,6 +15,8 @@ same top-5 logprobs, bit for bit):
   spec         code / prose / tools+json / reasoning chats, B = 1: spec on == off (greedy and seeded T = 1), tok/s
                vs §9's spec targets (>= 200 / 145 / 450 / 440, fail under 85%); B = 2, 4, 8 mixes == alone; one 128k
                prompt with spec on == off.
+  cold         cold prompts at 64k / 256k / 512k / ~1M (MG_COLD_SIZES), kept chats: TTFT -> data/window_cold.json
+               (window_cold.sh runs it alone; cold prefill in ARCHITECTURE §6).
 HTTP steps (uvicorn on 127.0.0.1:MG_B_PORT, default 30199; never 30000 / 4000):
   priority     a 60k cold prefill runs, a 20k request waits (> MG_SHORT_MAX: no short-first), a short VIP (priority
                10) arrives: the VIP ends before the 20k waiter, the 60k prefill is never preempted.
@@ -24,8 +26,8 @@ HTTP steps (uvicorn on 127.0.0.1:MG_B_PORT, default 30199; never 30000 / 4000):
                its park): both answers carry their code word.
   soak         MG_B_SOAK_S (default 1800) s of mixed traffic from 8 clients (short / long-restore / json / image /
                spec off / VIP): 0 errors, 0 OOM; slow steps and the free-VRAM floor reported.
-Estimates at the §9 targets: load + warm-up 3 min, concurrency 1, restore 4, agent 1, spec 3, priority 1, gates 3,
-needle 17 (the cold 1M prefill, decision 14.2), soak 30: ~63 min.
+Estimates at the §9 targets: load + warm-up 3 min, concurrency 1, restore 4, agent 1, spec 3, cold 16, priority 1,
+gates 3, needle 17 (the cold 1M prefill, decision 14.2), soak 30: ~79 min.
 
     python tests/gpu_window_b.py --list          # the steps (CPU, no CUDA context)
     python tests/gpu_window_b.py                 # the window (GPU); without one: prints 'skipped' and exits 0
@@ -56,9 +58,11 @@ sys.path.insert(0, ROOT)
 
 FULL = dict(B=(1, 2, 4, 8), gen=256, plen=2048, restore=(61440, 256000), new=2048, agent0=61440, turns=6, tool=1536,
             spec_gen=256, long_spec=131072, prio=(61440, 20480, 200), image=1792, video_s=300, queue=(178000, 20000),
-            needle=1_000_000, needle_mt=256, soak=int(os.environ.get('MG_B_SOAK_S', 1800)), slots=8)
+            needle=1_000_000, needle_mt=256, soak=int(os.environ.get('MG_B_SOAK_S', 1800)), slots=8,
+            cold=(65536, 262144, 524288, 1_040_000))
 TINY = dict(B=(1, 2, 4), gen=6, plen=200, restore=(600, 1300), new=60, agent0=500, turns=3, tool=40, spec_gen=10,
-            long_spec=900, prio=(900, 300, 30), image=112, video_s=2, queue=(900, 200), needle=2600, needle_mt=6, soak=20, slots=4)
+            long_spec=900, prio=(900, 300, 30), image=112, video_s=2, queue=(900, 200), needle=2600, needle_mt=6, soak=20, slots=4,
+            cold=(600, 1300))
 TARGET = {'B4': 380, 'B8': 700, 'code': 200, 'prose': 145, 'tools': 450, 'reasoning': 440}
 WORDS = ('amber basalt cedar delta ember fjord granite harbor iris juniper kelp lumen meadow nectar onyx prairie quartz '
          'river sierra tundra umber valley willow xenon yarrow zephyr').split()
@@ -335,6 +339,33 @@ def parallel(fns):
     for t in th:
         t.join()
     return out
+
+
+@step('cold', 16)
+def cold_prompts(ctx):
+    """Cold prompts (cold prefill): TTFT at 64k / 256k / 512k / ~1M (MG_COLD_SIZES), agent-style kept chats (SSD
+    snapshots every 16k), distinct text so nothing restores. -> data/window_cold.json (+ MG_COLD_TAG per run)."""
+    sizes = [int(x) for x in os.environ['MG_COLD_SIZES'].split(',')] if os.environ.get('MG_COLD_SIZES') \
+        else ctx.S['cold']
+    tag = os.environ.get('MG_COLD_TAG', f"fp8={os.environ.get('MG_ATTN_FP8', '0')} "
+                                       f"fp8x={os.environ.get('MG_ATTN_FP8X', 'default')}")
+    path = os.path.join(ROOT, 'data', 'window_cold.json')
+    try:
+        with open(path) as f:
+            out = json.load(f)
+    except (OSError, ValueError):
+        out = {}
+    for i, n in enumerate(sizes):
+        r = requests_for(ctx, [filler(ctx.tok, n, 7000 + i)], 2, keep=True, spec=False)[0]
+        drive(ctx, [r])
+        ttft = r.t_first - r.t_start
+        log(f'  cold {len(r.ids)} tokens: TTFT {ttft:.2f} s ({len(r.ids) / ttft:.0f} tok/s), cached {r.cached}')
+        check(r.cached == 0, f'cold {n}: {r.cached} tokens restored (the run is not cold)')
+        out.setdefault(tag, {})[str(len(r.ids))] = round(ttft, 2)
+    if not ctx.tiny:
+        with open(path, 'w') as f:
+            json.dump(out, f, indent=1)
+        log(f'  -> {os.path.relpath(path, ROOT)}')
 
 
 @step('priority', 1)

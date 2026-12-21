@@ -451,6 +451,9 @@ def attention(q, qpos, k, v, kpos, window=None, causal=True, gate=None, scale=No
 Q8_SCALE = 8.0     # q = rms(q) * 3.87: |q| <= sqrt(128) * 3.87 = 43.8 -> <= 350
 K8_SCALE = 32.0    # k = rms(k), weightless: NVFP4 dequant |k| <= 6 * e4m3(sqrt(128) / 6) = 12 -> <= 384
 P8_SCALE = 256.0   # p in [0, 1] -> [0, 256]; normal (2^-6) down to p = 2^-14
+K8F_SCALE = 4.0    # fast (MG_ATTN_FP8X=7): f16 QK^T accumulators, |raw| <= 8 x 4 x |q| |k| ~ 22k < 65,504
+LOG2E = 1.4426950408889634
+KI8_SCALE = 127.0 / 12.0  # i8 (MG_ATTN_FP8X=8): K -> round(k x fp32(127 / 12)) in s8 (|k| <= 12); Q per row 127 / amax
 ATTN_SUB = 64      # keys per sub-chunk (attn.cuh ATT_KC)
 
 
@@ -461,6 +464,34 @@ def attn_fp8_mode():
     if os.environ.get('MG_ATTN_PREFILL_V2', '1') == '0':
         return 0
     return int(os.environ.get('MG_ATTN_FP8', '0') or 0)
+
+
+def attn_fp8_fast():
+    """MG_ATTN_FP8X=7 with MG_ATTN_FP8=1 (cold prefill r7): the GPU's eager global rows run attn_prefill_fp8 fast."""
+    return attn_fp8_mode() == 1 and os.environ.get('MG_ATTN_FP8X', '3').strip() == '7'
+
+
+def attn_fp8_i8():
+    """MG_ATTN_FP8X=8 with MG_ATTN_FP8=1 (cold prefill r7b): attn_prefill_fp8 i8."""
+    return attn_fp8_mode() == 1 and os.environ.get('MG_ATTN_FP8X', '3').strip() == '8'
+
+
+def s8(x):
+    """fp32 -> s8 values (round half even, saturating; cvt.rni.sat.s8.f32), kept in fp32."""
+    return torch.round(x).clamp(-128.0, 127.0)
+
+
+def _fma32(a, b, c):
+    """fp32 fma(a, b, c) (one rounding; the products here fit fp64 exactly)."""
+    return (a.double() * b.double() + c.double()).float()
+
+
+def _qk_f16(Q, K):
+    """Q [R, 128] @ K [n, 128]^T with an f16 running sum rounded after each 32-wide k step (mma f16 accumulate)."""
+    acc = torch.zeros(Q.shape[0], K.shape[0], dtype=torch.float16)
+    for j in range(0, Q.shape[1], 32):
+        acc = (acc.float() + mm(Q[:, j:j + 32], K[:, j:j + 32].T)).half()
+    return acc.float()
 
 
 def e4m3s(x):
@@ -479,7 +510,7 @@ def _psum_kernel_order(p):
     return (acc[:, 0] + acc[:, 1]) + (acc[:, 2] + acc[:, 3])
 
 
-def attn_prefill_fp8(q, qpos, k, v, kpos, gate=None, scale=None, G=8, qk8=True):
+def attn_prefill_fp8(q, qpos, k, v, kpos, gate=None, scale=None, G=8, qk8=True, fast=False, i8=False):
     """#8 global prefill attention, fp8 variant (MG_ATTN_FP8=1: qk8; =2: P V only). Arguments as `attention` (causal,
     no window); k / v are the NVFP4 page values (exact in bf16), kpos contiguous ascending.
       Q8 = e4m3s(q * 8), K8 = e4m3s(k * 32) (qk8; else q, k as bf16), V8 = e4m3s(v) (exact for |v| <= 448 except the
@@ -491,13 +522,36 @@ def attn_prefill_fp8(q, qpos, k, v, kpos, gate=None, scale=None, G=8, qk8=True):
       Split states fold into a group state (G splits, absolute), groups into the row state, ascending, with
       `attention`'s combine; out = (o / l) / 256 (o carries the P scale), then the gate as `attention`.
     Exact up to the fp32 accumulation order of the two dot products (MMA) and expf vs torch.exp (<= 2 ulp, which can
-    flip an e4m3 rounding of p): tolerance vs the kernel, far tighter than fp8 vs bf16. Row-count independent (mm)."""
+    flip an e4m3 rounding of p): tolerance vs the kernel, far tighter than fp8 vs bf16. Row-count independent (mm).
+    fast (MG_ATTN_FP8X=7, cold prefill r7; qk8 only): K8 = e4m3s(k * 4); raw = Q8 . K8 with an f16 running sum rounded
+      after every 32-wide k step (_qk_f16); log2 units with c2 = fp32(scale) * fp32(log2 e) / 32: mn = max(m, max visible
+      raw * c2); alpha = 2^(m - mn) (1 if m == mn); P = 2^fma(raw, c2, 8 - mn) (= 256 p; 0 if not visible / not live);
+      l = fma(l, alpha, sum P) (any order), o = o alpha + e4m3s(P) . V8, m = mn; folds as above with 2^ instead of e^;
+      out = o / l (l carries the 256). 2^ is MUFU ex2.approx in the kernel (~2 ulp; torch.exp2 here): tolerance.
+    i8 (MG_ATTN_FP8X=8, cold prefill r7b): as fast, but per row (token, head) amax = max |q|, Qi = s8(q x fp32(127 /
+      amax)), Ki = s8(k x fp32(127 / 12)), raw = Qi . Ki exact (s32), c2 = fp32(fp32(scale) x fp32(log2 e / KI8)) x
+      fp32(amax / 127) per row (amax 0: Q scale 1, c2 = cb)."""
     Tq, nh, d = q.shape
     nkv, g = k.shape[1], nh // k.shape[1]
     kp0, kp1 = int(kpos[0]), int(kpos[-1])
     assert kp1 - kp0 + 1 == len(kpos), 'attn_prefill_fp8: contiguous keys'
     sc = f32(d ** -0.5) if scale is None else f32(scale)
-    if qk8:
+    fast = fast or i8
+    ex = torch.exp2 if fast else torch.exp
+    if i8:
+        assert qk8, 'attn_prefill_fp8: i8 is a qk8 variant'
+        qf = q.float()
+        am = qf.abs().amax(-1, keepdim=True)
+        f = torch.float32
+        sq = torch.where(am > 0, torch.tensor(127.0, dtype=f) / am, torch.tensor(1.0, dtype=f))
+        Q, K = s8(qf * sq), s8(k.float() * f32(KI8_SCALE))
+        cb = sc * (f32(LOG2E) / f32(KI8_SCALE))
+        c2r = cb * torch.where(am > 0, am / torch.tensor(127.0, dtype=f), torch.tensor(1.0, dtype=f))[..., 0]  # [Tq, nh]
+    elif fast:
+        assert qk8, 'attn_prefill_fp8: fast is the qk8 variant'
+        Q, K = e4m3s(q.float() * Q8_SCALE).float(), e4m3s(k.float() * K8F_SCALE).float()
+        c2 = sc * (f32(LOG2E) / (Q8_SCALE * K8F_SCALE))
+    elif qk8:
         Q, K, sc = e4m3s(q.float() * Q8_SCALE).float(), e4m3s(k.float() * K8_SCALE).float(), sc * (2.0 ** -8)
     else:
         Q, K = q.float(), k.float()
@@ -507,6 +561,8 @@ def attn_prefill_fp8(q, qpos, k, v, kpos, gate=None, scale=None, G=8, qk8=True):
     ninf = float('-inf')
     for h in range(nkv):
         Qh = Q[:, h * g:(h + 1) * g].reshape(-1, d)   # rows (token, head): token-major
+        if i8:
+            c2h = c2r[:, h * g:(h + 1) * g].reshape(-1)
         rp = qp.repeat_interleave(g)
         R = len(Qh)
         st = {n: [torch.full((R,), ninf), torch.zeros(R), torch.zeros(R, d)] for n in ('row', 'grp', 'spl')}
@@ -514,8 +570,8 @@ def attn_prefill_fp8(q, qpos, k, v, kpos, gate=None, scale=None, G=8, qk8=True):
         def fold(dst, src):
             (m, l, o), (ms, ls, os_) = st[dst], st[src]  # noqa: E741
             mn = torch.maximum(m, ms)
-            a = torch.where(m == ninf, 0.0, torch.exp(m - torch.where(mn == ninf, 0.0, mn)))
-            b = torch.where(ms == ninf, 0.0, torch.exp(ms - torch.where(mn == ninf, 0.0, mn)))
+            a = torch.where(m == ninf, 0.0, ex(m - torch.where(mn == ninf, 0.0, mn)))
+            b = torch.where(ms == ninf, 0.0, ex(ms - torch.where(mn == ninf, 0.0, mn)))
             st[dst] = [mn, l * a + ls * b, o * a[:, None] + os_ * b[:, None]]
 
         def reset(n):
@@ -532,7 +588,21 @@ def attn_prefill_fp8(q, qpos, k, v, kpos, gate=None, scale=None, G=8, qk8=True):
             Kc, Vc = torch.zeros(ATTN_SUB, d), torch.zeros(ATTN_SUB, d)
             Kc[ok], Vc[ok] = K[kc[ok] - kp0, h], V[kc[ok] - kp0, h]
             sel = (rp >= c).nonzero()[:, 0]  # rows that see a key here (others: state unchanged bit for bit)
-            if len(sel):
+            if len(sel) and fast:
+                vis = ok[None] & (kc[None] <= rp[sel, None])
+                c2s = c2h[sel] if i8 else c2.expand(len(sel))
+                raw = (Qh[sel].double() @ Kc.double().T).float() if i8 else _qk_f16(Qh[sel], Kc)
+                s = torch.where(vis, raw, ninf)
+                m, l, o = (x[sel] for x in st['spl'])  # noqa: E741
+                mn = torch.maximum(m, s.amax(-1) * c2s)
+                live = mn > ninf
+                alpha = torch.where(m == mn, 1.0, torch.exp2(m - torch.where(live, mn, 0.0)))
+                nb = torch.where(live, 8.0 - mn, ninf)
+                p = torch.exp2(_fma32(s, c2s[:, None].expand_as(s), nb[:, None].expand_as(s)))
+                l = _fma32(l, alpha, p.sum(-1))  # noqa: E741
+                o = o * alpha[:, None] + mm(e4m3s(p).float(), Vc)
+                st['spl'][0][sel], st['spl'][1][sel], st['spl'][2][sel] = mn, l, o
+            elif len(sel):
                 vis = ok[None] & (kc[None] <= rp[sel, None])
                 s = torch.where(vis, mm(Qh[sel], Kc.T) * sc, ninf)
                 m, l, o = (x[sel] for x in st['spl'])  # noqa: E741
@@ -552,7 +622,7 @@ def attn_prefill_fp8(q, qpos, k, v, kpos, gate=None, scale=None, G=8, qk8=True):
             if (c + ATTN_SUB) % (SPLIT * G) == 0 or last:
                 fold('row', 'grp')
         m, l, o = st['row']  # noqa: E741
-        out[:, h * g:(h + 1) * g] = ((o / l[:, None]) * (1.0 / P8_SCALE)).view(Tq, g, d)
+        out[:, h * g:(h + 1) * g] = ((o / l[:, None]) * (1.0 if fast else 1.0 / P8_SCALE)).view(Tq, g, d)
     if gate is not None:
         return (out.reshape(Tq, -1) * sigmoid(gate.float())).to(BF).view(Tq, nh, d)
     return out.to(BF)

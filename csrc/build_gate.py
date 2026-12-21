@@ -77,6 +77,9 @@ def dynamic_smem(name):
         m = re.search(kname + r'<([^>]*)>', name)
         return [int(re.sub(r'[^0-9-]', '', a) or 0) for a in m.group(1).split(',')] if m else None
 
+    if a := args('w4a4_prefill2'):  # prefill perf r2 (smem.h w4a4_prefill2_smem)
+        wm, wn, rt, st = a[0], a[1], a[2], a[4]
+        return st * (rt * wm * 576 + 64 * wn * 48 + 8 * (8 * wn + 4) * 4)
     if a := args('w4a4_prefill'):
         rt, w, st = a[0], a[1], a[3]
         return st * (rt * w * 512 + rt * w * 64 + 64 * 48 + 64 * 4)
@@ -88,6 +91,8 @@ def dynamic_smem(name):
         return 2 * 64 * 256 + 2 * 4 * 16 * (d + 2) * 4
     if a := args('attn_coop_kernel'):
         return 4 * (2 * 64 * 64 + 2 * 64 * 8) + 2 * 64 * 256 + 4 * 16 * 4 + 64 * 4 if a[0] == 0 else 3 * 2 * 64 * 256 + 4 * 16 * 4
+    if 'attn_prefill8x_kernel' in name or 'attn_prefill8pp_kernel' in name:  # smem.h attn_prefill8x_smem
+        return 4 * 64 * 128 + 8 * 16 * (128 + 2) * 4
     if 'attn_prefill8_kernel' in name:  # fp8 prefill attention (smem.h attn_prefill8_smem)
         return 64 * (128 if '<true>' in name else 256) + 64 * 128 + 8 * 16 * (128 + 2) * 4
     if 'attn_prefill_kernel' in name:  # perf round 2 (smem.h attn_prefill_smem / attn_coop2_smem)
@@ -168,6 +173,9 @@ def main():
             )
             for r in table:
                 f.write('| ' + ' | '.join(str(x) for x in r) + ' |\n')
+    else:  # (--only: print the rows instead of rewriting the full table)
+        for r in table:
+            print('  ' + ' | '.join(str(x) for x in r))
     print(f'{len(table)} kernels, {len(failed)} failures')
     for x in failed:
         print('  FAIL', x)

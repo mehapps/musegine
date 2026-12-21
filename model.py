@@ -335,8 +335,8 @@ class Model:
                 win = d.window
             f8 = kref.attn_fp8_mode() if glob and not getattr(g, 'buffered', False) else 0  # (the CUDA eager rows)
             if f8:
-                att[s] = kref.attn_prefill_fp8(q, ps, kk.to(BF), vv.to(BF), kp, gate=gate, G=G_GLOBAL,
-                                               qk8=f8 == 1).reshape(len(ps), -1)
+                att[s] = kref.attn_prefill_fp8(q, ps, kk.to(BF), vv.to(BF), kp, gate=gate, G=G_GLOBAL, qk8=f8 == 1,
+                                               fast=kref.attn_fp8_fast(), i8=kref.attn_fp8_i8()).reshape(len(ps), -1)
                 continue
             att[s] = kref.attention(q, ps, kk, vv, kp, window=win, gate=gate).reshape(len(ps), -1)
         del acc
@@ -813,6 +813,9 @@ class Cuda:
             raise RuntimeError('CUDA path: eager CTA table full')
         if ctas:
             hm['cta_pre'][:len(ctas)] = ctas
+        # cold prefill: (first row, keys) of every eager group, the fp8 v2 kernel's K / V scratch table (host side)
+        self.kvs = torch.tensor([(o_, g.pos0 + n_) for g, (o_, n_) in zip(eg, spans)], dtype=torch.int32) \
+            if eg else None
         off = o
         need = max((g.pos0 + len(g.hids) - 1) // (kref.SPLIT * G_GLOBAL) + 1 for g in dg) if dg else 0
         split = need > self.jb.get((B, W), self.jg)
@@ -954,7 +957,7 @@ class Cuda:
                 if off:
                     o.attention(q[:off], gate[:off], att[:off], pos[:off], rst[:off], cta_p, d.nkv, self.scale, 0,
                                 G_GLOBAL, ATTN_GLOBAL, pk, pks, pv, pvs, tbl, gi, None, 0, None, None, None, None,
-                                None, None, None, None, rws, 0)
+                                None, None, None, None, rws, 0, None, self.kvs if rws is not None else None)
                 if B and not split:
                     o.attention(q[s], gate[s], att[s], pos[s], rst[s], cta_d, d.nkv, self.scale, 0, G_GLOBAL,
                                 ATTN_GLOBAL, pk, pks, pv, pvs, tbl, gi, None, 0, None, None, None, None, None, po_g,

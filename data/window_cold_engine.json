@@ -1,0 +1,56 @@
+{
+ "load": {
+  "ok": true,
+  "seconds": 8.6,
+  "result": {
+   "seconds": 8.6,
+   "weights_s": 5.9,
+   "pool_tokens": 2097152,
+   "graphs": 12,
+   "failed": {},
+   "capture_s": 0.5,
+   "bytes": {
+    "weights": 15675865344,
+    "drafter": 1870902272,
+    "workspace": 532550720,
+    "tables": 366564
+   },
+   "drafter": "CudaDrafter",
+   "drafter_graphs": 4,
+   "extend_graphs": 12,
+   "free_gib": 3.7,
+   "allocated_gib": 26.74,
+   "reserve": {
+    "rings": 421724160,
+    "workspace": 532550720,
+    "logits": 103448576,
+    "graphs": 268435456,
+    "drafter": 413766400
+   }
+  },
+  "free_gib": 3.7,
+  "peak_gib": null
+ },
+ "needle": {
+  "ok": true,
+  "seconds": 122.0,
+  "result": [
+   {
+    "tokens": 260270,
+    "depth": 0.5,
+    "s": 60.1,
+    "answer": "7316492",
+    "hit": true
+   },
+   {
+    "tokens": 260270,
+    "depth": 0.9,
+    "s": 60.8,
+    "answer": "5520871",
+    "hit": true
+   }
+  ],
+  "free_gib": 2.6,
+  "peak_gib": 0.15
+ }
+}

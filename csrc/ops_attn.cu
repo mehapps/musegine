@@ -1,4 +1,6 @@
 // Launchers for #3 / #4 / #8 / ViT attention and the decode combine.
+#include <ATen/ops/empty.h>
+
 #include "attn.cuh"
 #include "ops.h"
 #include "smem.h"
@@ -6,6 +8,72 @@
 namespace mg {
 
 namespace {
+// cold prefill: fp8 prefill attention v2 (MG_ATTN_FP8X 3 = ping-pong warpgroups, attn_prefill8pp_kernel (cold
+// prefill r2, default); 4 = + interleaved turns, 5 = + o rescale skip (r3); 6 = bulk-copy loads (r7, same bits);
+// 7 = bulk loads + f16-accumulate QK^T + exp2 softmax (r7: its own numerics, kref.attn_prefill_fp8 fast); 8 = as 7
+// with QK^T in s8 -> s32 (r7b, kref.attn_prefill_fp8 i8); a fallback, like every variant's, is
+// attn_prefill8_kernel's numerics;
+// 2 = attn_prefill8x_kernel pipelined, 1 = two stages; 0 = attn_prefill8_kernel). The e4m3 K / V scratch (MG_KV8_MB,
+// default 64) comes from the caching allocator; keys go in pieces of P (a multiple of the 4,096-key group) per sequence, each piece = kv8_fill + one
+// attention launch, the row states carrying over in row_ws. Same bits as attn_prefill8_kernel<true>, so it falls
+// back to that kernel (false) when the scratch can't hold one group per sequence, can't be allocated, or the stream
+// is capturing.
+bool run_prefill8x(AttnArgs p, int ncta, int heads_y) {
+  const int v = env_int("MG_ATTN_FP8X", 3);
+  if (v < 1 || v > 8) return false;
+  cudaStreamCaptureStatus cap;
+  C10_CUDA_CHECK(cudaStreamIsCapturing(c10::cuda::getCurrentCUDAStream(), &cap));
+  if (cap != cudaStreamCaptureStatusNone) return false;
+  const int64_t GK = int64_t(p.G) * SPLIT, per_key = int64_t(p.kv8_n) * p.nkv * 256;  // K + V bytes per key
+  int64_t keys = 0;
+  for (int j = 0; j < p.kv8_n; ++j) keys = std::max<int64_t>(keys, p.kv8_keys[j]);
+  const int64_t cap_b = int64_t(std::max(env_int("MG_KV8_MB", 64), 0)) << 20;
+  const int64_t P = std::min((keys + GK - 1) / GK * GK, cap_b / per_key / GK * GK);
+  if (P < GK || keys >= (int64_t(1) << 30)) return false;
+  at::Tensor scr;
+  try {
+    // (always the cap: one size, so the caching allocator reuses one block; P x per_key <= cap_b. Sizes in 2 MB
+    // steps with the context kept ~1 GiB more reserved in the engine windows since v2: cold 2.6 vs fp8 3.54 GiB free)
+    scr = at::empty({cap_b}, at::TensorOptions().dtype(at::kByte).device(at::kCUDA));
+  } catch (const c10::OutOfMemoryError&) {
+    return false;
+  }
+  p.kv8 = scr.data_ptr<uint8_t>();
+  p.kv8_P = int(P);
+  MG_ALLOW_SMEM(attn_prefill8x_kernel<true>, Pf8xSmem::BYTES);
+  MG_ALLOW_SMEM(attn_prefill8x_kernel<false>, Pf8xSmem::BYTES);
+  MG_ALLOW_SMEM(attn_prefill8pp_kernel<0>, Pf8xSmem::BYTES);
+  MG_ALLOW_SMEM(attn_prefill8pp_kernel<1>, Pf8xSmem::BYTES);
+  MG_ALLOW_SMEM(attn_prefill8pp_kernel<3>, Pf8xSmem::BYTES);
+  MG_ALLOW_SMEM(attn_prefill8pp_kernel<4>, Pf8xSmem::BYTES);
+  MG_ALLOW_SMEM(attn_prefill8pp_kernel<8>, Pf8xSmem::BYTES);
+  MG_ALLOW_SMEM(attn_prefill8pp_kernel<24>, Pf8xSmem::BYTES);
+  MG_ALLOW_SMEM(attn_prefill8pp_kernel<28>, Pf8xSmem::BYTES);
+  MG_ALLOW_SMEM(attn_prefill8pp_kernel<40>, Pf8xSmem::BYTES);
+  MG_ALLOW_SMEM(attn_prefill8pp_kernel<44>, Pf8xSmem::BYTES);
+  const bool prof = env_int("MG_ATTN_PROF", 0) != 0;  // (cold prefill r4: the clock()-instrumented ping-pong, v = 3 / 7)
+  for (int64_t k0 = 0; k0 < keys; k0 += P) {
+    p.kv8_k0 = int(k0);
+    const dim3 fg(unsigned((std::min(P, keys - k0) + ATT_KC - 1) / ATT_KC), p.kv8_n, p.nkv);
+    if (v == 8) launch(kv8_fill_kernel<true, 2>, fg, dim3(256), 0, p);
+    else if (v == 7) launch(kv8_fill_kernel<true, 1>, fg, dim3(256), 0, p);
+    else if (v == 6) launch(kv8_fill_kernel<true, 0>, fg, dim3(256), 0, p);
+    else launch(kv8_fill_kernel<false, 0>, fg, dim3(256), 0, p);
+    if (prof && v == 3) launch(attn_prefill8pp_kernel<4>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+    else if (prof && v == 7) launch(attn_prefill8pp_kernel<28>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+    else if (prof && v == 8) launch(attn_prefill8pp_kernel<44>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+    else if (v == 8) launch(attn_prefill8pp_kernel<40>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+    else if (v == 7) launch(attn_prefill8pp_kernel<24>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+    else if (v == 6) launch(attn_prefill8pp_kernel<8>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+    else if (v == 5) launch(attn_prefill8pp_kernel<3>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+    else if (v == 4) launch(attn_prefill8pp_kernel<1>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+    else if (v == 3) launch(attn_prefill8pp_kernel<0>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+    else if (v == 2) launch(attn_prefill8x_kernel<true>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+    else launch(attn_prefill8x_kernel<false>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+  }
+  return true;  // (scr goes back to the caching allocator on the current stream: the launches above are ordered first)
+}
+
 template <int D, int QM, int KS, int HPG>
 void run_attn(AttnArgs p, int ncta, int heads_y, int jz, const int32_t* row_cta, int T, int nh, int64_t c2from = 0,
               int64_t vfrom = 0) {
@@ -20,6 +88,7 @@ void run_attn(AttnArgs p, int ncta, int heads_y, int jz, const int32_t* row_cta,
         const int f8 = env_int("MG_ATTN_FP8", 0);
         if (f8 == 1 || f8 == 2) {
           TORCH_CHECK(p.window == 0, "attention fp8: global layers (no window)");
+          if (f8 == 1 && p.kv8_n > 0 && run_prefill8x(p, ncta, heads_y)) return;
           if (f8 == 1) {
             MG_ALLOW_SMEM(attn_prefill8_kernel<true>, Pf8Smem<true>::BYTES);
             launch(attn_prefill8_kernel<true>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8Smem<true>::BYTES, p);
@@ -27,6 +96,20 @@ void run_attn(AttnArgs p, int ncta, int heads_y, int jz, const int32_t* row_cta,
             MG_ALLOW_SMEM(attn_prefill8_kernel<false>, Pf8Smem<false>::BYTES);
             launch(attn_prefill8_kernel<false>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8Smem<false>::BYTES, p);
           }
+          return;
+        }
+      }
+      // cold prefill r3: sliding layers stream K / V by cp.async (MG_ATTN_RING_PF, default 1; same outputs)
+      if constexpr (KS == KS_RING) {
+        if (p.G == 1 && env_int("MG_ATTN_RING_PF", 1) && env_int("MG_ATTN_PROF", 0)) {  // (cold prefill r4: instrumented)
+          MG_ALLOW_SMEM((attn_prefill_kernel<KS, false, true, true>), PfSmem<128>::BYTES);
+          launch(attn_prefill_kernel<KS, false, true, true>, dim3(ncta, heads_y), dim3(PF_WARPS * 32),
+                 PfSmem<128>::BYTES, p);
+          return;
+        }
+        if (p.G == 1 && env_int("MG_ATTN_RING_PF", 1)) {  // (PF keeps the row state in smem: one split a group)
+          MG_ALLOW_SMEM((attn_prefill_kernel<KS, false, true>), PfSmem<128>::BYTES);
+          launch(attn_prefill_kernel<KS, false, true>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), PfSmem<128>::BYTES, p);
           return;
         }
       }
@@ -100,6 +183,8 @@ void run_attn(AttnArgs p, int ncta, int heads_y, int jz, const int32_t* row_cta,
 // block rows visible to every row). cta int32 [ncta, 4] = (row begin, row end, seq / set begin, end).
 // part_o / part_ml given: decode mode (one CTA per key group, slot = blockIdx.z < J) + the combine kernel.
 // coop2_from (perf round 3, kind 0 decode rows of W = 1 buckets): rows with >= this many keys run coop2.
+// kvs (cold prefill, direct-mode kind 0 with row_ws): CPU int32 [n <= 4, 2] = (first row, keys) per sequence of the
+// call, for the fp8 v2 kernel's e4m3 K / V scratch (MG_ATTN_FP8=1); None keeps attn_prefill8_kernel.
 // row_ws (perf round 2, direct mode, kinds 0 / 1): fp32 scratch >= T nh (D + 2) floats for the 8-warp prefill
 // kernel's row states (model.py passes the dead q|k|v|gate GEMM output); None keeps attn_kernel.
 void attention(const Tensor& q, const OptT& gate, const Tensor& out, const OptT& pos, const OptT& row_slot,
@@ -107,7 +192,7 @@ void attention(const Tensor& q, const OptT& gate, const Tensor& out, const OptT&
                const OptT& pk, const OptT& pks, const OptT& pv, const OptT& pvs, const OptT& tbl, int64_t glayer,
                const OptT& ring, int64_t layer, const OptT& k_scr, const OptT& v_scr, const OptT& kg,
                const OptT& vg, const OptT& idx, const OptT& part_o, const OptT& part_ml, const OptT& row_cta,
-               const OptT& row_ws, int64_t coop2_from, const OptT& tmask) {
+               const OptT& row_ws, int64_t coop2_from, const OptT& tmask, const OptT& kvs) {
   MG_CHECK_CUDA(q); MG_CHECK_CUDA(out); MG_CHECK_CUDA(cta);
   MG_CHECK_DT(q, at::kBFloat16);
   MG_CHECK_DT(out, at::kBFloat16);
@@ -136,6 +221,19 @@ void attention(const Tensor& q, const OptT& gate, const Tensor& out, const OptT&
     TORCH_CHECK(!part_o.has_value() && (kind == 0 || kind == 1) && row_ws->numel() >= int64_t(T) * nh * (D + 2),
                 "attention: row_ws is direct-mode scratch (global / sliding), >= T nh (D + 2) floats");
     p.row_ws = optr<float>(row_ws);
+  }
+  if (kvs.has_value()) {  // cold prefill (fp8 v2): host table of the call's sequences (row begin, keys)
+    TORCH_CHECK(kvs->device().is_cpu() && kvs->scalar_type() == at::kInt && kvs->dim() == 2 && kvs->size(1) == 2 &&
+                    kvs->size(0) >= 1 && kvs->size(0) <= 4 && kvs->is_contiguous() && kind == 0 &&
+                    row_ws.has_value() && !part_o.has_value(),
+                "attention: kvs is a CPU int32 [1..4, 2] table of direct-mode global rows");
+    const int32_t* k = kvs->data_ptr<int32_t>();
+    p.kv8_n = int(kvs->size(0));
+    for (int j = 0; j < p.kv8_n; ++j) {
+      TORCH_CHECK(k[2 * j + 1] >= 1, "attention: kvs keys >= 1");
+      p.kv8_row[j] = k[2 * j];
+      p.kv8_keys[j] = k[2 * j + 1];
+    }
   }
   int jz = 1;
   if (part_o.has_value()) {
@@ -168,6 +266,21 @@ void attention(const Tensor& q, const OptT& gate, const Tensor& out, const OptT&
     p.nkv = nh;
     p.kg = optr<const __nv_bfloat16>(kg); p.vg = optr<const __nv_bfloat16>(vg); p.idx = optr<const int32_t>(idx);
     run_attn<96, QM_TOK, KS_GATHER, 1>(p, ncta, nh, 1, nullptr, T, nh);
+  }
+}
+
+// cold prefill r4: the MG_ATTN_PROF kernels' per-phase cycle sums, int64 out [2, 8] (attn.cuh g_attn_prof; row 0 the
+// fp8 ping-pong, row 1 the sliding prefill kernel, column 7 sub-chunks), then zeroed when reset
+void attn_prof(const Tensor& out, bool reset) {
+  MG_CHECK_CUDA(out);
+  TORCH_CHECK(out.scalar_type() == at::kLong && out.numel() == 2 * PROF_PH && out.is_contiguous(), "attn_prof: int64 [2, 8]");
+  auto st = c10::cuda::getCurrentCUDAStream();
+  C10_CUDA_CHECK(cudaMemcpyFromSymbolAsync(out.data_ptr(), g_attn_prof, sizeof(unsigned long long) * 2 * PROF_PH, 0,
+                                           cudaMemcpyDeviceToDevice, st));
+  if (reset) {
+    void* a = nullptr;
+    C10_CUDA_CHECK(cudaGetSymbolAddress(&a, g_attn_prof));
+    C10_CUDA_CHECK(cudaMemsetAsync(a, 0, sizeof(unsigned long long) * 2 * PROF_PH, st));
   }
 }
 
