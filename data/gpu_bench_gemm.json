@@ -3,47 +3,60 @@
   {
    "name": "gu 39936x6656 T=2040",
    "tflop": 1.0845,
-   "old_us": 2831.5,
-   "old_tflops": 383,
-   "new_us": 1529.1,
-   "new_tflops": 709,
-   "occ2_us": 1211.4,
+   "old_us": 2827.8,
+   "old_tflops": 384,
+   "new_us": 1530.9,
+   "new_tflops": 708,
+   "occ2_us": 1211.9,
    "occ2_tflops": 895,
-   "x_new": 1.852,
-   "x_occ2": 2.337
+   "v2_us": 985.3,
+   "v2_tflops": 1101,
+   "v2s6_us": 1027.4,
+   "v2s6_tflops": 1056,
+   "x_new": 1.847,
+   "x_occ2": 2.333,
+   "x_v2_vs_occ2": 1.23,
+   "x_v2s6_vs_occ2": 1.18
   },
   {
    "name": "down 6656x19968 T=2040",
    "tflop": 0.5423,
-   "old_us": 728.3,
+   "old_us": 727.7,
    "old_tflops": 745,
-   "new_us": 727.8,
-   "new_tflops": 745,
-   "occ2_us": 609.6,
-   "occ2_tflops": 890,
+   "new_us": 727.2,
+   "new_tflops": 746,
+   "occ2_us": 610.2,
+   "occ2_tflops": 889,
+   "v2_us": 544.0,
+   "v2_tflops": 997,
+   "v2s6_us": 561.3,
+   "v2s6_tflops": 966,
    "x_new": 1.001,
-   "x_occ2": 1.195
+   "x_occ2": 1.193,
+   "x_v2_vs_occ2": 1.122,
+   "x_v2s6_vs_occ2": 1.087
   },
   {
    "name": "qkvg 8704x6656 T=2040",
    "tflop": 0.2364,
-   "old_us": 1107.7,
-   "old_tflops": 213,
-   "new_us": 1107.3,
+   "old_us": 1105.2,
+   "old_tflops": 214,
+   "new_us": 1107.5,
    "new_tflops": 213,
-   "x_new": 1.0
+   "x_new": 0.998
   },
   {
    "name": "o 6656x4096 T=2040",
    "tflop": 0.1112,
-   "old_us": 525.9,
-   "old_tflops": 211,
-   "new_us": 526.0,
+   "old_us": 525.6,
+   "old_tflops": 212,
+   "new_us": 526.1,
    "new_tflops": 211,
-   "x_new": 1.0
+   "x_new": 0.999
   }
  ],
  "suggested_occ2": 3,
+ "suggested_v2": 1,
  "checks": [
   {
    "label": "gu: new == old",
@@ -66,12 +79,42 @@
    "detail": "bit-exact"
   },
   {
+   "label": "gu: v2 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "gu: v2 == old (amax)",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "gu: v2s6 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "gu: v2s6 == old (amax)",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
    "label": "down: new == old",
    "ok": true,
    "detail": "bit-exact"
   },
   {
    "label": "down: occ2 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "down: v2 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "down: v2s6 == old",
    "ok": true,
    "detail": "bit-exact"
   },

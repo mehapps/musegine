@@ -56,7 +56,8 @@ __device__ __forceinline__ float silu_f(float g) { return __fdiv_rn(g, __fadd_rn
 // acc in the m16n8 C layout: [r][j][0..3] = (row 16 rt + g, token 8 j + 2 t), (.., + 1), (row + 8, ..), (row + 8, +1)
 template <int EPI, bool W4A4, int RT, int NT>
 __device__ __forceinline__ void epilogue(const GemmArgs& p, float (&acc)[RT][NT][4], int64_t rt0, int tok0,
-                                         float* red_smem, int warp, int nwarps, int part) {
+                                         float* red_smem, int warp, int nwarps, int part, int red_tid = -1,
+                                         int red_n = 0) {
   const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   auto alpha_of = [&](int tok) -> float {
     if constexpr (W4A4) return tok < p.T ? __fdiv_rn(p.ws2, p.gs[tok]) : 0.f;
@@ -99,7 +100,9 @@ __device__ __forceinline__ void epilogue(const GemmArgs& p, float (&acc)[RT][NT]
 #pragma unroll
         for (int e = 0; e < 2; ++e) red_smem[warp * (NT * 8) + 8 * j + 2 * t + e] = mx[j][e];
     __syncthreads();
-    for (int i = threadIdx.x; i < NT * 8; i += blockDim.x) {
+    // prefill perf r2: a CTA with several token-warp columns reduces each column's amax with that column's threads
+    if (red_tid < 0) red_tid = threadIdx.x, red_n = blockDim.x;
+    for (int i = red_tid; i < NT * 8; i += red_n) {
       float v = 0.f;
       for (int w = 0; w < nwarps; ++w) v = fmaxf(v, red_smem[w * (NT * 8) + i]);
       int tok = tok0 + i;
@@ -430,6 +433,111 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) w4a4_prefill(GemmArgs p) {
   __syncthreads();
   pdl_launch();
   epilogue<EPI, true, RT, NT>(p, acc, cta_rt + warp * RT, tok0, reinterpret_cast<float*>(smem), warp, WARPS, rblk);
+}
+
+// ------------------------------------------------------------------------- #6 v2 prefill W4A4 (prefill perf r2)
+// v1 (256 rows x 64 tokens a CTA) moves 36 B of codes + scales per row and per token every 64-k step for 2.1 MFLOP:
+// 182 FLOP/B of L2 -> SM traffic, so 895 TFLOPS needs ~4.9 TB/s of L2 reads (gu and down both stall at ~890 with
+// nothing else near its limit). v2: CTA = WM x WN warps, warp tile RT row tiles x 64 tokens (4 x 2 x 4: 256 rows x
+// 128 tokens, 128 accumulators a thread, one CTA per SM): 303 FLOP/B, each A fragment feeds 8 MMAs and each B
+// fragment 4 (v1: 2), B fragments by ldmatrix.x4 (two n-tiles each), activation scales stored transposed
+// ([g][n / 8], 8 WN + 4 words a row: conflict-free LDS.128 = 4 n-tiles' sb), per-thread copy pointers precomputed.
+// Bits: every element is still one warp's acc chain over k-steps 0..KS-1 of the same mma_nvf4 on the same fragment
+// registers (a, sa from the same smem bytes as v1; b0 / b1 / sb equal v1's LDS.32 values, emulated in
+// tests/test_phase2_build.py), so v2 == v1 == decode bit for bit; only the tile and warp layout change.
+template <int WM, int WN, int RT, int EPI, int STAGES>
+__global__ void __launch_bounds__(WM * WN * 32, 1) w4a4_prefill2(GemmArgs p) {
+  constexpr int NT = 8, NTH = WM * WN * 32, TOK = 64 * WN, TILES = RT * WM, BSW = 8 * WN + 4;
+  constexpr int A_BYTES = TILES * 512, AS_BYTES = TILES * 64, B_BYTES = TOK * 48, BS_BYTES = 8 * BSW * 4;
+  constexpr int STAGE = A_BYTES + AS_BYTES + B_BYTES + BS_BYTES, WCH = TILES * 32 / NTH, ACH = TOK * 2 / NTH;
+  static_assert(STAGE % 16 == 0 && TILES * 32 % NTH == 0 && TOK * 2 % NTH == 0 && TILES * 4 <= NTH && TOK <= NTH,
+                "w4a4_prefill2 layout");
+  extern __shared__ __align__(16) uint8_t smem[];
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, wm = warp / WN, wn = warp % WN;
+  const int KS = p.K / 64;
+  const int rblk = p.tmaj ? blockIdx.y : blockIdx.x;
+  const int64_t cta_rt = int64_t(rblk) * TILES;
+  const int tok0 = (p.tmaj ? blockIdx.x : blockIdx.y) * TOK;
+  // copy sources at k-step 0 (+ s * 512 / 64 / 32 / 4 per step) and their offsets in a stage
+  const uint8_t* wsrc[WCH];
+  int wdst[WCH];
+#pragma unroll
+  for (int q = 0; q < WCH; ++q) {
+    const int i = threadIdx.x + q * NTH, tl = i / 32, c = i % 32;
+    wsrc[q] = p.w + (cta_rt + tl) * KS * 512 + c * 16;
+    wdst[q] = tl * 512 + c * 16;
+  }
+  const uint8_t* asrc[ACH];
+  int adst[ACH];
+#pragma unroll
+  for (int q = 0; q < ACH; ++q) {
+    const int i = threadIdx.x + q * NTH, n = i / 2, c = i % 2;
+    asrc[q] = reinterpret_cast<const uint8_t*>(p.a) + int64_t(min(tok0 + n, p.T - 1)) * (p.K / 2) + c * 16;
+    adst[q] = A_BYTES + AS_BYTES + n * 48 + c * 16;
+  }
+  const bool has_s = threadIdx.x < TILES * 4, has_bs = threadIdx.x < TOK;
+  const uint8_t* ssrc = p.ws + (cta_rt + threadIdx.x / 4) * KS * 64 + (threadIdx.x % 4) * 16;
+  const int sdst = A_BYTES + (threadIdx.x / 4) * 64 + (threadIdx.x % 4) * 16;
+  const uint8_t* bsrc = p.as + int64_t(min(tok0 + int(threadIdx.x), p.T - 1)) * (p.K / 16);
+  const int bdst = A_BYTES + AS_BYTES + B_BYTES + ((threadIdx.x % 8) * BSW + threadIdx.x / 8) * 4;
+  auto load = [&](int s, int st) {
+    uint8_t* base = smem + st * STAGE;
+#pragma unroll
+    for (int q = 0; q < WCH; ++q) cp_async16(base + wdst[q], wsrc[q] + s * 512);
+#pragma unroll
+    for (int q = 0; q < ACH; ++q) cp_async16(base + adst[q], asrc[q] + s * 32);
+    if (has_s) cp_async16(base + sdst, ssrc + s * 64);
+    if (has_bs) {
+      uint32_t d = static_cast<uint32_t>(__cvta_generic_to_shared(base + bdst));
+      asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(d), "l"(bsrc + s * 4));
+    }
+  };
+  pdl_wait();
+#pragma unroll
+  for (int st = 0; st < STAGES - 1; ++st) {
+    if (st < KS) load(st, st);
+    cp_async_commit();
+  }
+  float acc[RT][NT][4];
+#pragma unroll
+  for (int r = 0; r < RT; ++r)
+#pragma unroll
+    for (int j = 0; j < NT; ++j) acc[r][j][0] = acc[r][j][1] = acc[r][j][2] = acc[r][j][3] = 0.f;
+  // ldmatrix row of lane L: token 16 jj + 8 (L >> 4) + (L & 7) of the warp's 64, bytes 16 ((L >> 3) & 1)
+  const int b_lane = A_BYTES + AS_BYTES + (64 * wn + 8 * (lane >> 4) + (lane & 7)) * 48 + ((lane >> 3) & 1) * 16;
+  const int sb_lane = A_BYTES + AS_BYTES + B_BYTES + ((lane >> 2) * BSW + 8 * wn) * 4;
+  const int a_lane = wm * RT * 512 + lane * 16, sa_lane = A_BYTES + wm * RT * 64 + sfa_row(lane) * 4;
+  for (int s = 0; s < KS; ++s) {
+    cp_async_wait<STAGES - 2>();
+    __syncthreads();
+    if (s + STAGES - 1 < KS) load(s + STAGES - 1, (s + STAGES - 1) % STAGES);
+    cp_async_commit();
+    const uint8_t* base = smem + (s % STAGES) * STAGE;
+    uint32_t b0[NT], b1[NT], sb[NT];
+#pragma unroll
+    for (int jj = 0; jj < NT / 2; ++jj) {
+      uint32_t r4[4];
+      ldmatrix_x4(r4, base + b_lane + jj * 16 * 48);
+      b0[2 * jj] = r4[0], b1[2 * jj] = r4[1], b0[2 * jj + 1] = r4[2], b1[2 * jj + 1] = r4[3];
+    }
+#pragma unroll
+    for (int q = 0; q < NT / 4; ++q) {
+      uint4 v = *reinterpret_cast<const uint4*>(base + sb_lane + q * 16);
+      sb[4 * q] = v.x, sb[4 * q + 1] = v.y, sb[4 * q + 2] = v.z, sb[4 * q + 3] = v.w;
+    }
+#pragma unroll
+    for (int r = 0; r < RT; ++r) {
+      uint4 a = *reinterpret_cast<const uint4*>(base + a_lane + r * 512);
+      uint32_t sa = *reinterpret_cast<const uint32_t*>(base + sa_lane + r * 64);
+#pragma unroll
+      for (int j = 0; j < NT; ++j) mma_nvf4(acc[r][j], reinterpret_cast<const uint32_t*>(&a), b0[j], b1[j], sa, sb[j]);
+    }
+  }
+  cp_async_wait<0>();
+  __syncthreads();
+  pdl_launch();
+  epilogue<EPI, true, RT, NT>(p, acc, cta_rt + wm * RT, tok0 + 64 * wn, reinterpret_cast<float*>(smem) + wn * WM * NT * 8,
+                              wm, WM, rblk, wm * 32 + lane, WM * 32);
 }
 
 // ------------------------------------------------------------------------------ #7 prefill W4A16 (smem staged)

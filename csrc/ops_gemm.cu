@@ -83,8 +83,8 @@ GemmArgs raster(GemmArgs p) {
   p.tmaj = env_int("MG_GEMM_RASTER", 1) != 0;
   return p;
 }
-dim3 pre_grid(const GemmArgs& p, int rows) {
-  const unsigned rb = unsigned(p.N / rows), tb = unsigned((p.T + 63) / 64);
+dim3 pre_grid(const GemmArgs& p, int rows, int toks = 64) {
+  const unsigned rb = unsigned(p.N / rows), tb = unsigned((p.T + toks - 1) / toks);
   return p.tmaj ? dim3(tb, rb) : dim3(rb, tb);
 }
 
@@ -101,8 +101,22 @@ void w4a4_pre_run(const GemmArgs& q) {
 // prefill perf: MG_GEMM_OCC2 (bit 1: gate|up / SWIGLU, bit 2: PLAIN, i.e. down) runs two CTAs per SM (3 stages,
 // <= 128 regs) so one CTA's barrier / epilogue / pipeline fill overlaps the other's MMAs; default 3 (both; window PF: gu 1529 -> 1211 us, down 728 -> 610 us, bit-exact) - 0 = the 4-stage,
 // one-CTA kernel) until a window measures it (down: 832 CTAs = 2.45 waves of 340, vs 4.89 of 170).
+// prefill perf r2: MG_GEMM_V2 (default 0 = v1 above) 1: w4a4_prefill2 256 rows x 128 tokens, 4 stages; 2: 6 stages.
+// Same bits as v1 (gemm.cuh w4a4_prefill2); MG_GEMM_RASTER applies, MG_GEMM_OCC2 is v1 only.
+template <int EPI, int ST>
+void w4a4_pre2_run(const GemmArgs& q) {
+  constexpr int WM = 4, WN = 2, RT = 4, SM = w4a4_prefill2_smem(WM, WN, RT, ST);
+  static_assert(SM <= SMEM_LIMIT, "smem");
+  const GemmArgs p = raster(q);
+  MG_ALLOW_SMEM((w4a4_prefill2<WM, WN, RT, EPI, ST>), SM);
+  launch(w4a4_prefill2<WM, WN, RT, EPI, ST>, pre_grid(p, 16 * RT * WM, 64 * WN), dim3(WM * WN * 32), SM, p);
+}
+
 template <int EPI>
 void w4a4_pre(const GemmArgs& p) {
+  const int v2 = env_int("MG_GEMM_V2", 1);  // window r2: gu+down 1822 -> 1529 us vs occ2, bit-exact
+  if (v2 == 1) return w4a4_pre2_run<EPI, 4>(p);
+  if (v2 == 2) return w4a4_pre2_run<EPI, 6>(p);
   if (env_int("MG_GEMM_OCC2", 3) & (EPI == EPI_SWIGLU ? 1 : 2)) w4a4_pre_run<EPI, 3, 2>(p);
   else w4a4_pre_run<EPI, 4, 1>(p);
 }
