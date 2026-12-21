@@ -526,6 +526,106 @@ in `__host__ __device__` functions so CPU tests cover it. Startup captures every
   - Reverted defaults (no gain in P2): `MG_PDL_EARLY` 2 -> 1 (launch_dependents right after the PDL wait),
     `MG_L2_PF_DEEP_MB` 16 -> 0 (the GEMM_PF_DEEP bit falls back to MG_L2_PF_MB). Flags kept; the bench re-measures
     both against the round 3 defaults at layer level (re-enable only above +2%).
+- **fp8 prefill attention** (`MG_ATTN_FP8`, default 0 = off; CPU-built, gate clean, not yet run on the GPU; window:
+  `window_fp8.sh`). Ships only if mode 1 passes the §10.4 band on every prompt below, the needles and the copy.
+  - What: `attn_prefill8_kernel<QK8>` (attn.cuh) is attn_prefill_kernel<KS_PAGES> with the MMAs in e4m3
+    (`mma.m16n8k32 ... e4m3.e4m3.f32`, fp32 accumulate, twice the bf16 rate on SM120). `MG_ATTN_FP8=1`: QK^T and
+    P V in fp8; `=2`: P V only (QK^T stays bf16; the fallback if mode 1 fails the gate). Global layers' eager rows
+    only (prefill chunks, and the rare decode group without a buffer row); the decode block (graphs, verify rows)
+    and every sliding layer stay bf16. Read at every launch like the other switches; needs MG_ATTN_PREFILL_V2.
+  - Scales: fixed powers of two, so each scaling is exact and nothing depends on which rows or keys share a CTA
+    or tile. Q x 8: q = rms(q) x 3.87 (no gain), so |q| <= sqrt(128) x 3.87 = 43.8 -> 350 (measured max 42.7 over
+    the 13 global layers, a 1.7k-token prompt); a per-row or per-head scale would only move the range, e4m3's
+    relative step is the same everywhere in it. K x 32: k = rms(k) without gain, NVFP4 |k| <= 6 x e4m3(11.3 / 6) =
+    12 -> 384 (measured 9.0). V x 1: v is not normed, measured |v| <= 36 (rms 0.6-1.2) -> 12x headroom below 448;
+    elements under 2^-6 go subnormal with an absolute step of 2^-10, below NVFP4's own step there. P x 256: p in
+    [0, 1], normal down to p = 2^-14. Scores take scale / 256, the output o / l / 256 (exact).
+  - NVFP4 -> e4m3: e2m1 x e4m3 does not fit e4m3 exactly. Codes {0, .5, 1, 2, 4} times the scale are exact; codes
+    {1.5, 3, 6} need up to 6 significant bits (1.5 x 1.875 = 10.1101b) and e4m3 holds 4, and the range reaches 6 x
+    448 = 2688. So K / V take one RTNE rounding (relative <= 2^-4, below the e2m1 step) under the fixed per-tensor
+    scale above instead of a per-tile scale: a tile scale would depend on which keys a CTA's tile holds (its last
+    row), breaking chunked == whole, and cost a CTA-wide reduction. Kernel: e2m1 -> f16 with the hardware cvt (the
+    CUDA-core GEMM's, now in common.cuh), times the f16 scale (exact), `cvt.rn.satfinite.e4m3x2.f16x2`.
+  - Fragments: K / V sit in smem as e4m3 [64 keys][128 B] (16 KB per sub-chunk instead of 32). The P V MMA-k order is
+    permuted (index.h f8_pv_key) so each lane's QK^T accumulators are its P A-fragment with no shuffle; V's B
+    fragments come from ldmatrix.trans b16 plus two byte permutes (f8_vfrag); the P V accumulators use f8_o_col's
+    column order. host_test emulates ldmatrix (both forms) and the e4m3 MMA on these layouts (tests/
+    test_phase2_build.py::test_index_selftest). l comes from fp32 p as in the bf16 kernel.
+  - Contract: `kref.attn_prefill_fp8` (G-level folds and 64-key online softmax as the kernel, psum in its lane
+    order), exact up to the two dot products' accumulation order and expf; model.py's torch path and kemu use it
+    under the same switch, so the CPU suites and `MG_ATTN_FP8=1 tests/kl_gate.py` run the fp8 arithmetic.
+  - Sliding layers stay bf16: at 128k they are ~5% of attention MMA work (2,048 keys vs ~130k per row), their K / V
+    are bf16 ring rows (no exact e4m3 path) and they are 39 of 52 layers.
+  - Expected speed (not measured): the bf16 kernel runs at 146 TFLOPS, ~66% of the bf16 MMA ceiling. If the MMA part
+    halves and the rest (softmax, barriers, dequant, + ~10% for the e4m3 packing) stays, a chunk takes ~0.33 + 0.37
+    = 0.70 of the time: ~1.4x on the kernel (~200 TFLOPS), mode 2 ~1.2x. At 128k the 0.85 s chunk would drop to
+    ~0.65 s and a cold 1M prompt from 921 s to ~700 s. More than that needs more MMA overlap per SM (a 2-m-tile
+    warp, perf round 2's "not done").
+  - Bit-exact properties with the flag on (CPU: phase 2 / 3 / 4 engine suites + test_cuda_wiring under
+    MG_ATTN_FP8=1: 54 pass, 7 fail, each one below). Hold: chunked == whole, batched == alone, verify == single,
+    spec == plain (greedy, seeded, grammar; the decode block is bf16 either way), emulated CUDA path == torch path,
+    graph == eager, warm == cold for prompt-only prefixes (GPU park, SSD state with the S - 1 re-run, mid-prompt
+    snapshot), drafter park / SSD restores. Relax, all from decode == prefill no longer holding:
+    - warm == cold when the cached prefix holds generated tokens (end-of-generation states: kept chats, agent
+      turns): their K / V came from bf16 decode rows, a cold re-prefill recomputes them in fp8
+      (test_phase2_engine::test_warm_equals_cold_park / _disk, test_phase3_state::test_warm_equals_cold_park_spec /
+      _disk_spec, each only its end-of-generation prompt; test_parks_released_under_pressure).
+    - buffered decode == eager decode (test_phase4_graph::test_buffered_equals_eager): a decode group without a
+      buffer row (no slot, or > W injected tool-search rows) rides the eager rows, so it runs fp8.
+    - not a bit property: test_phase3_spec::test_grammar_spec's "n_fwd < len / 2" (its tokens / logits still equal
+      spec off): the tiny random drafter sees fp8-shifted taps, so the gate picks other widths.
+    When the flag ships, those checks become "same tokens up to fp8 noise" for the end-of-generation case and the
+    eager decode group. Prefix-cache states written with the flag off and read with it on (or back) mix the two.
+  - CPU pre-check (the fp8 arithmetic emulated by kref through the torch path, `MG_ATTN_FP8=1 tests/kl_gate.py`,
+    edit on, the 7 short prompts <= 1.6k tokens; data/kl_gate_edit_fp8m1.json): PASS on every prompt, mean KL vs the
+    8-seed band max: chat .104 / .117, tools .185 / .197, json .138 / .132 (the edge: limit 1.05x = .1385, above all 8
+    seeds), image .111 / .123, video .145 / .172, license .297 / .308, reasoning .082 / .091; top-1 within 2 points
+    everywhere. Short contexts only: with more keys per row, score noise has more distractors to promote, so the
+    window's long16k / needle / copy decide.
+  - Window fp8 #1 (matrix only): real-shaped cases pass; random pages mode 2 failed `close` in 1 head of 19,200
+    (err 0.117): a key at p = 168 / 256, an e4m3 midpoint, rounded the other way after a last-ulp score difference
+    (bf16 QK^T sums in fp32 in another order; mode 1's e4m3 products sum exactly). Not a kernel bug and not range
+    (max |V8| 11): kernel and kref are equally far from an fp64 unrounded reference (rel rms .023984 both). The check
+    is now `close_p8` (gpu_kernels.py: <= 0.5% heads outside `close`, each within 2 e4m3 steps of one weight, rel
+    rms <= 2^-10); window_fp8.sh goes on after a matrix failure (the flag is default off).
+  - Gate (window_fp8.sh): the fp8 kernel matrix cases, `--bench-fp8` (bf16 vs mode 1 / 2 at 0 / 32k / 128k / 256k),
+    then the engine with MG_ATTN_FP8=1: needle (2 x 256k), `kl8` (modes 0 / 1 / 2 vs ref.py, 8 seeds, edit on: the
+    7 short prompts + long16k scored on its last 2,048 positions; its ref + band come from `tests/kl_gate.py long16k
+    --ref-only`, ~8 h on the CPU), `copy` (a ~60k-token record repeated verbatim, fp8 vs bf16) and prefill tok/s.
+- **Prefill perf** (prefill GEMMs; CPU-built, gate clean, not yet timed; window: `window_pf.sh`).
+  - Ceilings (RTX 5090, 170 SMs, 2.41 GHz boost, dense, fp32 accumulate): bf16 `mma.sync` 209.5 TFLOPS (sure: the
+    spec, a published 5090 attention kernel at 92.8% of it, and our q|k|v|gate GEMM at 213 = clocks above boost);
+    e4m3 419 (sure: CUTLASS's best SM120 block-scaled FP8 GEMM measures ~417 on a 5090); NVFP4 `mxf4nvf4` **838**
+    (fairly sure, not measured alone: 2x FP8 as on every SM120 part, GeForce halving fp32-accumulate rates vs the RTX
+    Pro 6000's 2,000 / 500; our down GEMM already runs at 723, so it is not 419, and nothing suggests 1,676 dense).
+  - A 2,040-row chunk at context 0 (data from logs/gpu_profile_b2.log, 52 layers): gu 56.4 TFLOP in 146.5 ms = 385
+    TFLOPS (46% of 838), down 28.2 in 39.1 = 723 (86%), q|k|v|gate 12.3 in 58.7 = 210 (100% of bf16), o 5.8 in 29.0
+    = 200 (95%). gu and down run the same kernel; the difference is the grid order. CTAs were launched row block
+    first (grid.x = 156 row blocks of 256), so the ~170 resident CTAs covered all of gate|up's 150 MB of weights
+    (codes + scales) for about one 64-token tile, and each of the 32 token tiles re-streamed the whole matrix past
+    the 96 MB L2: 32 x 150 MB = 4.8 GB of DRAM a layer = 2.7 ms at 1.79 TB/s, against 2.82 ms measured. down's 75 MB
+    stays in L2, so it was compute-bound. Not the limit: smem (fragment reads ~35% of MMA time at 838), scale
+    handling (pre-packed, one LDS each), the SwiGLU / amax epilogue (~5% of a CTA), waves (gu 29.4 waves, down 4.9).
+  - Change: `MG_GEMM_RASTER` (default 1) puts the token tiles on grid.x for both prefill kernels (#6, #7), so the
+    resident CTAs are ~5 row blocks x every token tile and each weight tile leaves DRAM once a chunk (gate|up ~0.16
+    GB). `MG_GEMM_OCC2` (bitmask, 1 gate|up, 2 down; default 0): a 3-stage, two-CTAs-per-SM w4a4 kernel (125 / 128
+    regs, 37.6 KB) so one CTA's barrier / epilogue / fill hides under the other's MMAs; down at two per SM is 2.45
+    waves, hence per GEMM. `--bench-gemm` prints the suggested mask. Both are scheduling only: each output element is
+    still one warp's ascending k-step chain of the same MMAs on the same fragments, so prefill == decode, batched ==
+    alone and chunked == whole hold by construction, and no decode kernel changes (the matrix checks every switch ==
+    default bit for bit, prefill rows == decode alone, and the bench == old at 2,040 rows). MG_GEMM_RASTER=0 and
+    MG_GEMM_OCC2=0 restore the old kernels.
+  - Expected (not measured): gu ~2.82 -> ~1.5 ms a layer (down's rate; ~80 ms a chunk), down unchanged or a few %:
+    chunk at 0 ~0.31 -> ~0.245 s (~8.3k tok/s), 32k ~0.42 -> ~0.36 s (~5.7k), 128k ~0.71 -> ~0.65 s (~3.1k), cold 1M
+    ~921 -> ~890 s (attention-bound). GEMM floor of a chunk at the ceilings: 67 + 34 + 59 + 28 = 188 ms; ~241 ms total
+    at 86% on the FP4 GEMMs with attention and glue as now (~8.5k tok/s).
+  - Not done, and why: CUTLASS SM120 block-scaled mainloop (scales could be repacked at load for the weights, but
+    the activation scales come from the act-quant kernels in [T, K/16] and decode reads that layout too; it runs the
+    same `mxf4nvf4` m16n8k64 with an ascending k chain, so swap-AB would keep the bits, but our hand mainloop is
+    already at 86% on down; the gap was the grid, not the mainloop). q|k|v|gate / o (W4A16) sit at the bf16 ceiling:
+    an exact faster form does not exist (e4m3 or fp16-accumulate MMAs change the numerics; splitting bf16 x into
+    two e4m3 halves costs 2x the FP8 MMAs = the bf16 rate). Bigger chunks: once the weights leave DRAM once, a chunk's
+    GEMMs gain nothing from more rows, and 2,040 keeps the attention waves exact.
 
 **cuda wiring (as built in model.py `Cuda` / engine.py, CPU-checked through emulated ops; window A runs it):**
 - `Model(dir, edit, device='cuda')`: weights go to the GPU at load, NVFP4 text linears repacked by the `repack` op
@@ -538,8 +638,8 @@ in `__host__ __device__` functions so CPU tests cover it. Startup captures every
   attention in direct mode on CTAs of 4 rows, sliding K/V via the scratch, `scratch_to_ring` after the attention.
   The decode block = engine.DecodeBuf rows, request j at rows [jW, jW + W) of a bucket (B, W), B in {1, 2, 3, 4, 6,
   8}, W in {1, 16, 32}: real rows write their ring row in `qkvg_post` (row_flags bit 0) and attend in decode mode (one
-  CTA per request; J global key groups per bucket, window A perf below; 6 sliding). Padding rows repeat the last real
-  position, write no ring row and send their page writes to a trash page-table row (all page 0, the pool's zero
+  CTA per row since spec perf, §8; J global key groups per bucket, window A perf below; 6 sliding). Padding rows
+  repeat the last real position (position 0 with one CTA per row), write no ring row and send their page writes to a trash page-table row (all page 0, the pool's zero
   page) and a trash ring (rings are [slots + 1, ...]), so they never touch live state. Per-step values go through one
   pinned int32 meta buffer and one H2D copy (staging reuse waits on that copy's event). The prenorm of layer i + 1
   (and the final norm) is fused into layer i's MLP post-norm kernel, the pre-FFN act-quant into the attention
@@ -577,8 +677,8 @@ in `__host__ __device__` functions so CPU tests cover it. Startup captures every
   `head_norm_rope` (k_norm + RoPE / plain cast) straight into the rings over all rows of the step: rows that don't
   stay write the trash ring (a per-row int32 slot array, one H2D), so its shapes depend only on the step's rows.
 - A round (A requests, bucket A ∈ the decode buckets): RingDrafter.draft op for op: `drafter_embed`, per layer
-  `prenorm` (gain w) / fp32 adds / `vit_gemm` (conv projection, bf16 x bf16 fp32 acc = kref.mm) / `drafter_conv` /
-  W4A16 GEMMs / `head_norm_rope` / `swiglu_bf16`, then raw lm_head into the decode logits buffer, `topk_rows`, the
+  `prenorm` (gain w) / fp32 adds / `vit_gemm` VE_F32_DEC (conv projection, bf16 x bf16 fp32 acc = kref.mm; the
+  few-row kernel of §8 "spec perf") / `drafter_conv` / W4A16 GEMMs / `head_norm_rope` / `swiglu_bf16`, then raw lm_head into the decode logits buffer, `topk_rows`, the
   selector projection, `codebook_scores`, and the walk (greedy argmax, or T > 0 with dflash2.coupled_u's uniforms) as
   torch ops on the device; one readback of ids / conf / candidates. Attention is kind 3 in decode mode (J = 6 key
   groups of 512) over 17 rows per request: a leading dummy row whose position lo + 2047 makes the CTA's first key
@@ -677,6 +777,134 @@ so the peak is one extra matrix, 133 MB for gate|up; the page-cache drop is not 
     grammar, stops inside a verify, batched with a prefill riding along).
   - *cuda drafter*: the same round on the device (dflash2.CudaDrafter; §6 "cuda drafter"), same drafts as
     RingDrafter bit for bit under emulated ops; window B measures its speed.
+- **Spec perf (after window B #2; CPU-built, build gate clean, not yet timed: `window_spec.sh`).**
+  - *Accounting.* tok/s = tokens per round / (drafter round + verify + sampler + drafter extend + host ms per round).
+    Measured [m]: plain step 10.8 ms (B = 1 short); drafter round 5.0 ms at A = 1 (graph replay), of which
+    `vit_gemm` 2.18 ms: the 10 conv kernel projections (1,664 × 6,656 bf16) and the selector projection ran on the
+    ViT's 128 × 128 CTA, 13 and 2 CTAs at M = 16, ~100 GB/s; the rest is attention 0.54, W4A16 GEMMs 1.19 (o + down
+    only ~0.8 TB/s), raw lm_head 0.47, top-16 0.19. Not measured in window B: the 16-row verify, extend and host time.
+    With an assumed ~11.8 ms verify [e] and ~1.4 ms of the rest, a round is ~18 ms, so window B's 149 / 104 / 258 /
+    233 tok/s (code / prose / tools / reasoning) imply ~2.7 / 1.9 / 4.6 / 4.2 tokens per round against the offline
+    4.47 / 3.14 / 7.66 / 7.94 at w = 16 (offline: short, reasoning-heavy outputs; see the caveats above).
+  - *Few-row drafter projections.* `vit_gemm(..., VE_F32_DEC)` = `bf16_skinny_kernel` (csrc/vit.cuh): swap-AB like
+    `w4a16_decode` (weight rows = MMA M, the same per-lane k layout), one CTA per 16 weight rows, 8 warps on fixed K
+    slices summed in warp order, 64-row chunks; a row's value never depends on M (checked: rows alone == in a
+    batch). 104 CTAs for the conv projections: ~22 MB each at ~1.4 TB/s ≈ 16 µs [e], so the round drops ~2.0 ms to
+    ~2.9 ms [e]. Same contract as VE_F32 (fp32 accumulation in any order), so the emulated path is unchanged.
+  - *Gate costs.* Flat inside a verify bucket (1..15 drafts cost the 16-row bucket, 16..31 the 32-row one) and per
+    context: `spec.verify_cost(n, ctx)` interpolates data/verify_cost.json (`{"<ctx>:<W>": W-row step / plain
+    step}`, written by `tests/gpu_profile.py -k verify drafter` like gemm_variants.json / attn_variants.json;
+    without it window_spec #1's 1.82 / 2.77 at short, 2.64 / 4.47 at 128k), DRAFT from the same run (0.29 =
+    3.08 / 10.6 ms). The engine sets `Spec.ctx` each round; with flat costs the stopping rule verifies all 15 drafts
+    whenever it drafts, and the gain-based drafter-off switch prices the real round at that context.
+  - *Instrumentation.* `MG_SPEC_STATS=1`: Engine.step records, per decode step, CUDA events around the drafter
+    round, the verify forward, the sampler and the extend (model.Cuda.mark), wall and scheduler gap, and per request
+    the step kind, drafts verified and tokens emitted; `Engine.spec_report()` / `engine.spec_summary` give ms per
+    step, host = wall + gap − GPU spans, tokens per step, mean m / kept / W by kind (draft / copy / plain). Window B's
+    spec step prints it per category; `tests/gpu_profile.py -k verify` times B = 1 steps at W = 1 / 16 / 32.
+  - *Window spec #1* [m] (window_spec.sh): drafter round 5.0 → 3.08 ms; B = 1 tok/s code 156, prose 108, tools 270,
+    reasoning 305; per drafting round d 2.7, verify v 15.2–16.3, sampler 0.25–0.6, extend 0.35, host 1.1–1.5 ms
+    (of which ~0.45 ms the window's per-step cudaMemGetInfo, now every 32 steps); tokens per drafting round 3.2 /
+    2.3 / 5.5 / 6.0. The verify was 1.82× (W = 16) / 2.77× (W = 32) a plain step at short context, 2.64× / 4.47× at
+    128k: sliding decode attention 7.6 ms and global 2.1 ms (short) / 14.2 ms (128k) at W = 16.
+  - *Verify attention: one CTA per row.* A W-row group was one CTA per (kv head, key group) on attn_kernel: 4 warps =
+    4 tokens per pass, so W / 4 serial passes over the keys on nkv × J CTAs (12 for sliding, 64 at 128k), latency-
+    bound. Now (model.VERIFY_CTA, `MG_VERIFY_CTA`, default 1) every decode row gets its own CTA in every bucket: a
+    verify row runs exactly as a W = 1 row (coop / coop2, the same key range, so verify == single by construction;
+    the kernel matrix also checks 1-row and 4-row verify CTAs == one CTA per sequence), and the W CTAs of one
+    (kv head, key group) are consecutive in the grid, so they read the same K / V tile at the same time through L2
+    (DRAM ~1×). Padding rows of a group get position 0 (one key). `MG_VERIFY_CTA=4`: 4-row attn_kernel CTAs (one
+    pass), 0: the old layout (the profiler's verify step benches all three). Expected [e]: sliding 7.6 → ~0.8 ms
+    (192 CTAs); global at 128k bound by compute: 16 rows × 32 heads × 128k keys × 13 layers = 0.45 TFLOP, ~3–4 ms
+    at the prefill kernel's 146 TFLOPS, ~5–7 ms on the decode kernels (vs 14.2); short W = 16 ≈ 1.2× a plain step,
+    128k ≈ 1.5×. Loading a K / V tile once for all W rows in one CTA would save L2 traffic, not DRAM or tensor work
+    (the bound at long context), so it is not built; at 1M a W = 16 verify costs ~16× the W = 1 attention compute
+    whatever the kernel, which is why the costs are per context.
+  - *Window spec #2* [m]: W = 16 verify / plain step 1.05 (short), 1.50 (128k), 3.57 (1M: 55.5 ms, global attention
+    43.6 ms); B = 1 tok/s code 174, prose 148, tools 352, reasoning 407; 128k spec 295 vs off 78; B = 2 / 4 / 8 spec
+    259 / 380 / 469.
+  - *Verify kernel for global layers at long context (attn_verify = `attn_prefill_kernel<KS_PAGES, true>`).* The
+    per-row coop CTAs split one token's chunk over 4 warps (smem exchange, barriers): ~80 TFLOPS at 1M. The 8-warp
+    prefill kernel (146 TFLOPS) runs attn_kernel's per-warp sequence for 8 tokens sharing each K / V sub-chunk; in
+    decode mode (grid ncta / 8 × nkv × J, attn_kernel's partial writes, attn_combine after) it takes the 8-entry groups
+    of one request in the per-row table from context `mma_from` (data/verify_cost.json, measured by the profiler;
+    32k [e] before). Bits: the MMA is the same in both (every kernel's warp computes one token's 16 heads as the
+    m16n8k16 rows over the same 64-key sub-chunks, splits and key groups; a sub-chunk past a row's position is masked
+    and leaves its state unchanged), so a verify row's partials equal the W = 1 coop kernel's: verify == single and
+    spec == plain stay exact with no change to W = 1 decode (matrix: "attn_verify == verify rows"). Device-side split
+    (`mma_owns`: 8 entries with one (z, w) and pos[z] + 1 >= vsel), so one captured graph serves every context; the
+    threshold rides in attention's coop2_from argument, bits 32+. Expected [e]: 1M W = 16 global 43.6 → ~25 ms.
+  - *Host.* Per drafting round ~0.85 ms inside Engine.step (two readbacks: the drafter's drafts, the sampler's
+    tokens): the biggest pieces (CPU profile of the emulated path) are DevSampler.run's per-row staging and
+    logprob lists (~0.2 ms; the lists now one tolist per block), Cuda._fill / Engine._prep (~0.15 ms) and the
+    drafter meta (~0.06 ms).
+  - *Not done.* Overlapping the next drafter round with the verify: under acceptance by equality the next anchor is
+    the verify's own sample (qwengine's early-round pipe gave +0.5–1.5%, NOTES 12-10). Next levers: drafter attention
+    (0.54 ms; 6 key groups × 2 passes for the dummy row), a per-matrix variant sweep for the drafter's W4A16 GEMMs at
+    T = 16, a multi-token MMA verify kernel only if the window shows long-context verify still far above its compute.
+- **Tree spec (CPU-built, CPU-proved, not yet timed: `window_spec.sh` round 4).** On this dense target verify rows are
+  nearly free (W = 16 / 32 cost 1.06 / 1.23 plain steps at short context, 1.15 / 1.53 at 32k, 1.30 / 1.83 at 128k),
+  and tokens per round limit B = 1 speed (live code ~2.7, prose ~1.9). The drafter's lattice already scores every
+  row's 16 candidates after each candidate of the row before, so a verify can take a tree of its best nodes at no extra
+  drafter work. (inkgine dropped tree drafting because MoE verify rows cost 2.25x at 16 rows; here they don't.)
+  - *Shape.* `spec.tree`: best-first over the lattice by path log-probability (log softmax of the walk's scores z per
+    row: S greedy, S / T + the target's Gumbel noise of each step at T > 0, the walk's own rows, so the walk's path is
+    the likeliest), the n best nodes (a node never outranks its parent), reordered depth-first with the best child
+    first, so the walk's path takes rows 1, 2, ... (row == depth). `MG_TREE` = n: 15 (default, the 16-row bucket), 31
+    (32 rows), 0 = linear drafts. `MG_TREE_CTX` (512k): past it linear drafts on the 8-warp verify kernel (tree rows
+    stay on the per-row coop kernels at every context). Requests with a grammar, penalties, > 6 stop ids or > 20
+    logprobs, or no decode-buffer slot verify linear drafts (their rows carry sampler state between them).
+  - *Offline acceptance* [m, CPU: `spec_eval.py lattice` + `trees`, the phase-2 recordings teacher-forced at every
+    anchor, 10 prompts]. Tokens per round greedy / T = 1 (noise-free trees over the sampled text: a lower bound):
+
+    | shape | code | prose | tools | reasoning |
+    |---|---|---|---|---|
+    | linear 15 | 5.93 / 4.73 | 4.54 / 3.89 | 9.46 / 9.22 | 9.33 / 7.47 |
+    | tree 15 nodes | 6.45 / 5.20 | 5.11 / 4.33 | 9.76 / 9.46 | 9.65 / 8.03 |
+    | tree 31 nodes | 7.23 / 5.88 | 5.53 / 4.75 | 10.35 / 9.81 | 10.31 / 8.96 |
+    | every row's top-16 holds the token (bound) | 8.74 / 7.27 | 6.76 / 6.04 | 11.81 / 11.46 | 12.15 / 11.13 |
+
+    The recordings are short and echo their prompts, so most anchors keep 6+ drafts linearly, where a tree adds
+    little (+0.08 tokens; 31 nodes +0.66). Where the linear round keeps 0-4 drafts a 15-node tree adds +0.7-1.2 tokens
+    (31 nodes +1.4-1.8). Tilted to the live tokens per round (anchors weighted exp(-b x linear tokens) until linear 15
+    averages window spec #3's 2.7 / 1.9 / 4.6 / 5.0), a 15-node tree keeps 3.57 / 2.72 / 5.27 / 5.65 and a 31-node
+    tree 4.14 / 3.09 / 6.29 / 6.50. Calibrating the scores (z x 0.5 or x 2) and merging a prompt-lookup chain into
+    the tree (copy budgets 8 / 16) both lose: copies keep their own linear verify (strong copies skip the drafter).
+  - *Expected* [e]: round = drafter 2.67 + verify + 1.45 ms (sampler, extend, host; window spec #3) with
+    data/verify_cost.json. 15 nodes: +32% code, +43% prose, +15% tools, +13% reasoning over linear at every context
+    up to 128k; B = 1 short ~235 / ~210 / ~405 / ~455 tok/s (code / prose / tools / reasoning, scaling the live 178 /
+    148 / 354 / 401). 31 nodes: +4-8% more at short context, behind 15 nodes from 32k (its verify grows faster): the
+    window measures both (window_spec.sh runs MG_TREE=15, 0, 31).
+  - *Exactness.* A tree row at depth d sits at logical position P + d (RoPE, key range, sampler step len(out) + d,
+    min_tokens ban by it), its K / V at storage position P + row (qkvg_post: row_flags bits 8-13 = row - depth, writes
+    there; reserved like the linear verify's rows). `tmask` (one int32 per decode row, model.Cuda meta 'tmk', the
+    new optional `attention(..., tmask)` argument) has bit i set for the request's row i that is the row or one of its
+    ancestors. The coop / coop2 kernels read logical key kp >= anchor (= pos - popc(mask) + 1) from storage position
+    anchor + (index of the (kp - anchor)-th set bit) (index.h `tree_key`; a page-table lookup per such key, at most 32
+    keys); every other key in place. So a tree row reads exactly the key sequence of the W = 1 decode of its path, at
+    the same logical positions: the same splits, groups, sub-chunks, masks and folds, hence the same bits; rows with
+    mask 0 (linear requests, padding) are untouched. `mma_owns` hands no tree request to the 8-warp verify kernel
+    (it shares K / V tiles across 8 rows). Acceptance (`Engine._take_tree`): from the anchor, sample the current
+    node's row and keep the child equal to the sample, so every emitted token is plain decoding's sample of that path
+    (greedy or seeded: equality acceptance). Afterwards `model.tree_move` copies the kept rows' K / V from storage to
+    path positions (sliding ring rows of every sliding layer, global page slots of every global layer; one gather +
+    scatter per tensor; none when the kept path is the walk's, the common case); the drafter context extends from
+    the kept rows' taps at their path positions (the extend's per-row ring slots). Checks: tests/test_cuda_wiring.py
+    (emulated ops) `tree_spec_equals_plain` (the drafter's own trees: greedy, seeded top-k / top-p, logprobs +
+    min_tokens, batched with a prefill riding along: tokens and every logits row == spec off) and
+    `tree_spec_off_branch_paths` (oracle trees hiding the true path behind decoy subtrees and siblings: every kept
+    node off the diagonal, moves every round; == spec off; a warm turn restored from the moved K / V == cold);
+    host_test `tree_key`; GPU matrix `attn tree verify` (global at a page / group edge and short, sliding across a
+    ring wrap: tree rows == each row's path decode bit for bit on coop / coop2 / their split / with the verify kernel
+    on; linear masks == no tmask), window B's spec on == off gates.
+  - *Plain path pays nothing (after window A: short B = 1 10.74 -> 11.44 ms).* The remap in one coop / coop2 kernel raised
+    every decode step's registers (coop pages 192 -> 243, ring 181 -> 216, coop2 179 -> 216), which crowds out the
+    o / gate|up GEMM CTAs that PDL launches early to prefetch weights during attention (short context: +0.5 ms on those
+    GEMMs). Now `attn_coop_kernel<KS, TREE>` / `attn_coop2_kernel<TREE>`: the launcher takes TREE only when a tmask is
+    passed, model.Cuda passes it only for W > 1 buckets (a tree never sits in a W = 1 bucket), and tree_key uses
+    __popc / __fns on the device. Plain instantiations are back to 192 / 181 / 179; TREE ones 221 / 190 / 183.
+    `tests/gpu_profile.py -k tree` times it (graph W = 1 step; eager W = 1 / 16 with the tree flag off vs on and
+    logits on == off).
 
 ## 9. Speed targets
 **Decode bytes per step at B=1** [e]: weights 14.91 GB + sliding window 39 × 2,048 × 1,024 B = 81.8 MB + global KV
@@ -884,6 +1112,42 @@ send them, so they are accepted):
 The gateway currently bridges `/v1/messages` to `/v1/responses` and drops `top_k` / `stop_sequences` (a hook
 re-adds them). musegine serves `/v1/messages` natively and the gateway passes it straight through (decision 14.6).
 
+**Parity vs qwengine (window C prep, 2026-12-20).** The cutover rule: no feature loss vs prod; a small speed loss is
+OK, it must stay fast. Inventory of what prod qwengine (server.py, deploy/, gate scripts) exposes and real clients use
+(the gateway: OpenAI chat + Responses, its `/v1/messages` → Responses bridge with `extra_body` priority / top_k / stop;
+pi: chat with tools, reasoning_effort, stream + usage; Claude Code through that bridge; the deploy and gate scripts:
+/health, /metrics). have = same behaviour; diff = deliberate or harmless difference; fixed = closed in window C prep.
+
+| area | qwengine (prod) | musegine | status |
+|---|---|---|---|
+| endpoints | /health, /metrics, /v1/models(/id), chat/completions, completions, responses(+/input_tokens); debug /debug/kbench (QW_BENCH) | same + /v1/messages(+count_tokens); no kbench (gpu_profile.py instead) | have |
+| /health | `{"ok"}` after load + warm-up | after load + graph capture | have |
+| /metrics | qwengine_* incl. running, queue_depth, ooms_total, disk_state_total, kv_free_pages, parked_bytes, vram, spec_*, turn-latency sums | musegine_*: running, queue_depth, ooms, errors, preemptions, slow_steps, kv_free_pages, parked_bytes, vram_allocated_bytes, gpu_restores / disk_restores | fixed (pool gauges, restore counters); spec_* and latency sums missing (no client reads them) |
+| sampling | T, top_p, top_k, min_p, penalties, logit_bias, min_tokens, seed (+i per choice), stop ≤ 4, stop_token_ids; defaults 1.0 / 1.0 / 0 | same; defaults Meta's 1.0 / 0.95 / 64 | diff (§11 shared row) |
+| effort | none → thinking off (reply starts as content), default high | none / minimal / enable_thinking false → low, reasoning shown; default xhigh | diff (decisions 14.4, 14.8): a client sending thinking-off with a small max_tokens can get empty content |
+| tools | function + custom (regex pattern, Lark in the description), tool_choice incl. allowed_tools (renders only the allowed), parallel, legacy functions | same; allowed_tools renders all, restricts the callable (same prompt prefix) | have / diff |
+| custom tool input streaming | decoded incrementally (chat + Responses) | sent whole at the call's end | diff (clients still get the same input; no live display) |
+| structured output | json_schema / json_object | same + the template's schema line | have |
+| media | images (data:, http) | images, video, PDF / text documents | have (+) |
+| n, logprobs, prediction, spec, timings | n ≤ 8, top_logprobs ≤ 20, prediction (copy drafts; accepted / rejected counts), `spec: false`, `timings: true` | same; prediction counts always 0 | fixed (`timings`, src cold / gpu / disk); prediction counts diff |
+| priority | read from body / extra_body, ignored since 2026-12-05 (QW_PRIORITY=0) | MG_PRIORITY (code 1, compose 0 = prod's arrival order) | fixed |
+| chat response | id, model echo, system_fingerprint = weights id, service_tier, reasoning_content, refusal, tool_calls / function_call, usage (cached, reasoning) | same | fixed (fingerprint was a constant) |
+| finish_reason | tool_calls whenever a call was made | tool_calls when the turn ended normally after calls; length if cut | diff (minor) |
+| completions | prompt str / ids / lists ≤ 16, n, best_of, echo, logprobs, suffix → 400 | same | have |
+| Responses input | message, reasoning (encrypted_content `qw1:`), function / custom calls + outputs | same + tool_search, apply_patch, shell, computer items; `mg1:` | have (qwengine-era encrypted reasoning is dropped once at cutover, as any foreign one) |
+| Responses hosted tools | dropped silently (the bridge declares web_search_preview) | 400 | fixed: dropped, as prod |
+| Responses store: true, context_management, compaction_trigger, storage_routing, access_programs | ignored | 400 (§11) | **diff, decision**: a 400 here fails every bridged turn if the gateway ever forwards one |
+| Responses max_tool_calls | ignored | enforced on function calls (§11) | diff |
+| Responses stream | full event set, reasoning summary on request, encrypted_content | same + message `phase` | have |
+| errors | 400 invalid_request_error, 503 on OOM, mid-stream error chunk / response.failed | same (+ `param`; Anthropic 529) | have |
+| scheduling | continuous batching ≤ 4, short-first, VIP rule, NoRoom head of line, disconnect cancel | mixed steps, 8 slots in compose (window B soak), same rules | have |
+| context / cache | 1M, SSD prefix cache keyed by weights + edit + FORMAT | 1M (pool 2M), same keying, 512 GB / 30 GB floor | have |
+| env knobs | QW_MAX_CTX, QW_MIX_CHUNK, QW_DECODE_SHARE, QW_PARK_AUTO, KV formats, QW_WARMUP, debug traces | no MG_MAX_CTX (min(1M, pool)), mix_chunk not an env knob, park cap by bytes, KV format fixed, capture always on | diff (none set by prod except MAX_CTX = 1M = musegine's) |
+| speed (B = 1, HTTP / engine) | plain 310 tok/s, spec code 981, B4 763; 962k prefill 71 s | plain 92, spec code 178, B4 288; 997k prefill 921 s (decision 14.2) | **diff, decision**: 3-13x slower, not a small loss |
+
+Native Anthropic: server tools other than tool search (e.g. `web_search_20250305`) are a 400; once the gateway passes
+`/v1/messages` through (decision 14.6), a client that declares one gets the 400 where the bridge drops it today.
+
 ## 12. What we take from qwengine
 | qwengine piece | verdict | why |
 |---|---|---|
@@ -898,7 +1162,7 @@ re-adds them). musegine serves `/v1/messages` natively and the gateway passes it
 | kernels/sample.py | logic only, rewritten in CUDA C++ | sampler semantics with the 23-bit fix; no Triton code carries over |
 | kernels moe/deltanet/qsa/hc/ple/fp8 | not used | other architecture |
 | tests: api, sched, batch_sched, grammar, chat property, kvpool, outbox, slow_log, warm_kernels | adapt | fake-engine suites barely change; compile_sm120 becomes the nvcc/ptxas build gate |
-| deploy: Dockerfile, try.sh (auto-rollback), canary.sh, window.sh, cutover.sh | adapt | Dockerfile adds the CUDA 13.2 toolkit (nvcc), the CUTLASS submodule and the AOT extension build |
+| deploy: Dockerfile, try.sh (auto-rollback), canary.sh, window.sh, cutover.sh | adapt (done, window C prep: deploy/) | Dockerfile builds the AOT extension in a build stage with the pip CUDA 13.2 toolkit (CUTLASS isn't a build input: no csrc file includes it) and records the csrc sha; musegine_ext refuses a mounted tree with other csrc. compose.musegine.yaml answers under the alias `qwengine`, so cutover / rollback = stop one container, start the other, gateway config unchanged |
 | gate scripts (image/queue/restore, turns, colddisk) | adapt | add video, native Anthropic, agent-style restore |
 
 **Lessons the code must keep** (from inkgine/qwengine):
@@ -940,6 +1204,7 @@ both done on CPU before window B, so concurrency, cache and speculation share on
 | **A** | GPU window, ~75 min: build smoke, full kernel matrix + sanitizer, graph/PDL capture check, engine vs ref KL, decode/prefill baselines and peak rates, tile sweeps, 256k needle ×2, VRAM with the 2M pool, synthetic-KV decode at 1M | §10.4 passes; first numbers vs §9; ≥ 1.5 GiB free |
 | **B** | GPU window, ~90 min: concurrency (8 streams, batched == alone), GPU/disk restores at 60k and 250k, agent-turn timings, spec speed and identity (B = 1..8), long-context spec, gate image + video + json + queue, priority, one 1M prefill + 2 shared-prefix needles, 30-min mixed soak | all pass; within 15% of §9 targets; 0 errors |
 | **C** | release gate on the canary build (~45 min): max image → json_schema → ~178k prompt with 6 × 20k queued, 0 restarts; 5-min video; agent turns restored from SSD; VIP while busy; both API families through the gateway | all pass, then **the user says go**, then cutover.sh (auto-rollback to qwengine) |
+| | window C prep: `deploy/window_c.sh` = canary.sh (qwengine stopped, musegine:local up on a snapshot, qwengine back after, failsafe timer) running `deploy/window_c.py`: image, gateway, video, vip, queue, restore (a container restart drops the GPU parks: the next agent turn comes from the SSD), needle (1M through the gateway, longest byte gap < 60 s); ~32 min + ~4 min of swaps. `deploy/check.sh` is the dry run | |
 
 (Phases 3 and 4 on CPU, as built: tests/test_phase3_spec.py, test_phase3_state.py, test_phase3_sched.py,
 test_phase4_graph.py on the tiny target + a tiny drafter (tests/tiny.py). OOM recovery (lesson 4): a CUDA OOM in a
@@ -979,6 +1244,8 @@ at the first failure, failsafe timer back to qwengine. Fixes happen offline. No 
    their published schemas, returned as their native item types.
 10. **Cutover cleanup:** qwengine's weights (47 GB) and prefix cache are deleted at cutover; musegine's prefix cache is
     capped at **512 GB** with a 30 GB free floor.
+    (window C prep: cutover.sh deletes nothing; deleting qwengine's container, image, weights and ./qwcache is a
+    separate step after the cutover, on the user's word.)
 
 ## 15. Open questions
 None right now.

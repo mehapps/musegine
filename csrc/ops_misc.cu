@@ -66,6 +66,22 @@ void vit_gemm(const Tensor& a, const Tensor& b, const OptT& bias, double ws2, in
   p.a = ptr<const __nv_bfloat16>(a); p.b = ptr<const __nv_bfloat16>(b); p.bias = optr<const float>(bias);
   p.ws2 = float(ws2); p.out = optr<float>(out); p.out_bf = optr<__nv_bfloat16>(out_bf);
   p.M = int(a.size(0)); p.K = int(a.size(1)); p.N = int(b.size(0));
+  if (epi == VE_F32_DEC) {
+    TORCH_CHECK(b.size(1) == p.K && p.K % 64 == 0 && p.N % 16 == 0 && p.out != nullptr,
+                "vit_gemm VE_F32_DEC: K % 64, N % 16, out");
+    const int M = p.M;
+    for (int m0 = 0; m0 < M; m0 += 64) {  // 64-row chunks: a row's value never depends on the chunk it lands in
+      VGemmArgs c = p;
+      c.a = p.a + int64_t(m0) * p.K;
+      c.out = p.out + int64_t(m0) * p.N;
+      c.M = std::min(64, M - m0);
+      const dim3 grid(p.N / 16);
+      if (c.M <= 16) launch(bf16_skinny_kernel<2, 8>, grid, dim3(256), 0, c);
+      else if (c.M <= 32) launch(bf16_skinny_kernel<4, 8>, grid, dim3(256), 0, c);
+      else launch(bf16_skinny_kernel<8, 8>, grid, dim3(256), 0, c);
+    }
+    return;
+  }
   TORCH_CHECK(b.size(1) == p.K && p.K % 32 == 0 && p.N % 128 == 0, "vit_gemm: K % 32, N % 128");
   TORCH_CHECK(epi == VE_GELU_BF16 ? p.out_bf != nullptr : p.out != nullptr, "vit_gemm: output");
   constexpr int SM = vit_gemm_smem();

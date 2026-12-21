@@ -25,6 +25,19 @@ CXX_FLAGS = ['-O3', '-std=c++20', '-DNDEBUG']
 SMEM_LIMIT = 101376
 
 
+def sources_sha():
+    """sha256 over the extension's inputs (csrc *.cu / *.cuh / *.h / *.cpp + this file, by sorted name): the Docker
+    image records it next to its build (deploy/Dockerfile) and musegine_ext refuses a build from other sources."""
+    import hashlib
+
+    h = hashlib.sha256()
+    for f in sorted(os.listdir(CSRC)):
+        if f.endswith(('.cu', '.cuh', '.h', '.cpp')) or f == 'toolchain.py':
+            with open(os.path.join(CSRC, f), 'rb') as fh:
+                h.update(f.encode() + b'\0' + fh.read() + b'\0')
+    return h.hexdigest()
+
+
 def cuda_home():
     for c in (os.environ.get('CUDA_HOME'), os.path.join(ROOT, 'third_party/cuda-13.2/nvidia/cu13')):
         if c and os.path.exists(os.path.join(c, 'bin', 'nvcc')):

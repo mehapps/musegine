@@ -27,6 +27,7 @@ import torch
 import grammar
 import kvpool
 import model
+import spec
 from engine_api import Prompt, Request, Sampling
 from tests import kemu, tiny
 from tests.test_phase2_engine import ids, run
@@ -78,7 +79,7 @@ def test_dispatch_table_real_extension():
     real = json.loads(r.stdout.strip().splitlines()[-1])
     sch = kemu.schemas()
     for n, args in real.items():
-        assert args == [a for a, _ in sch[n]], (n, args, sch[n])
+        assert args == [a for a, *_ in sch[n]], (n, args, sch[n])
 
 
 # ------------------------------------------------------------------------------------------------ repack
@@ -429,8 +430,13 @@ def dengines(tmp_path_factory):
     from engine import Engine
 
     def mk(dev, **kw):
-        return Engine(d, edit=edit, pool_tokens=1 << 14, slots=kw.pop('slots', 4), cache_dir=kw.pop('cache', None),
-                      snap_min=64, threads=4, device=dev, chunk=kw.pop('chunk', 4096), **kw)
+        tree, old = kw.pop('tree', 0), spec.TREE  # (tree spec: the backend reads spec.TREE at load; off by default)
+        spec.TREE = tree
+        try:
+            return Engine(d, edit=edit, pool_tokens=1 << 14, slots=kw.pop('slots', 4), cache_dir=kw.pop('cache', None),
+                          snap_min=64, threads=4, device=dev, chunk=kw.pop('chunk', 4096), **kw)
+        finally:
+            spec.TREE = old
     return mk
 
 
@@ -438,7 +444,7 @@ def drun(eng, reqs, chunk=4096):
     """test_phase2_engine.run that also sees device-sampled rows and every drafter round. -> ({request: [logits rows
     the sampler used, in order]}, [[(draft ids, conf) per request] per round], [restricted-context round flags])."""
     seen, drafts, short = {}, [], []
-    orig, real = type(eng).sample, eng.dr.draft
+    orig, real = type(eng).sample, eng.dr.draft if eng.dr is not None else None
 
     def spy(r, x):
         seen.setdefault(r, []).append(x.clone())
@@ -449,7 +455,9 @@ def drun(eng, reqs, chunk=4096):
         ds = real(items, k)
         drafts.append([(d.ids, d.conf) for d in ds])
         return ds
-    eng.sample, eng.dr.draft = spy, draft
+    eng.sample = spy
+    if real is not None:
+        eng.dr.draft = draft
     if eng.samp is not None:
         stash, run0, take0 = {}, eng.samp.run, eng._take_dev
 
@@ -466,7 +474,14 @@ def drun(eng, reqs, chunk=4096):
             n = take0(r, d, res)
             seen.setdefault(r, []).extend(stash.pop(id(r))[:n])
             return n
-        eng.samp.run, eng._take_dev = srun, take
+        ttake0 = eng._take_tree
+
+        def ttake(r, d, par, sample):  # (tree spec: the kept path's rows)
+            rows = ttake0(r, d, par, sample)
+            st = stash.pop(id(r))
+            seen.setdefault(r, []).extend(st[j] for j in rows)
+            return rows
+        eng.samp.run, eng._take_dev, eng._take_tree = srun, take, ttake
     for i, r in enumerate(reqs):
         r.slot = i
         eng.start(r)
@@ -481,9 +496,11 @@ def drun(eng, reqs, chunk=4096):
     for r in reqs:
         assert r.err is None, r.err
         eng.finish(r)
-    del eng.sample, eng.dr.draft
+    del eng.sample
+    if real is not None:
+        del eng.dr.draft
     if eng.samp is not None:
-        del eng.samp.run, eng._take_dev
+        del eng.samp.run, eng._take_dev, eng._take_tree
     return seen, drafts, short
 
 
@@ -580,3 +597,107 @@ def test_emu_drafter_graphs_equal_eager(dengines):
         got.append(([r.out for r in rs], drafts, c.dreplays, c.ereplays, c.deager))
     (ta, da, ra, ea_, _), (tb, db, rb, eb, xb) = got
     assert ta == tb and da == db and ra > 0 and ea_ > 0 and rb == eb == 0 and xb > 0
+
+
+# Tree spec (ARCHITECTURE §8 "tree spec"): verify rows of a draft tree on the emulated CUDA path. Every token and every
+# logits row the sampler used equals plain decoding's (spec off): a tree row's attention reads the context plus its
+# own path (tmask -> index.h tree_key), RoPE at its depth, K / V at anchor + row, the kept path moved into place.
+TREE_SPECS = [(ids(150, 1), dict(temperature=0.0, max_tokens=14)),
+              (ids(90, 2), dict(temperature=1.0, top_k=50, top_p=0.9, seed=11, max_tokens=14)),
+              (ids(300, 3), dict(temperature=0.7, seed=5, logprobs=2, min_tokens=6, max_tokens=12))]
+
+
+def _plain(dengines, specs, chunk=96):
+    e = dengines('emu', spec=False)
+    rs = [rq(e, p, **sp) for p, sp in specs]
+    seen, _, _ = drun(e, rs, chunk=chunk)
+    return [r.out for r in rs], [seen[r] for r in rs]
+
+
+def _tree_run(dengines, specs, chunk=96, **kw):
+    e = dengines('emu', tree=15, **kw)
+    rs = [rq(e, p, **sp) for p, sp in specs]
+    seen, _, _ = drun(e, rs, chunk=chunk)
+    return e, [r.out for r in rs], [seen[r] for r in rs]
+
+
+def _same(a, b):
+    (ta, la), (tb, lb) = a, b
+    assert ta == tb, (ta, tb)
+    for x, y in zip(la, lb):
+        assert len(x) == len(y) and all(torch.equal(u, v) for u, v in zip(x, y))
+
+
+@need_ck
+def test_emu_tree_spec_equals_plain(dengines):
+    """The drafter's own best-first trees (spec.tree over the walk's lattice scores, greedy / seeded Gumbel), batched
+    with a prefill riding along: tokens and logits rows == spec off."""
+    ref = _plain(dengines, TREE_SPECS)
+    e, toks, rows = _tree_run(dengines, TREE_SPECS)
+    assert e.m.cuda.tree == 15 and e.m.cuda.ops.calls.get('attention', 0) > 0
+    _same(ref, (toks, rows))
+
+
+@need_ck
+def test_emu_tree_spec_off_branch_paths(dengines, monkeypatch):
+    """Oracle trees that put the true continuation behind decoys (row != depth for every kept node, siblings and
+    decoy subtrees in between): long kept paths through masks with gaps, K / V moved into place every round, the
+    drafter context extended from the kept rows; tokens and logits rows == spec off; a warm second turn on the moved
+    K / V (GPU park) == a cold one."""
+    turn1 = (ids(200, 10), dict(temperature=0.0, max_tokens=14, min_tokens=7, bias={200001: 1e4}))  # ends on EOS
+    ref = _plain(dengines, TREE_SPECS)
+    ref1 = _plain(dengines, [turn1])
+    full = [list(p) + t for (p, _), t in zip(TREE_SPECS + [turn1], ref[0] + ref1[0])]
+    cur = {}
+    take0 = spec.Spec.take
+
+    def take(self, d, plan):
+        cur['sp'] = self
+        return take0(self, d, plan)
+
+    def oracle(cand, S, n, chain=(), z=None):
+        a = cur['sp'].look
+        L, ctx = a.L, a.a[:a.L].tolist()
+        fut = next((f[L:] for f in full if f[:L] == ctx), [])
+        ids_, par, dep = [], [], []
+
+        def add(t, p):
+            ids_.append(int(t)); par.append(p); dep.append(0 if p < 0 else dep[p] + 1)
+            return len(ids_) - 1
+        if not fut:
+            return [7], [-1], [0]
+        x = add(fut[0] + 1, -1)       # a decoy subtree first
+        add(fut[0] + 2, x)
+        node = -1
+        for k, t in enumerate(fut):
+            if len(ids_) + 2 > n:
+                break
+            if k % 2:
+                add(t + 3, node)          # a decoy sibling before the true child
+            node = add(t, node)
+        return ids_, par, dep
+    monkeypatch.setattr(spec.Spec, 'take', take)
+    monkeypatch.setattr(spec, 'tree', oracle)
+    monkeypatch.setattr(spec.Gate, 'want', lambda self: True)
+    monkeypatch.setattr(spec.Gate, 'pick', lambda self, conf, cap: (setattr(self, 'here', 1e9), min(cap, len(conf)))[1])
+    moves = []
+    mv0 = model.tree_move
+    monkeypatch.setattr(model, 'tree_move', lambda s, p0, m: (moves.append(len(m)), mv0(s, p0, m))[1])
+    e, toks, rows = _tree_run(dengines, TREE_SPECS)
+    _same(ref, (toks, rows))
+    assert sum(moves) >= 10 and max(moves) >= 3, moves  # (kept paths of several off-diagonal rows)
+    # warm == cold on the moved K / V: turn 2 restores turn 1's end-of-generation park (a GPU park)
+    warm = dengines('emu', tree=15)
+    n0 = len(moves)
+    r1 = rq(warm, turn1[0], keep=True, **turn1[1])
+    drun(warm, [r1], chunk=96)
+    assert r1.out == ref1[0][0] and sum(moves[n0:]) >= 3, (r1.out, ref1[0][0], moves[n0:])
+    p2 = list(turn1[0]) + r1.out + ids(20, 9)[1:]
+    sp2 = dict(temperature=0.0, max_tokens=8)
+    r2 = rq(warm, p2, **sp2)
+    drun(warm, [r2], chunk=96)
+    assert r2.cached > len(turn1[0]), r2.cached
+    cold = dengines('emu', spec=False)
+    r3 = rq(cold, p2, **sp2)
+    drun(cold, [r3], chunk=96)
+    assert r2.out == r3.out, (r2.out, r3.out)

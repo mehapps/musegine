@@ -30,6 +30,7 @@ import torch
 
 import kvpool
 import ref
+import spec
 from tests import kref
 
 LM, VT = 'model.language_model.', 'model.vision_tower.'
@@ -132,7 +133,9 @@ class Rows:
     media: (mask bool [n], feats fp32 [mask.sum(), H]) for media pads. logits: None | 'last' | 'all' | 'hidden' (the
     final residual rows instead). ids: a list or an int64 tensor (phase 4: a view of the engine's decode buffer).
     tap: fill .taps for this group even when forward(taps=False) (phase 3: only speculating sequences need them).
-    seq: anything with .pool, .tbl.t (page table) and .ring: a Seq, or a decode-buffer view of one (phase 4)."""
+    seq: anything with .pool, .tbl.t (page table) and .ring: a Seq, or a decode-buffer view of one (phase 4).
+    tree: (depth [n], ancestor mask [n]) of the rows (tree spec, CUDA decode block only; index.h tree_key): row r sits at
+    position pos0 + depth[r], its K / V at pos0 + r; None: rows at pos0, pos0 + 1, ..."""
     seq: object
     pos0: int
     ids: list
@@ -141,6 +144,7 @@ class Rows:
     out: object = None
     taps: object = None
     tap: bool = False
+    tree: tuple = None
 
 
 class Seq:
@@ -184,6 +188,26 @@ def _restore(ring, win, P):
         return kref.snapshot_restore(ring, win, P)
     import musegine_ext as me
     me.ops.ring_window_copy(ring, win.contiguous(), P, 1)
+
+
+def tree_move(seq, p0, moves):
+    """Tree spec, after acceptance: the kept rows' K / V from their storage positions to their path positions, moves
+    [(src offset, dst offset)] from p0 (src > dst, each dst below every later src, so one gather then one scatter per
+    tensor is safe): the sliding ring rows (every sliding layer) and the global page slots (every global layer)."""
+    if not moves:
+        return
+    src = torch.tensor([p0 + a for a, _ in moves])
+    dst = torch.tensor([p0 + b for _, b in moves])
+    ring = seq.ring
+    ring[(dst % ring.shape[0]).to(ring.device)] = ring[(src % ring.shape[0]).to(ring.device)]
+    pool, t = seq.pool, seq.tbl.t
+    dev = t.device
+    src, dst = src.to(dev), dst.to(dev)
+    ss = t[src // kvpool.PAGE] * kvpool.PAGE + src % kvpool.PAGE
+    ds = t[dst // kvpool.PAGE] * kvpool.PAGE + dst % kvpool.PAGE
+    for n in ('k', 'ks', 'v', 'vs'):
+        x = kvpool._u8(pool.t[n]).view(-1, *pool.t[n].shape[2:])
+        x[ds.to(x.device)] = x[ss.to(x.device)]
 
 
 class Model:
@@ -309,6 +333,11 @@ class Model:
             else:
                 kk, vv, kp = self._sliding_kv(g.seq, self.sliding[i], ps, k, v)
                 win = d.window
+            f8 = kref.attn_fp8_mode() if glob and not getattr(g, 'buffered', False) else 0  # (the CUDA eager rows)
+            if f8:
+                att[s] = kref.attn_prefill_fp8(q, ps, kk.to(BF), vv.to(BF), kp, gate=gate, G=G_GLOBAL,
+                                               qk8=f8 == 1).reshape(len(ps), -1)
+                continue
             att[s] = kref.attention(q, ps, kk, vv, kp, window=win, gate=gate).reshape(len(ps), -1)
         del acc
         self._writer(i, 'attn', x, kref.gemm_w4a16(att, *self._nv(p + 'self_attn.o_proj')),
@@ -424,10 +453,26 @@ ROWS_PLAIN, ROWS_SWIGLU = 0, 1
 ATTN_GLOBAL, ATTN_SLIDING, ATTN_VIT, ATTN_DRAFTER = 0, 1, 2, 3
 G_GLOBAL, G_SLIDING, G_VIT = 8, 1, 1      # splits per attention group: global 4,096 keys (window A perf: 16,384 left
 #                                           most decode CTAs idle below 1M), = csrc/index.h
-VE_F32, VE_RESID, VE_GELU_BF16 = 0, 1, 2
+VE_F32, VE_RESID, VE_GELU_BF16, VE_F32_DEC = 0, 1, 2, 3  # (DEC: few-row kernel, spec perf)
 VIT_PATCHES = 16384                         # ViT rows per pass (a max image; videos run in chunks of frame pairs, §4)
 BUCKETS_B = (1, 2, 3, 4, 6, 8)              # decode graph buckets (§3.1): requests x verify width
 BUCKETS_W = (1, 16, 32)
+# spec perf: rows per decode-attention CTA in W > 1 (verify) buckets. 1 (default): one CTA per row, i.e. a verify
+# row runs exactly as a W = 1 row (the coop / coop2 kernels, same key range: verify == single by construction), W
+# rows' CTAs run in parallel and share K / V through L2 (consecutive CTAs); 4: attn_kernel, one pass of 4 rows; 0:
+# one CTA of all W rows (before spec perf: W / 4 serial passes on nkv x J CTAs, 1.8x a W = 1 step at W = 16).
+VERIFY_CTA = int(os.environ.get('MG_VERIFY_CTA', 1))
+
+
+def verify_rows(W):
+    """Rows per decode-attention CTA in a bucket of width W (VERIFY_CTA; W = 1: one row)."""
+    if W <= 1:  # (W = 0: no decode block this step)
+        return 1
+    r = W if VERIFY_CTA <= 0 else min(VERIFY_CTA, W)
+    assert W % r == 0, (W, r)
+    return r
+
+
 J_SLIDING = 6                               # key groups a sliding decode CTA spans: 2047 + 31 keys over 512-key splits
 J_DENSE = 64                                # global key groups per row the decode partials hold at a full bucket
 #                                           (256k keys); a step with a longer row attends one request at a time
@@ -498,6 +543,27 @@ def load_attn_variants(path=ATTN_VARIANTS):
         return dict(COOP2_DEFAULT)
 
 
+def load_verify_mma_from(path=os.path.join(os.path.dirname(VARIANTS), 'verify_cost.json')):
+    """spec perf: the context (keys) from which a verify group's global decode attention runs on the 8-warp verify
+    kernel (attn_prefill_kernel<KS_PAGES, true>) instead of one coop CTA per row: MG_VERIFY_MMA_FROM, else
+    'mma_from' of data/verify_cost.json (tests/gpu_profile.py -k verify measures the crossover; null = never), else
+    32,768 [e]. Both give the same bits (the kernel matrix checks it), so this is speed only."""
+    if os.environ.get('MG_VERIFY_MMA_FROM'):
+        return int(os.environ['MG_VERIFY_MMA_FROM'])
+    try:
+        with open(path) as f:
+            v = json.load(f)['mma_from']
+        return COOP2_NEVER if v is None else int(v)
+    except (OSError, ValueError, KeyError, TypeError):
+        return 1 << 15
+
+
+def attn_sel(c2, W, vfrom):
+    """attention's coop2_from argument: the coop / coop2 crossover c2, plus (bits 32+) the verify-kernel context
+    vfrom for the per-row CTAs of W = 16 / 32 buckets (csrc/ops_attn.cu)."""
+    return c2 | (vfrom << 32) if W % 8 == 0 and verify_rows(W) == 1 else c2
+
+
 def coop2_from(table, B):
     """The crossover of the largest measured B <= B (the smallest measured one below it)."""
     return table[max((b for b in table if b <= B), default=min(table))]
@@ -556,15 +622,19 @@ class Cuda:
     step with no taps / media replays the bucket's graph; everything it reads comes from the fixed meta buffer, filled
     on the host (pinned) and copied in one H2D before the replay."""
 
-    META = ('ids', 'pos', 'rsr', 'rst', 'flg', 'rcta')   # int32 rows: token, position, ring slot, table row, flags,
-    E = 4                                                # (decode rows) CTA; eager page-table rows
+    META = ('ids', 'pos', 'rsr', 'rst', 'flg', 'rcta', 'tmk')  # int32 rows: token, position, ring slot, table row,
+    E = 4                                    # flags, (decode rows) CTA, tree ancestor mask; eager page-table rows
 
     def __init__(self, m, dev, ops):
         self.m, self.d, self.dev, self.ops = m, m.d, dev, ops
         self.gpu = dev.type == 'cuda'
         self.table = dispatch_table(ops)
         self.variants = load_variants()
+        self.vmma = load_verify_mma_from()  # spec perf: verify groups' global attention on the 8-warp kernel from here
         self.c2 = load_attn_variants()  # perf round 3: coop2_from per B (a per-bucket constant: graph-safe)
+        # tree spec: the tree's nodes (spec.TREE, MG_TREE=0 off); verify rows of a draft tree attend through per-row
+        # ancestor masks, which the coop / coop2 kernels apply (one CTA per decode row)
+        self.tree = spec.TREE if VERIFY_CTA == 1 and os.environ.get('MG_ATTN_COOP', '3') != '0' else 0
         self.cc = os.environ.get('MG_GEMM_CC', '0') == '1'   # CUDA-core W4A4 at T <= 4 (not bit-equal to the MMA
         self.use_graphs = os.environ.get('MG_GRAPHS', '1') != '0'  # path: batched == alone needs it off)
         # perf round 2: eager (direct-mode) attention CTAs of 8 rows on the 8-warp kernel, row states in the dead
@@ -575,10 +645,21 @@ class Cuda:
         self.dr = self.dtaps = None    # (the DFlash-2 drafter, when attached: load_drafter / attach_drafter)
         self.dgraphs, self.egraphs = {}, {}
         self.dreplays = self.deager = self.ereplays = 0
+        self.prof = None  # spec perf: [(tag, CUDA event | perf_counter)] of a step (engine MG_SPEC_STATS), else None
         self.attached = False
         t0 = time.time()
         self._load()
         self.load_s = time.time() - t0
+
+    def mark(self, tag):
+        """Spec perf stats: a timing point on the compute stream (CUDA event; perf_counter on the CPU paths)."""
+        if self.prof is not None:
+            if self.gpu:
+                e = torch.cuda.Event(enable_timing=True)
+                e.record()
+            else:
+                e = time.perf_counter()
+            self.prof.append((tag, e))
 
     # ---------------------------------------------------------------------------------------------- weights
     def _put(self, t):
@@ -651,15 +732,17 @@ class Cuda:
                        dc=z(T, F // 2, dt=U8), ds=z(T, F // 16, dt=U8), dg=z(T), ks=z(T, d.nkv, d.hd, dt=BF),
                        vs=z(T, d.nkv, d.hd, dt=BF),
                        po=z(self.pcap * d.nh * d.hd), pm=z(self.pcap * d.nh * 2))
-        self.cta1 = {w: torch.tensor([[0, w, 0, w]], dtype=torch.int32, device=dev)
-                     for w in BUCKETS_W if w <= W}  # one request's decode CTA (the per-request path)
-        self.rc0 = z(W, dt=torch.int32)
+        self.cta1 = {w: torch.tensor([[r, r + verify_rows(w), 0, w] for r in range(0, w, verify_rows(w))],
+                                     dtype=torch.int32, device=dev)
+                     for w in BUCKETS_W if w <= W}  # one request's decode CTAs (the per-request path)
+        self.rc0 = {w: torch.arange(w, dtype=torch.int32, device=dev) // verify_rows(w) for w in self.cta1}
         # page tables: [0, slots) decode buffer rows, slots = trash (zeros: page 0), then E eager rows
         self.tbl32 = z(slots + 1 + self.E, pool.n, dt=torch.int32)
         self.pages = tuple(kvpool._u8(pool.t[n]).view(-1, kvpool.G, kvpool.NKV, pool.t[n].shape[-1])
                            for n in ('k', 'ks', 'v', 'vs'))
         self.ncp = T // 4 + 8 + self.E                     # eager CTAs (4 or 8 rows each: self.prow)
-        n = len(self.META) * T + 4 * (self.ncp + self.bmax)
+        self.ndec = self.bmax * max(w for w in BUCKETS_W if w <= W)  # decode CTAs (<= one per row)
+        n = len(self.META) * T + 4 * (self.ncp + self.ndec)
         self.h_meta = torch.zeros(n, dtype=torch.int32, pin_memory=self.gpu)
         self.d_meta = torch.zeros(n, dtype=torch.int32, device=dev)
         self.hm, self.dm = self._views(self.h_meta.numpy()), self._views(self.d_meta)
@@ -672,7 +755,7 @@ class Cuda:
         v = {n: a[i * T:(i + 1) * T] for i, n in enumerate(self.META)}
         o = k * T
         v['cta_pre'] = a[o:o + 4 * self.ncp].reshape(self.ncp, 4)
-        v['cta_dec'] = a[o + 4 * self.ncp:o + 4 * (self.ncp + self.bmax)].reshape(self.bmax, 4)
+        v['cta_dec'] = a[o + 4 * self.ncp:o + 4 * (self.ncp + self.ndec)].reshape(self.ndec, 4)
         return v
 
     def bytes(self):
@@ -750,10 +833,23 @@ class Cuda:
                 hm['rst'][off + j * W:off + j * W + n] = j
                 hm['flg'][s] = 0
                 hm['flg'][off + j * W:off + j * W + n] = 1
+                hm['tmk'][s] = 0
+                if g.tree is not None:  # tree spec: position pos0 + depth, K / V at pos0 + row (flags bits 8-13)
+                    dep, msk = g.tree
+                    r = np.arange(n)
+                    hm['pos'][off + j * W:off + j * W + n] = p0 + np.asarray(dep)
+                    hm['flg'][off + j * W:off + j * W + n] = 1 | ((r - np.asarray(dep)) << 8)
+                    hm['tmk'][off + j * W:off + j * W + n] = np.asarray(msk, dtype=np.uint32).view(np.int32)
             else:
                 hm['ids'][s], hm['pos'][s], hm['rsr'][s], hm['rst'][s], hm['flg'][s] = 0, 0, self.trash, self.trash, 0
-            hm['rcta'][s] = j
-            hm['cta_dec'][j] = (j * W, (j + 1) * W, j * W, (j + 1) * W)
+                hm['tmk'][s] = 0
+            rr = verify_rows(W)
+            if rr == 1 and j < len(dg):  # padding rows own their CTAs: position 0 = one key, not a full row's work
+                hm['pos'][off + j * W + n:off + (j + 1) * W] = 0
+            k0 = j * (W // rr)
+            hm['rcta'][s] = k0 + np.arange(W) // rr
+            hm['cta_dec'][k0:k0 + W // rr] = [(j * W + r, j * W + r + rr, j * W, (j + 1) * W)
+                                              for r in range(0, W, rr)]
         self.d_meta.copy_(self.h_meta, non_blocking=True)
         if self.meta_ev is not None:
             self.meta_ev.record()
@@ -785,12 +881,14 @@ class Cuda:
                        media=[(rows[id(g)][0], g.media) for g in eg if g.media is not None])
         self.last, self.last_T = (B, W, off), T
         g_ = self.graphs.get((B, W)) if not eg and ext is None and not split else None
+        self.mark('v0')
         if g_ is not None:
             g_.replay()
             self.replays += 1
         else:
             self._run(T, off, B, W, nctap, ext, split)
             self.eager += 1
+        self.mark('v1')
         if not own:  # taps = views of the tap buffer rows (the drafter's extend reads them in place)
             wt = {id(g) for g in want_taps}
             for g, (o, _) in zip(eg, spans):
@@ -821,12 +919,15 @@ class Cuda:
         split: the decode block's global attention runs one request at a time with all jg key groups (eager)."""
         o, d, ws = self.ops, self.d, self.ws
         ids, pos, rsr, rst, flg = (self.dm[k][:T] for k in ('ids', 'pos', 'rsr', 'rst', 'flg'))
+        # (decode block rows only: tmk[s]; W = 1 buckets never hold a tree, so their attention keeps the plain kernels)
+        tmk = self.dm['tmk'][:T] if self.tree and W > 1 else None
         x, h, acc, q, gate, att, y = (ws[k][:T] for k in ('x', 'h', 'acc', 'q', 'gate', 'att', 'y'))
         a, as_, gs, mm, amax, dc, ds, dgs = (ws[k][:T] for k in ('a', 'as_', 'gs', 'm', 'amax', 'dc', 'ds', 'dg'))
         ks, vs = ws['ks'][:T], ws['vs'][:T]
         BW = B * W
         s = slice(off, T)
-        cta_p, cta_d, rc = self.dm['cta_pre'][:nctap], self.dm['cta_dec'][:B], self.dm['rcta'][off:T]
+        cta_p, cta_d, rc = self.dm['cta_pre'][:nctap], self.dm['cta_dec'][:B * (W // verify_rows(W))], \
+            self.dm['rcta'][off:T]
         J = self.jg if split else self.jb.get((B, W), self.jg)
         R_ = W if split else BW  # rows per global decode attention call
         po_g = ws['po'][:R_ * d.nh * J * d.hd].view(R_, d.nh, J, d.hd)
@@ -857,12 +958,16 @@ class Cuda:
                 if B and not split:
                     o.attention(q[s], gate[s], att[s], pos[s], rst[s], cta_d, d.nkv, self.scale, 0, G_GLOBAL,
                                 ATTN_GLOBAL, pk, pks, pv, pvs, tbl, gi, None, 0, None, None, None, None, None, po_g,
-                                pm_g, rc, None, coop2_from(self.c2, B))
+                                pm_g, rc, None,
+                                attn_sel(coop2_from(self.c2, B * (W // verify_rows(W))), W, self.vmma),
+                                tmk[s] if tmk is not None else None)
                 for j in range(B if split else 0):  # (rows are independent: same bits as the batched call)
                     r = slice(off + j * W, off + (j + 1) * W)
                     o.attention(q[r], gate[r], att[r], pos[r], rst[r], self.cta1[W], d.nkv, self.scale, 0, G_GLOBAL,
                                 ATTN_GLOBAL, pk, pks, pv, pvs, tbl, gi, None, 0, None, None, None, None, None, po_g,
-                                pm_g, self.rc0[:W], None, coop2_from(self.c2, 1))
+                                pm_g, self.rc0[W], None,
+                                attn_sel(coop2_from(self.c2, W // verify_rows(W)), W, self.vmma),
+                                tmk[r] if tmk is not None else None)
             else:
                 li = self.m.sliding[i]
                 o.qkvg_post(acc, d.nh, d.nkv, d.qk_scale, d.eps, self.inv, pos, rsr, flg, q, gate, rings, li, None,
@@ -875,7 +980,7 @@ class Cuda:
                 if B:
                     o.attention(q[s], gate[s], att[s], pos[s], rsr[s], cta_d, d.nkv, self.scale, d.window,
                                 G_SLIDING, ATTN_SLIDING, None, None, None, None, None, 0, rings, li, None, None,
-                                None, None, None, po_s, pm_s, rc, None, 0)
+                                None, None, None, po_s, pm_s, rc, None, 0, tmk[s] if tmk is not None else None)
                 if off:  # after the chunk's attention (its rows may still read the ring slots they land on)
                     o.scratch_to_ring(ks[:off], vs[:off], pos[:off], rsr[:off], flg[:off], rings, li)
             o.gemm_w4a16(Li['o'][0], Li['o'][1], att, Li['o'][2], 0.0, EPI_PLAIN, None, y, self._var('o', T))
@@ -1077,7 +1182,8 @@ class Cuda:
                         rows=z(n15, H, dt=BF), u=z(n15 * 16), cand=z(n15 * 16, dt=torch.int64),
                         g=z(n15, self.dP.shape[0]), pred=z(n15 * 16, dt=torch.int64), S=z(n15 * 256),
                         po=z(n17, nq, J_SLIDING, hd), pm=z(n17, nq, J_SLIDING, 2),
-                        ids_out=z(A, 15, dt=torch.int64), conf_out=z(A, 15), jj=torch.arange(15, device=dev))
+                        ids_out=z(A, 15, dt=torch.int64), conf_out=z(A, 15), jj=torch.arange(15, device=dev),
+                        Z=z(n15 * 256))
         self.dkv = z(self.tmax, 2 * nkv * hd)
         self.dscr = z(max(self.tmax, n16) * self.dmax_part) if self.dmax_part else None
         # meta: int32 rows (ids, block positions, attention positions / ring slots / CTA of row, CTAs), int64 (x0,
@@ -1096,7 +1202,7 @@ class Cuda:
             return v
         self.dhv, self.ddv = views(self.dmi[0].numpy()), views(self.dmi[1])
         self.hread = (torch.zeros(A, 15, dtype=torch.int64, pin_memory=pin), torch.zeros(A, 15, pin_memory=pin),
-                      torch.zeros(n15 * 16, dtype=torch.int64, pin_memory=pin))
+                      torch.zeros(n15 * 16, dtype=torch.int64, pin_memory=pin), torch.zeros(n15 * 256, pin_memory=pin))
         self.dev_ev = torch.cuda.Event() if self.gpu else None   # (the last drafter meta H2D: staging reuse waits)
         self.ext_ev = torch.cuda.Event() if self.gpu else None
 
@@ -1122,6 +1228,10 @@ class Cuda:
         es = self.dme[0].numpy()
         es[:T] = self.slots
         for s, _, r0, n in items:
+            if isinstance(n, list):  # tree spec: the kept rows (offsets from r0)
+                assert r0 + max(n) < T, (r0, n, T)
+                es[[r0 + k for k in n]] = self.dring_slot(s.dring)
+                continue
             assert r0 + n <= T and n <= R, (r0, n, T)
             es[r0:r0 + n] = self.dring_slot(s.dring)
         self.dme[1].copy_(self.dme[0], non_blocking=True)
@@ -1129,16 +1239,19 @@ class Cuda:
             self.ext_ev.record()
 
     def drafter_extend(self, items):
-        """items [(seq, pos0, first tap row, n)] of the last forward (positions = its rows' pos meta)."""
+        """items [(seq, pos0, first tap row, n | kept row offsets)] of the last forward (positions = its rows' pos
+        meta)."""
         T = self.last_T
         self._efill(items, T)
         B, W, off = self.last
         g = self.egraphs.get((B, W)) if off == 0 and B else None
+        self.mark('e0')
         if g is not None:
             g.replay()
             self.ereplays += 1
         else:
             self._extend_run(T)
+        self.mark('e1')
 
     def _extend_run(self, T):
         """RingDrafter.extend over rows [0, T) (graph-capturable for T = B W)."""
@@ -1191,6 +1304,7 @@ class Cuda:
         A = next(b for b in self.buckets if b >= len(items))
         self._dfill(items, A)
         g = self.dgraphs.get(A)
+        self.mark('d0')
         if g is not None:
             g.replay()
             self.dreplays += 1
@@ -1199,16 +1313,19 @@ class Cuda:
             self.deager += 1
         if g is None or not self.gpu:  # (the walk is torch ops: inside the CUDA graph, eager when emulated)
             self._walk_run(A)
-        hi, hc, hcand = self.hread
+        self.mark('d1')
+        hi, hc, hcand, hz = self.hread
         dw, n = self.dws, 15 * 16 * A
         hi[:A].copy_(dw['ids_out'][:A], non_blocking=True)
         hc[:A].copy_(dw['conf_out'][:A], non_blocking=True)
         hcand[:n].copy_(dw['cand'][:n], non_blocking=True)
+        if self.tree:  # tree spec: the walk's lattice scores (spec.tree)
+            hz[:n * 16].copy_(dw['Z'][:n * 16], non_blocking=True)
         if self.gpu:
             torch.cuda.current_stream(self.dev).synchronize()
-        cv = hcand[:n].view(A, 15, 16)
-        return [dflash2.Draft(hi[j, :k].tolist(), cv[j, :k].clone(), None, hc[j, :k].tolist())
-                for j in range(len(items))]
+        cv, zv = hcand[:n].view(A, 15, 16), hz[:n * 16].view(A, 15, 16, 16)
+        return [dflash2.Draft(hi[j, :k].tolist(), cv[j, :k].clone(), None, hc[j, :k].tolist(),
+                              zv[j, :k].clone() if self.tree else None) for j in range(len(items))]
 
     def _draft_run(self, A):
         """RingDrafter.draft's ops for a bucket of A requests up to the codebook scores (graph-capturable)."""
@@ -1227,7 +1344,7 @@ class Cuda:
             (self._add if i else self._copy)(res, X)       # drafter_residual_norm: res' = X + res (X itself first)
             o.prenorm(res, L['n1'], eps, 1, h, None, None, None)
             self._copy(hf, h)
-            o.vit_gemm(h, L['ap'], None, 1.0, VE_F32, coef, None)
+            o.vit_gemm(h, L['ap'], None, 1.0, VE_F32_DEC, coef, None)
             o.drafter_conv(hf, cf[:, 0], L['ab'][0], a)
             self._copy(abf, a)
             self._gemm(L['qkv'], abf, qkv)
@@ -1247,7 +1364,7 @@ class Cuda:
             self._add(res, a)
             o.prenorm(res, L['n2'], eps, 1, h, None, None, None)
             self._copy(hf, h)
-            o.vit_gemm(h, L['mp'], None, 1.0, VE_F32, coef, None)
+            o.vit_gemm(h, L['mp'], None, 1.0, VE_F32_DEC, coef, None)
             o.drafter_conv(hf, cf[:, 0], L['mb'][0], a)
             self._copy(abf, a)
             self._gemm(L['gu'], abf, gu)
@@ -1262,7 +1379,7 @@ class Cuda:
         o.gemm_w4a16(self.lm[0], self.lm[1], rows, self.lm_raw, 0.0, EPI_PLAIN, None, lg, self._var('lm_head', n15))
         o.topk_rows(lg, 16, u, cand)
         g, pred = dw['g'][:n15], dw['pred'][:n15 * 16]
-        o.vit_gemm(rows, self.dP, None, 1.0, VE_F32, g, None)
+        o.vit_gemm(rows, self.dP, None, 1.0, VE_F32_DEC, g, None)
         self._copy(pred.view(A, 15, 16)[:, 0], self.dml[1][0, :A].view(A, 1))
         self._copy(pred.view(A, 15, 16)[:, 1:], cand.view(A, 15, 16)[:, :-1])
         o.codebook_scores(u.view(n15, 16), g, self.dpcb, self.dscb, pred, cand, dw["S"][:n15 * 256])
@@ -1281,6 +1398,9 @@ class Cuda:
         hot, tt = (t > 0)[:, None], t[:, None]
         prev = torch.zeros(A, 1, 1, dtype=torch.long, device=S.device)
         ids, conf = dw['ids_out'][:A], dw['conf_out'][:A]
+        if self.tree:  # tree spec: z = the walk's rows for every predecessor (same elementwise ops as `row` below)
+            dw['Z'][:A * 15 * 256].view(A, 15, 16, 16).copy_(
+                torch.where(hot[:, :, None, None], S / tt[:, :, None, None] - nz[:, :, None, :], S))
         for j in range(15):
             row = S[:, j].gather(1, prev.expand(A, 1, 16))[:, 0]
             conf[:, j] = row.softmax(-1).amax(-1)

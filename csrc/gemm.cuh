@@ -28,6 +28,7 @@ struct GemmArgs {
   float ws2;           // or c (EPI_SOFTCAP)
   float softcap;
   int pre;             // decode: k-steps past the register prefetch to pull into L2 before the PDL wait
+  int tmaj;            // prefill: grid.x = token tiles, grid.y = row blocks (prefill perf; 0: the old order)
 };
 
 // perf round 1: before its PDL wait a decode GEMM asks L2 for the next `pre` k-steps of each of its row tiles (one
@@ -55,7 +56,7 @@ __device__ __forceinline__ float silu_f(float g) { return __fdiv_rn(g, __fadd_rn
 // acc in the m16n8 C layout: [r][j][0..3] = (row 16 rt + g, token 8 j + 2 t), (.., + 1), (row + 8, ..), (row + 8, +1)
 template <int EPI, bool W4A4, int RT, int NT>
 __device__ __forceinline__ void epilogue(const GemmArgs& p, float (&acc)[RT][NT][4], int64_t rt0, int tok0,
-                                         float* red_smem, int warp, int nwarps) {
+                                         float* red_smem, int warp, int nwarps, int part) {
   const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   auto alpha_of = [&](int tok) -> float {
     if constexpr (W4A4) return tok < p.T ? __fdiv_rn(p.ws2, p.gs[tok]) : 0.f;
@@ -102,7 +103,7 @@ __device__ __forceinline__ void epilogue(const GemmArgs& p, float (&acc)[RT][NT]
       float v = 0.f;
       for (int w = 0; w < nwarps; ++w) v = fmaxf(v, red_smem[w * (NT * 8) + i]);
       int tok = tok0 + i;
-      if (tok < p.T) p.amax[int64_t(tok) * (half / PART) + blockIdx.x] = v;
+      if (tok < p.T) p.amax[int64_t(tok) * (half / PART) + part] = v;
     }
   } else {
     float* out = reinterpret_cast<float*>(p.out);
@@ -193,18 +194,13 @@ __global__ void __launch_bounds__(WARPS * 32, 1) w4a4_decode(GemmArgs p) {
     }
   }
   pdl_launch();
-  epilogue<EPI, true, RT, NT>(p, acc, rt0, 0, red, warp, WARPS);
+  epilogue<EPI, true, RT, NT>(p, acc, rt0, 0, red, warp, WARPS, blockIdx.x);
 }
 
 // --------------------------------------------------------------- #1 decode W4A4, CUDA-core dequant (T <= 4)
-// Same repacked weights; e2m1 -> f16 with the hardware cvt, 8 products summed exactly in f16 (|sum| <= 288 in
-// quarter units fits 11 bits), then one fp32 FMA per 8 products with the exact e4m3 x e4m3 scale product.
-__device__ __forceinline__ void e2m1x8_to_f16x8(uint32_t w, uint32_t h[4]) {
-  asm("{\n .reg .b8 b0, b1, b2, b3;\n mov.b32 {b0, b1, b2, b3}, %4;\n"
-      " cvt.rn.f16x2.e2m1x2 %0, b0;\n cvt.rn.f16x2.e2m1x2 %1, b1;\n"
-      " cvt.rn.f16x2.e2m1x2 %2, b2;\n cvt.rn.f16x2.e2m1x2 %3, b3;\n}"
-      : "=r"(h[0]), "=r"(h[1]), "=r"(h[2]), "=r"(h[3]) : "r"(w));
-}
+// Same repacked weights; e2m1 -> f16 with the hardware cvt (common.cuh e2m1x8_to_f16x8), 8 products summed exactly
+// in f16 (|sum| <= 288 in quarter units fits 11 bits), then one fp32 FMA per 8 products with the exact e4m3 x e4m3
+// scale product.
 __device__ __forceinline__ float dot8_f16(const uint32_t w[4], const uint32_t x[4]) {
   __half2 acc = __float2half2_rn(0.f);
 #pragma unroll
@@ -273,7 +269,7 @@ __global__ void __launch_bounds__(WARPS * 32, 1) w4a4_decode_cc(GemmArgs p) {
       acc[0][0][2 * h + e] = v;
     }
   pdl_launch();
-  epilogue<EPI, true, RT, NT>(p, acc, rt0, 0, red, warp, WARPS);
+  epilogue<EPI, true, RT, NT>(p, acc, rt0, 0, red, warp, WARPS, blockIdx.x);
 }
 
 // ---------------------------------------------------------------------------- #2 decode W4A16, bf16 mma.sync
@@ -354,22 +350,27 @@ __global__ void __launch_bounds__(WARPS * 32, 1) w4a16_decode(GemmArgs p) {
     }
   }
   pdl_launch();
-  epilogue<EPI, false, RT, NT>(p, acc, rt0, 0, nullptr, warp, WARPS);
+  epilogue<EPI, false, RT, NT>(p, acc, rt0, 0, nullptr, warp, WARPS, blockIdx.x);
 }
 
 // ------------------------------------------------------------------------------- #6 prefill W4A4 (smem staged)
 // CTA = 16 rows x RT x WARPS weight rows by 64 tokens (8 n-tiles), STAGES-deep cp.async pipeline over 64-k steps.
 // Activation rows are staged with a 48-byte stride (bank-conflict-free fragment reads).
-template <int RT, int WARPS, int EPI, int STAGES>
-__global__ void __launch_bounds__(WARPS * 32, 1) w4a4_prefill(GemmArgs p) {
+// prefill perf: p.tmaj puts the token tiles on grid.x, so the ~170-340 resident CTAs are a few row blocks x every
+// token tile and each weight tile comes from DRAM once (the old row-major order streamed all of gate|up's 150 MB,
+// > the 96 MB L2, once per 64-token tile: 4.8 GB a layer, DRAM-bound). MINB = 2: two CTAs per SM (<= 128 regs).
+// Scheduling only: every element's MMA chain is unchanged (same bits).
+template <int RT, int WARPS, int EPI, int STAGES, int MINB = 1>
+__global__ void __launch_bounds__(WARPS * 32, MINB) w4a4_prefill(GemmArgs p) {
   constexpr int NT = 8, TOK = 64, TILES = RT * WARPS;
   constexpr int A_BYTES = TILES * 512, AS_BYTES = TILES * 64, B_BYTES = TOK * 48, BS_BYTES = TOK * 4;
   constexpr int STAGE = A_BYTES + AS_BYTES + B_BYTES + BS_BYTES;
   extern __shared__ __align__(16) uint8_t smem[];
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
   const int KS = p.K / 64;
-  const int64_t cta_rt = int64_t(blockIdx.x) * TILES;
-  const int tok0 = blockIdx.y * TOK;
+  const int rblk = p.tmaj ? blockIdx.y : blockIdx.x;
+  const int64_t cta_rt = int64_t(rblk) * TILES;
+  const int tok0 = (p.tmaj ? blockIdx.x : blockIdx.y) * TOK;
   const uint8_t* act = reinterpret_cast<const uint8_t*>(p.a);
   auto load = [&](int s, int st) {
     uint8_t* base = smem + st * STAGE;
@@ -428,7 +429,7 @@ __global__ void __launch_bounds__(WARPS * 32, 1) w4a4_prefill(GemmArgs p) {
   cp_async_wait<0>();
   __syncthreads();
   pdl_launch();
-  epilogue<EPI, true, RT, NT>(p, acc, cta_rt + warp * RT, tok0, reinterpret_cast<float*>(smem), warp, WARPS);
+  epilogue<EPI, true, RT, NT>(p, acc, cta_rt + warp * RT, tok0, reinterpret_cast<float*>(smem), warp, WARPS, rblk);
 }
 
 // ------------------------------------------------------------------------------ #7 prefill W4A16 (smem staged)
@@ -442,8 +443,9 @@ __global__ void __launch_bounds__(WARPS * 32, 1) w4a16_prefill(GemmArgs p) {
   extern __shared__ __align__(16) uint8_t smem[];
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
   const int KS = p.K / 64;
-  const int64_t cta_rt = int64_t(blockIdx.x) * TILES;
-  const int tok0 = blockIdx.y * TOK;
+  const int rblk = p.tmaj ? blockIdx.y : blockIdx.x;  // prefill perf: as w4a4_prefill
+  const int64_t cta_rt = int64_t(rblk) * TILES;
+  const int tok0 = (p.tmaj ? blockIdx.x : blockIdx.y) * TOK;
   const uint8_t* x = reinterpret_cast<const uint8_t*>(p.a);
   auto load = [&](int s, int st) {
     uint8_t* base = smem + st * STAGE;
@@ -498,7 +500,7 @@ __global__ void __launch_bounds__(WARPS * 32, 1) w4a16_prefill(GemmArgs p) {
   cp_async_wait<0>();
   __syncthreads();
   pdl_launch();
-  epilogue<EPI, false, RT, NT>(p, acc, cta_rt + warp * RT, tok0, nullptr, warp, WARPS);
+  epilogue<EPI, false, RT, NT>(p, acc, cta_rt + warp * RT, tok0, nullptr, warp, WARPS, rblk);
 }
 
 // ------------------------------------------------------------------------------------------------- repack

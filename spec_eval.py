@@ -9,6 +9,11 @@
     python spec_eval.py check [names]      teacher-forced ref.forward over greedy outputs: == the argmax chain?
     python spec_eval.py ring [names]       phase 3: the engine's drafter (dflash2.RingDrafter, kref #11 arithmetic)
                                            teacher-forced on the recorded greedy runs, vs the fp32 drafter's replay
+    python spec_eval.py lattice            the selector lattice (cand, S) at every anchor of every run (greedy and T=1),
+                                           teacher-forced -> lattice.pt (one drafter pass per chunk of anchors)
+    python spec_eval.py trees              tree speculation (ARCHITECTURE §8 "tree spec") from lattice.pt: tokens per
+                                           round of linear vs best-first trees of 16 / 32 rows (+ prompt-lookup chains)
+                                           and the expected B=1 tok/s from data/verify_cost.json and window spec #3
 
 Target is ref.py's layer math with a KV cache (run_layer_cached mirrors ref.run_layer; tests check it equals
 ref.forward), so verify rows and their taps come out of the same fp32 reference. Files go to $MG_SPEC_DIR
@@ -521,6 +526,154 @@ def ring(names=None, chunk=48):
               + " ".join(f"{tau(kr, w):.2f}" for w in (4, 8, 16)) + f" | draft tokens equal {agree:.1%}", flush=True)
 
 
+# ------------------------------------------------------------------------------------------------------------- trees
+def _turn(j):
+    out = j["ids"][j["P"]:]
+    return j["ids"][:j["P"] + next((i + 1 for i, t in enumerate(out) if t in EOS), len(out))]
+
+
+@torch.no_grad()
+def lattice_cmd(chunk=64):
+    """Teacher-forced lattice at every anchor p in [P, L - 2] of every run (the drafter's context = recorded rows < p,
+    anchor ids[p]): cand [A, 15, 16] int32, S [A, 15, 16, 16] fp32 -> $MG_SPEC_DIR/lattice.pt {(name, T): dict}."""
+    torch.set_num_threads(int(os.environ.get("MG_THREADS", 3)))
+    jobs = torch.load(os.path.join(OUT, "gen.pt"), weights_only=False)
+    path = os.path.join(OUT, "lattice.pt")
+    lat = torch.load(path, weights_only=False) if os.path.exists(path) else {}
+    dr = dflash2.Drafter(target=ref.Checkpoint.from_dir(dflash2.TARGET))
+    for j in jobs:
+        key = (j["name"], j["T"])
+        if key in lat:
+            continue
+        ids, P, c = _turn(j), j["P"], j["c"]
+        anchors = list(range(P, len(ids) - 1))
+        cs, Ss = [], []
+        for a0 in range(0, len(anchors), chunk):
+            pos = torch.tensor(anchors[a0:a0 + chunk])
+            x0 = [ids[p] for p in pos]
+            h = dr.hidden([(c[:int(pos[-1])], 0, pos, x0)])[0]
+            cand, S = dr.lattice(h[:, 1:], x0)
+            cs.append(cand.int())
+            Ss.append(S.float())
+            print(time.strftime("%H:%M:%S"), key, f"anchors {a0 + len(pos)}/{len(anchors)}", flush=True)
+        lat[key] = dict(anchors=anchors, cand=torch.cat(cs), S=torch.cat(Ss))
+        torch.save(lat, path)
+
+
+def _round_ms(W, ctx=512):
+    """Window spec #3 B=1 round (code T=0): drafter 2.67 + verify + sampler 0.25 + extend 0.35 + host 0.85 ms; verify
+    = the 11.18 ms short-context W=16 step scaled by data/verify_cost.json's ratios (W, context; the plain step grows
+    ~10.6 -> 11.8 ms by 128k, window P3, ignored)."""
+    v16 = 11.18
+    return 2.67 + v16 * spec.verify_cost(15 if W <= 16 else 31, ctx) / spec.verify_cost(15) + 0.25 + 0.35 + 0.85
+
+
+def trees_cmd():
+    """Tokens per round, teacher-forced at every anchor (greedy runs: the target's argmax chain; T=1 runs: the sampled
+    text with noise-free trees, a lower bound for trees built on the target's own noise), per category, for: linear
+    15 drafts (the gate's usual pick), best-first trees of n rows, and trees with a prompt-lookup chain merged in."""
+    lat = torch.load(os.path.join(OUT, "lattice.pt"), weights_only=False)
+    jobs = {(j["name"], j["T"]): j for j in torch.load(os.path.join(OUT, "gen.pt"), weights_only=False)}
+    shapes = [("linear 15", 16, None, 0, 1), ("linear 31 (copy only)", 32, None, 0, 1), ("tree 16", 16, 15, 0, 1),
+              ("tree 16 a=0.5", 16, 15, 0, 0.5), ("tree 16 a=2", 16, 15, 0, 2), ("tree 16 + copy 8", 16, 15, 8, 1),
+              ("tree 32", 32, 31, 0, 1), ("tree 32 a=0.5", 32, 31, 0, 0.5), ("tree 32 + copy 16", 32, 31, 16, 1),
+              ("tree 24", 32, 23, 0, 1), ("top-16 bound", 16, -1, 0, 1)]
+    res, res_by = {}, {}
+    for key, L in lat.items():
+        j = jobs[key]
+        ids = _turn(j)
+        look = spec.Lookup(ids[:j["P"]])
+        for i, p in enumerate(L["anchors"]):
+            look.extend([ids[p]])  # (anchors are consecutive from P: the lookup sees prompt + text up to p)
+            truth = ids[p + 1:]
+            cand, S = L["cand"][i], L["S"][i]
+            jm, nm = look.match()
+            span = look.span(jm, 31) if jm is not None else []
+            ref_lin = Drafter_walk(cand, S)
+            for name, W, n, ccap, al in shapes:
+                if n == -1:  # every row's top-16 holds the target's token: the most any lattice tree can keep
+                    k = 0
+                    while k < len(cand) and k < len(truth) and truth[k] in cand[k].tolist():
+                        k += 1
+                elif n is None:  # linear: the greedy walk (or, at W 32, a longer copy when it beats it)
+                    d = ref_lin[:15]
+                    k = kept_list(truth, d)
+                    if W == 32 and span:
+                        k = max(k, kept_list(truth, span[:31]))
+                else:
+                    t_ids, par, dep = spec.tree(cand, S * al, n, chain=span[:ccap])
+                    k = len(spec.tree_accept(par, t_ids, lambda node: truth[0] if node < 0 else
+                                             (truth[dep[node] + 1] if dep[node] + 1 < len(truth) else -1)))
+                res.setdefault((j["cat"], j["T"], name), []).append(1 + k)
+                res_by.setdefault((key, name), []).append(1 + k)
+    cats = ["code", "prose", "tools", "reasoning"]
+    live = {"code": (178, 2.7), "prose": (148, 1.9), "tools": (354, 4.6), "reasoning": (401, 5.0)}
+    # the recorded runs are short and echo their prompts (ARCHITECTURE §8 caveats): live rounds keep fewer drafts.
+    # Tilt the anchors (weight exp(-b x linear tokens)) until linear 15 averages the live tokens per round, then read
+    # every shape under the same weights: B=1 tok/s = tok/round / round ms at short context, 32k and 128k
+    print("tilted to the live linear tokens per round (greedy runs): tok/round, then B=1 tok/s at short / 32k / 128k")
+    for c in cats:
+        keys = [k for k in lat if k[1] == 0.0 and jobs[k]["cat"] == c]
+        lin = [x for k in keys for x in res_by[(k, "linear 15")]]
+        if not lin:
+            continue
+        lo, hi = 0.0, 5.0
+        for _ in range(60):
+            b = (lo + hi) / 2
+            w = [math.exp(-b * x) for x in lin]
+            m = sum(a * x for a, x in zip(w, lin)) / sum(w)
+            lo, hi = (b, hi) if m > live[c][1] else (lo, b)
+        line = []
+        for name, W, n_, _, _ in shapes:
+            if name not in ("linear 15", "tree 16", "tree 24", "tree 32", "top-16 bound"):
+                continue
+            v = [x for k in keys for x in res_by[(k, name)]]
+            tau = sum(a * x for a, x in zip(w, v)) / sum(w)
+            tps = [tau * 1000 / _round_ms(W, ctx) for ctx in (512, 32768, 131072)]
+            line.append(f"{name} {tau:.2f} ({' / '.join(f'{t:.0f}' for t in tps)})")
+        print(f"  {c:9s} " + " | ".join(line))
+    print("extra tokens per round over linear 15, by the linear round's tokens (greedy runs, all categories):")
+    for name in ("tree 16", "tree 32"):
+        by = {}
+        for key, L in lat.items():
+            if key[1] != 0.0:
+                continue
+            cat = jobs[key]["cat"]
+            for a, b in zip(res_by[(key, "linear 15")], res_by[(key, name)]):
+                by.setdefault(min(a, 6), []).append(b - a)
+        print(f"  {name}: " + "  ".join(f"lin {k}{'+' if k == 6 else ''}: +{sum(v) / len(v):.2f} (n {len(v)})"
+                                       for k, v in sorted(by.items())))
+    print("tokens per round, teacher-forced at every anchor (mean over anchors of the category); expected B=1 tok/s "
+          "= tok/round / round ms (window spec #3 short ctx), scaled to the live linear tok/round")
+    live = {"code": (178, 2.7), "prose": (148, 1.9), "tools": (354, 4.6), "reasoning": (401, 5.0)}
+    for T in (0.0, 1.0):
+        print(f"\nT = {T}" + ("" if T == 0 else " (noise-free trees over sampled text: lower bound)"))
+        print(f"{'shape':24s} " + " ".join(f"{c:>18s}" for c in cats))
+        for name, W, n, ccap, _ in shapes:
+            row = []
+            for c in cats:
+                v = res.get((c, T, name))
+                base = res.get((c, T, "linear 15"))
+                if not v:
+                    row.append(f"{'-':>18s}")
+                    continue
+                tau, tau0 = sum(v) / len(v), sum(base) / len(base)
+                tps = live[c][1] * tau / tau0 * 1000 / _round_ms(W)
+                row.append(f"{tau:6.2f} ({tau / tau0:4.2f}x) {tps:4.0f}")
+            print(f"{name:24s} " + " ".join(row))
+
+
+def kept_list(truth, d):
+    n = 0
+    while n < len(d) and n < len(truth) and d[n] == truth[n]:
+        n += 1
+    return n
+
+
+def Drafter_walk(cand, S):
+    return dflash2.Drafter.walk(cand, S).ids
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1]
     if cmd == "gen":
@@ -532,3 +685,7 @@ if __name__ == "__main__":
         check(sys.argv[2:] or None)
     elif cmd == "ring":
         ring(sys.argv[2:] or None)
+    elif cmd == "lattice":
+        lattice_cmd()
+    elif cmd == "trees":
+        trees_cmd()

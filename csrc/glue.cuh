@@ -339,7 +339,8 @@ struct QkvgArgs {
   const int32_t* pos;        // [T]
   const int32_t* row_slot;   // [T] sequence slot (ring / page-table row)
   const int32_t* row_flags;  // [T] bit 0: write the ring row here (decode / verify rows only; prefill rows go
-                             // through scratch_to_ring after attention); null: all
+                             // through scratch_to_ring after attention); null: all. Bits 8-13 (tree spec): the
+                             // row's K / V go to position pos + this (index.h tree_key), its RoPE stays at pos
   __nv_bfloat16* q;
   __nv_bfloat16* gate;
   // sliding
@@ -367,6 +368,7 @@ __global__ void __launch_bounds__(256) qkvg_post_kernel(QkvgArgs p) {
   if (p.early) pdl_launch();
   const float* a = p.acc + row * W;
   const int32_t pos = p.pos[row];
+  const int32_t wpos = pos + (p.row_flags != nullptr ? (p.row_flags[row] >> 8) & 63 : 0);  // K / V write position
   float cs[2], sn[2];
   if (p.inv != nullptr) {
 #pragma unroll
@@ -416,7 +418,7 @@ __global__ void __launch_bounds__(256) qkvg_post_kernel(QkvgArgs p) {
       for (int u = 0; u < 4; ++u) d[lane + 32 * u] = __float2bfloat16_rn(e[u]);
     }
     if (p.ring != nullptr && (p.row_flags == nullptr || (p.row_flags[row] & 1))) {
-      int64_t rs = ring_slot(pos, p.R);
+      int64_t rs = ring_slot(wpos, p.R);
       __nv_bfloat16* d = p.ring + ((((int64_t(p.row_slot[row]) * p.R + rs) * p.SW + p.layer) * 2 + kv) * nk + h) * HD;
 #pragma unroll
       for (int u = 0; u < 4; ++u) d[lane + 32 * u] = __float2bfloat16_rn(e[u]);
@@ -428,7 +430,7 @@ __global__ void __launch_bounds__(256) qkvg_post_kernel(QkvgArgs p) {
       uint8_t* oc = nullptr;
       uint8_t* os = nullptr;
       if (p.pk != nullptr) {
-        int64_t slot = page_slot(p.tbl + int64_t(p.row_slot[row]) * p.tbl_stride, pos);
+        int64_t slot = page_slot(p.tbl + int64_t(p.row_slot[row]) * p.tbl_stride, wpos);
         int64_t base = (slot * p.G + p.glayer) * nk + h;
         dc = (kv ? p.pv : p.pk) + base * 64;
         ds = (kv ? p.pvs : p.pks) + base * 8;

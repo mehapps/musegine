@@ -103,6 +103,31 @@ MG_HD int64_t first_key(int64_t first_pos, int window) {
 MG_HD bool visible(int64_t qpos, int64_t kpos, int window) {
   return kpos <= qpos && (window <= 0 || qpos - kpos < window);
 }
+// tree spec (ARCHITECTURE §8 "tree spec"): a verify row of a draft tree attends to the context plus its own path.
+// Its K / V rows are stored at the request's anchor position + row index (qkvg_post: row_flags bits 8-13 = row index -
+// depth), its RoPE / key range use the logical position anchor + depth. tmask bit i = the request's row i is the row
+// itself or one of its ancestors (popc = depth + 1; ancestors precede it, one per depth). Logical key kp at or after
+// the anchor lives at anchor + (index of the (kp - anchor)-th set bit): the key sequence a row reads equals the W = 1
+// decode of its path, so every kernel decision (splits, groups, sub-chunks, masks) and every bit match it.
+MG_HD int64_t tree_key(int64_t kp, int64_t qpos, uint32_t m) {
+#ifdef __CUDA_ARCH__  // (the same answer from the bit intrinsics: fewer registers in the coop kernels' load loops)
+  const int64_t anchor = qpos - (__popc(m) - 1);
+  if (m == 0 || kp < anchor || kp > qpos) return kp;
+  return anchor + int64_t(__fns(m, 0u, int(kp - anchor) + 1));
+#else
+  int n = 0;
+  for (int i = 0; i < 32; ++i) n += (m >> i) & 1;
+  const int64_t anchor = qpos - (n - 1);
+  if (m == 0 || kp < anchor) return kp;
+  int64_t k = kp - anchor;
+  for (int i = 0; i < 32; ++i)
+    if ((m >> i) & 1) {
+      if (k == 0) return anchor + i;
+      --k;
+    }
+  return kp;  // (kp past the row: never visible)
+#endif
+}
 
 // attention warp row r (0..15) -> token offset / head-in-group: GQA rows are 16 / hpg tokens x hpg heads (hpg 16
 // target, 4 drafter); hpg = 1 means 16 tokens of one head (ViT)
@@ -149,6 +174,29 @@ MG_HD void e2m1x8_to_bf16x8(uint32_t w, uint32_t out[4]) {
   out[2] = byte_perm(l1, h1, 0x5140) | ((sg >> 4) & 0x8000u) | ((sg << 8) & 0x80000000u);
   out[3] = byte_perm(l1, h1, 0x7362) | ((sg >> 12) & 0x8000u) | (sg & 0x80000000u);
 }
+
+// ------------------------------------------------------------------- fp8 prefill attention (#8, MG_ATTN_FP8)
+// mma.m16n8k32 e4m3 fragments (A: lane (g, t) reg r byte j = row g + 8 (r & 1), k 4t + j + 16 (r >> 1); B: reg r byte
+// j = k 4t + j + 16 r, column g; C as m16n8k16). K / V sub-chunks sit in smem as e4m3 [64 keys][128 B], 16-byte
+// chunks xor-swizzled per key like the bf16 rows (swz), so ldmatrix rows of 8 keys hit 8 distinct bank groups.
+MG_HD int swz8(int key, int chunk) { return key * 128 + ((chunk ^ (key & 7)) << 4); }
+// QK^T B (non-trans ldmatrix x4, b16 = 2 e4m3): lane -> (key, chunk) of n-tile pair (2 np, 2 np + 1), k-step kk;
+// regs 0 / 1 = b0 / b1 of n-tile 2 np, 2 / 3 of 2 np + 1
+MG_HD int f8_k_key(int np, int lane) { return 16 * np + 8 * (lane >> 4) + (lane & 7); }
+MG_HD int f8_k_chunk(int kk, int lane) { return 2 * kk + ((lane >> 3) & 1); }
+// P V: the MMA-k order inside a 32-key step is permuted (A and B agree, so the sum is unchanged): MMA-k 4t + j of A reg
+// r <-> key 2t + (j & 1) + 8 (j >> 1) + 16 (r >> 1). Lane t's QK^T accumulators (keys 8 nt + 2t, + 1) then are its A
+// bytes with no shuffle, and B comes from ldmatrix.trans b16 (x4: key rows 32 kk2 + 8 m .., matrix m = lane / 8) by
+// two byte permutes per pair of registers (f8_vfrag).
+MG_HD int f8_pv_key(int r, int t, int j) { return 2 * t + (j & 1) + 8 * (j >> 1) + 16 * (r >> 1); }
+MG_HD int f8_v_key(int kk2, int lane) { return 32 * kk2 + 8 * (lane >> 3) + (lane & 7); }
+// trans registers of keys (k0 + 2t, k0 + 2t + 1) and (k0 + 8 + ..) at d (2g, 2g + 1) -> B of the even-d / odd-d n-tile
+MG_HD void f8_vfrag(uint32_t lo, uint32_t hi, uint32_t& even, uint32_t& odd) {
+  even = byte_perm(lo, hi, 0x6420);
+  odd = byte_perm(lo, hi, 0x7531);
+}
+// head-dim column of P V accumulator o[nd][2 h + e] of lane t: n-tiles 2c / 2c + 1 = even / odd d of 16-d chunk c
+MG_HD int f8_o_col(int nd, int t, int e) { return 16 * (nd >> 1) + 4 * t + 2 * e + (nd & 1); }
 
 // sin / cos of an fp32 angle for RoPE (kref.rope_tables: angles up to ~1e6 rad). CUDA's cosf / sinf keep a
 // Payne-Hanek slow path in local memory, which the build gate forbids, so: fdlibm-style reduction by pi/2 in double

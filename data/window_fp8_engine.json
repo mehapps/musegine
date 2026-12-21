@@ -1,0 +1,426 @@
+{
+ "load": {
+  "ok": true,
+  "seconds": 34.0,
+  "result": {
+   "seconds": 34.0,
+   "weights_s": 26.9,
+   "pool_tokens": 2097152,
+   "graphs": 12,
+   "failed": {},
+   "capture_s": 0.5,
+   "bytes": {
+    "weights": 15675865344,
+    "drafter": 1870902272,
+    "workspace": 532550720,
+    "tables": 366564
+   },
+   "drafter": "CudaDrafter",
+   "drafter_graphs": 4,
+   "extend_graphs": 12,
+   "free_gib": 3.7,
+   "allocated_gib": 26.74,
+   "reserve": {
+    "rings": 421724160,
+    "workspace": 532550720,
+    "logits": 103448576,
+    "graphs": 268435456,
+    "drafter": 413766400
+   }
+  },
+  "free_gib": 3.7,
+  "peak_gib": null
+ },
+ "needle": {
+  "ok": true,
+  "seconds": 131.1,
+  "result": [
+   {
+    "tokens": 260270,
+    "depth": 0.5,
+    "s": 64.7,
+    "answer": "7316492",
+    "hit": true
+   },
+   {
+    "tokens": 260270,
+    "depth": 0.9,
+    "s": 65.1,
+    "answer": "5520871",
+    "hit": true
+   }
+  ],
+  "free_gib": 3.54,
+  "peak_gib": 0.15
+ },
+ "kl8": {
+  "ok": true,
+  "seconds": 26.8,
+  "result": {
+   "chat": {
+    "tokens": 225,
+    "scored": 225,
+    "noise_mean_kl": 0.11741035431623459,
+    "noise_top1": 0.804444432258606,
+    "mode0": {
+     "mean_kl": 0.08759012818336487,
+     "max_kl": 0.5977294445037842,
+     "top1": 0.8533333539962769,
+     "mean_pct": 0.0,
+     "pass": true
+    },
+    "mode1": {
+     "mean_kl": 0.0956483855843544,
+     "max_kl": 0.6518898010253906,
+     "top1": 0.8444444537162781,
+     "mean_pct": 25.0,
+     "pass": true
+    },
+    "mode2": {
+     "mean_kl": 0.09942872077226639,
+     "max_kl": 1.0965821743011475,
+     "top1": 0.8533333539962769,
+     "mean_pct": 62.5,
+     "pass": true
+    }
+   },
+   "tools": {
+    "tokens": 802,
+    "scored": 802,
+    "noise_mean_kl": 0.1970883011817932,
+    "noise_top1": 0.8241895437240601,
+    "mode0": {
+     "mean_kl": 0.17177167534828186,
+     "max_kl": 7.34541130065918,
+     "top1": 0.8653366565704346,
+     "mean_pct": 12.5,
+     "pass": true
+    },
+    "mode1": {
+     "mean_kl": 0.17491447925567627,
+     "max_kl": 5.209255218505859,
+     "top1": 0.8503740429878235,
+     "mean_pct": 12.5,
+     "pass": true
+    },
+    "mode2": {
+     "mean_kl": 0.17460116744041443,
+     "max_kl": 4.839189052581787,
+     "top1": 0.8428927659988403,
+     "mean_pct": 12.5,
+     "pass": true
+    }
+   },
+   "json": {
+    "tokens": 244,
+    "scored": 244,
+    "noise_mean_kl": 0.131933331489563,
+    "noise_top1": 0.811475396156311,
+    "mode0": {
+     "mean_kl": 0.13198375701904297,
+     "max_kl": 2.8359034061431885,
+     "top1": 0.8360655903816223,
+     "mean_pct": 100.0,
+     "pass": true
+    },
+    "mode1": {
+     "mean_kl": 0.1087060496211052,
+     "max_kl": 1.9576115608215332,
+     "top1": 0.8647540807723999,
+     "mean_pct": 0.0,
+     "pass": true
+    },
+    "mode2": {
+     "mean_kl": 0.12411100417375565,
+     "max_kl": 1.8022505044937134,
+     "top1": 0.8319672346115112,
+     "mean_pct": 37.5,
+     "pass": true
+    }
+   },
+   "image": {
+    "tokens": 580,
+    "scored": 194,
+    "noise_mean_kl": 0.12341803312301636,
+    "noise_top1": 0.8195876479148865,
+    "mode0": {
+     "mean_kl": 0.1072579026222229,
+     "max_kl": 1.7016685009002686,
+     "top1": 0.8608247637748718,
+     "mean_pct": 0.0,
+     "pass": true
+    },
+    "mode1": {
+     "mean_kl": 0.1041693463921547,
+     "max_kl": 1.082481026649475,
+     "top1": 0.8556700944900513,
+     "mean_pct": 0.0,
+     "pass": true
+    },
+    "mode2": {
+     "mean_kl": 0.1144491657614708,
+     "max_kl": 1.3955509662628174,
+     "top1": 0.8556700944900513,
+     "mean_pct": 75.0,
+     "pass": true
+    }
+   },
+   "video": {
+    "tokens": 521,
+    "scored": 168,
+    "noise_mean_kl": 0.1715206652879715,
+    "noise_top1": 0.7916666865348816,
+    "mode0": {
+     "mean_kl": 0.1310751736164093,
+     "max_kl": 1.7016685009002686,
+     "top1": 0.851190447807312,
+     "mean_pct": 12.5,
+     "pass": true
+    },
+    "mode1": {
+     "mean_kl": 0.16341403126716614,
+     "max_kl": 6.556702613830566,
+     "top1": 0.8333333134651184,
+     "mean_pct": 75.0,
+     "pass": true
+    },
+    "mode2": {
+     "mean_kl": 0.14392144978046417,
+     "max_kl": 1.4970353841781616,
+     "top1": 0.8273809552192688,
+     "mean_pct": 50.0,
+     "pass": true
+    }
+   },
+   "license": {
+    "tokens": 1531,
+    "scored": 1531,
+    "noise_mean_kl": 0.3083273768424988,
+    "noise_top1": 0.8301763534545898,
+    "mode0": {
+     "mean_kl": 0.29095348715782166,
+     "max_kl": 10.739825248718262,
+     "top1": 0.8471587300300598,
+     "mean_pct": 62.5,
+     "pass": true
+    },
+    "mode1": {
+     "mean_kl": 0.28739532828330994,
+     "max_kl": 8.27308464050293,
+     "top1": 0.8438928723335266,
+     "mean_pct": 62.5,
+     "pass": true
+    },
+    "mode2": {
+     "mean_kl": 0.286635160446167,
+     "max_kl": 13.35415267944336,
+     "top1": 0.8438928723335266,
+     "mean_pct": 62.5,
+     "pass": true
+    }
+   },
+   "reasoning": {
+    "tokens": 292,
+    "scored": 292,
+    "noise_mean_kl": 0.09079360961914062,
+    "noise_top1": 0.8458904027938843,
+    "mode0": {
+     "mean_kl": 0.08309826999902725,
+     "max_kl": 2.1048762798309326,
+     "top1": 0.8630136847496033,
+     "mean_pct": 75.0,
+     "pass": true
+    },
+    "mode1": {
+     "mean_kl": 0.08045652508735657,
+     "max_kl": 1.2995518445968628,
+     "top1": 0.8732876777648926,
+     "mean_pct": 37.5,
+     "pass": true
+    },
+    "mode2": {
+     "mean_kl": 0.08428715914487839,
+     "max_kl": 1.5683037042617798,
+     "top1": 0.8493150472640991,
+     "mean_pct": 87.5,
+     "pass": true
+    }
+   }
+  },
+  "free_gib": 2.99,
+  "peak_gib": 0.39
+ },
+ "kl8long": {
+  "ok": true,
+  "seconds": 369.1,
+  "result": {
+   "long16k": {
+    "tokens": 16495,
+    "scored": 2048,
+    "noise_mean_kl": 0.6277141571044922,
+    "noise_top1": 0.71728515625,
+    "seeds": [
+     {
+      "mean_kl": 0.5920251607894897,
+      "max_kl": 10.283394813537598,
+      "top1": 0.72705078125
+     },
+     {
+      "mean_kl": 0.6277141571044922,
+      "max_kl": 11.113384246826172,
+      "top1": 0.7294921875
+     },
+     {
+      "mean_kl": 0.6163935661315918,
+      "max_kl": 9.966819763183594,
+      "top1": 0.71728515625
+     },
+     {
+      "mean_kl": 0.6249337196350098,
+      "max_kl": 11.198504447937012,
+      "top1": 0.71875
+     }
+    ],
+    "mode1": {
+     "mean_kl": 0.5804077386856079,
+     "max_kl": 10.244997024536133,
+     "top1": 0.734375,
+     "mean_pct": 0.0,
+     "pass": true
+    },
+    "mode2": {
+     "mean_kl": 0.5511539578437805,
+     "max_kl": 7.8389997482299805,
+     "top1": 0.724609375,
+     "mean_pct": 0.0,
+     "pass": true
+    },
+    "mode1_vs_mode2": {
+     "mean_kl": 0.5608410835266113,
+     "max_kl": 12.420320510864258,
+     "top1": 0.73828125
+    },
+    "s": 44.8
+   },
+   "long64k": {
+    "tokens": 64236,
+    "scored": 2048,
+    "noise_mean_kl": 0.13581885397434235,
+    "noise_top1": 0.92041015625,
+    "seeds": [
+     {
+      "mean_kl": 0.12690147757530212,
+      "max_kl": 13.412603378295898,
+      "top1": 0.9208984375
+     },
+     {
+      "mean_kl": 0.12037216126918793,
+      "max_kl": 8.317307472229004,
+      "top1": 0.9267578125
+     },
+     {
+      "mean_kl": 0.12001466006040573,
+      "max_kl": 5.1959638595581055,
+      "top1": 0.92333984375
+     },
+     {
+      "mean_kl": 0.13581885397434235,
+      "max_kl": 9.66699504852295,
+      "top1": 0.92041015625
+     }
+    ],
+    "mode1": {
+     "mean_kl": 0.12801754474639893,
+     "max_kl": 6.715649604797363,
+     "top1": 0.9130859375,
+     "mean_pct": 75.0,
+     "pass": true
+    },
+    "mode2": {
+     "mean_kl": 0.14698076248168945,
+     "max_kl": 7.940384864807129,
+     "top1": 0.9150390625,
+     "mean_pct": 100.0,
+     "pass": false
+    },
+    "mode1_vs_mode2": {
+     "mean_kl": 0.1271647959947586,
+     "max_kl": 8.250906944274902,
+     "top1": 0.91748046875
+    },
+    "s": 106.3
+   },
+   "long128k": {
+    "tokens": 128228,
+    "scored": 2048,
+    "noise_mean_kl": 0.04158072918653488,
+    "noise_top1": 0.95654296875,
+    "seeds": [
+     {
+      "mean_kl": 0.03674086183309555,
+      "max_kl": 8.406429290771484,
+      "top1": 0.96142578125
+     },
+     {
+      "mean_kl": 0.039322830736637115,
+      "max_kl": 8.421769142150879,
+      "top1": 0.96435546875
+     },
+     {
+      "mean_kl": 0.03284516930580139,
+      "max_kl": 6.604391098022461,
+      "top1": 0.9580078125
+     },
+     {
+      "mean_kl": 0.04158072918653488,
+      "max_kl": 7.735677242279053,
+      "top1": 0.95654296875
+     }
+    ],
+    "mode1": {
+     "mean_kl": 0.041856538504362106,
+     "max_kl": 6.725736141204834,
+     "top1": 0.95703125,
+     "mean_pct": 100.0,
+     "pass": true
+    },
+    "mode2": {
+     "mean_kl": 0.04409705102443695,
+     "max_kl": 10.41727066040039,
+     "top1": 0.9609375,
+     "mean_pct": 100.0,
+     "pass": false
+    },
+    "mode1_vs_mode2": {
+     "mean_kl": 0.06479562819004059,
+     "max_kl": 20.81090545654297,
+     "top1": 0.96142578125
+    },
+    "s": 215.6
+   }
+  },
+  "free_gib": 1.45,
+  "peak_gib": 1.56
+ },
+ "copy": {
+  "ok": true,
+  "seconds": 13.9,
+  "result": {
+   "tokens": 60660,
+   "target": "Record 0320: fjord granite quartz harbor fjord iris nectar basalt marble delta raven umber iris cedar quartz tundra lumen harbor iris tundra pewter harbor kelp marble xenon velvet marble nectar iris granite ember sable yarrow yarrow willow marble lumen raven sable yarrow (checksum 939778).",
+   "fp8": {
+    "s": 11.5,
+    "exact": true,
+    "answer": "Record 0320: fjord granite quartz harbor fjord iris nectar basalt marble delta raven umber iris cedar quartz tundra lumen harbor iris tundra pewter harbor kelp marble xenon velvet marble nectar iris granite ember sable yarrow yarrow willow marble lumen raven sable yarrow (checksum 939778)."
+   },
+   "bf16": {
+    "s": 2.4,
+    "exact": true,
+    "answer": "Record 0320: fjord granite quartz harbor fjord iris nectar basalt marble delta raven umber iris cedar quartz tundra lumen harbor iris tundra pewter harbor kelp marble xenon velvet marble nectar iris granite ember sable yarrow yarrow willow marble lumen raven sable yarrow (checksum 939778)."
+   },
+   "answers_equal": true
+  },
+  "free_gib": 1.45,
+  "peak_gib": 0.08
+ }
+}

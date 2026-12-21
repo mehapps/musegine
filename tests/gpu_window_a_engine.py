@@ -16,11 +16,16 @@ kernel matrix (tests/gpu_kernels.py). Steps, in order (stop at the first failure
   needle    a 256k-token haystack, 2 needles at different depths (greedy, effort low): the answer has the number
   vram      lowest free VRAM seen across the steps (>= 1.5 GiB), allocator peak; every step's result also carries
             free_gib (after it) and peak_gib (allocator peak during it)
+  kl8       fp8 prefill attention gate: MG_ATTN_FP8 = 0 / 1 / 2 vs ref.py on the short prompts (CPU band)
+  kl8long   fp8 vs the bf16 GPU engine on long16k / ~64k / ~128k (tail 2,048), band = bf16 with +-1-ulp nudges x 4
+  copy      ~60k-token verbatim copy, fp8 vs bf16 (the fp8 window; needle there runs with MG_ATTN_FP8=1)
 
     python tests/gpu_window_a_engine.py --list              # CPU: the steps and their estimated durations
     python tests/gpu_window_a_engine.py --prepare           # CPU, before the window: kref reference tokens (~20 min)
     python tests/gpu_window_a_engine.py --prepare-drafter   # CPU, before the window: drafter reference (~10 min)
     python tests/gpu_window_a_engine.py [-k step ...] [--keep-going]   # GPU (window A)
+    MG_ATTN_FP8=1 python tests/gpu_window_a_engine.py -k kl8 needle copy prefill   # GPU (window_fp8.sh; kl8 / copy
+                                                            # run only when named)
     python tests/gpu_window_a_engine.py --tiny DIR          # CPU dry run of every step at toy sizes (tiny model,
                                                             # emulated CUDA path: device='emu')
 Results: data/window_a_engine.json (tiny: <DIR>/window_a_engine.json). Not part of the CPU suite."""
@@ -45,7 +50,9 @@ CODE = 'Write a Python function that merges overlapping intervals, with type hin
 GAP = 0.25          # tokens: a divergence where the CPU path's top-2 logit gap is below this is noise (W4A4 rounding)
 FREE_MIN = 1.5 * 2 ** 30
 STEPS = [('load', 120), ('sweep', 60), ('kl', 150), ('tokens', 10), ('batched', 30), ('drafter', 20), ('decode', 40),
-         ('prefill', 60), ('vision', 10), ('needle', 240), ('vram', 1)]  # (name, estimated seconds on the GPU)
+         ('prefill', 60), ('vision', 10), ('needle', 240), ('vram', 1),
+         ('kl8', 60), ('kl8long', 330), ('copy', 60)]  # (name, est. GPU seconds); kl8 / kl8long / copy: window_fp8.sh
+OPT_IN = ('kl8', 'kl8long', 'copy')  # only with -k (the fp8 window)
 SHORT = ['Write a haiku about the sea.', 'What is 17 * 23? Answer briefly.', 'List three prime numbers.']
 
 
@@ -297,8 +304,10 @@ def step_kl(c):
     return ok, report
 
 
-def _all_logits(c, ids, feats=None):
-    """Teacher-forced logits [n, V] of a prompt through the engine's CUDA forward (ring slot 0, chunks of 512)."""
+def _all_logits(c, ids, feats=None, keep_from=0, nudge_seed=None, chunk=512):
+    """Teacher-forced logits [n - keep_from, V] of a prompt (rows from keep_from) through the engine's CUDA forward
+    (ring slot 0, chunks of `chunk`). nudge_seed (text prompts): every row's embedding replaced by Model.embed's
+    (== the embed_rows op, bit-exact) nudged +-1 bf16 ulp (kl_gate.nudge), through the media path."""
     import model
     import ref
     e = c.eng
@@ -307,18 +316,200 @@ def _all_logits(c, ids, feats=None):
     out = []
     pads = (ids == ref.IMAGE_PAD) | (ids == ref.VIDEO_PAD)
     try:
-        for a in range(0, len(ids), 512):
-            b = min(len(ids), a + 512)
+        for a in range(0, len(ids), chunk):
+            b = min(len(ids), a + chunk)
             media = None
-            if feats is not None and pads[a:b].any():
+            if nudge_seed is not None:
+                from tests.kl_gate import nudge
+                x = e.m.embed(ids[a:b].tolist())
+                media = (torch.ones(b - a, dtype=torch.bool), nudge(x, nudge_seed * 7919 + a))
+            elif feats is not None and pads[a:b].any():
                 off = int(pads[:a].sum())
                 media = (pads[a:b], feats[off:off + int(pads[a:b].sum())])
-            g = model.Rows(s, a, ids[a:b].tolist(), logits='all', media=media)
+            g = model.Rows(s, a, ids[a:b].tolist(), logits='all' if b > keep_from else None, media=media)
             e.m.forward([g])
-            out.append(g.out.float().cpu())
+            if b > keep_from:
+                out.append(g.out[max(0, keep_from - a):].float().cpu())
         return torch.cat(out)
     finally:
         e.pool.release(s.tbl)
+
+
+def _env(**kv):
+    from tests.gpu_kernels import env
+    return env(**kv)
+
+
+def _fp8_mode():
+    return int(os.environ.get('MG_ATTN_FP8') or 1)  # (the fp8 window sets MG_ATTN_FP8=1 for the whole run)
+
+
+def step_kl8(c):
+    """fp8 prefill attention accuracy gate (§10.4 band, edit on; ARCHITECTURE §6 "fp8 prefill attention"): the
+    engine's teacher-forced logits with MG_ATTN_FP8 = 0 (bf16), 1 (QK^T + P V in e4m3) and 2 (P V only) vs ref.py on
+    the short prompts and long16k (16.5k tokens, scored on its last kl_gate.TAIL positions; ref + band before the
+    window: `tests/kl_gate.py long16k --ref-only`). Pass: mode 1 within the band on every prompt (0 / 2 reported)."""
+    from tests import kl_gate
+    import model
+    e = c.eng
+    if c.tiny:  # dry run: the emulated CUDA path == the CPU torch path with fp8 on (both kref.attn_prefill_fp8)
+        cpu = model.Model(c.tiny, e.m.edit)
+        from tests.test_phase2_engine import ids
+        out = {}
+        for mode in (1, 2):
+            with _env(MG_ATTN_FP8=mode):
+                p = ids(700, mode)
+                le = _all_logits(c, torch.tensor(p))
+                s = cpu.seq(__import__('kvpool').KVPool(1024, 'cpu', wid='x', cache_dir=None))
+                assert s.pool.reserve(s.tbl, len(p))
+                g = model.Rows(s, 0, p, logits='hidden')
+                cpu.forward([g])
+                k, t1 = kl_gate.kl_top1(cpu.logits(g.out), le)
+            out[mode] = dict(mean_kl=k.mean().item(), top1=t1.mean().item())
+        return all(v['mean_kl'] < 1e-6 for v in out.values()), out
+    prompts = [p for p in torch.load(os.path.join(ROOT, 'data/prompts.pt'), weights_only=False)
+               if len(p['ids']) <= 2048]  # (long context: step kl8long, a GPU band)
+    noise = json.load(open(os.path.join(ROOT, 'data', 'kl_noise_edit.json')))
+    epath = os.path.join(ROOT, 'data', 'kl_eng_edit.pt')
+    engf = torch.load(epath) if os.path.exists(epath) else {}
+    report, ok = {}, True
+    for p in prompts:
+        n = p['name']
+        rp = os.path.join(ROOT, 'data', f'kl_ref_{n}_edit.pt')
+        if not os.path.exists(rp) or n not in noise or len(noise[n]) < len(kl_gate.SEEDS):
+            report[n] = 'missing ref / band (tests/kl_gate.py %s --ref-only)' % n
+            ok = False
+            continue
+        rd = torch.load(rp)
+        t0 = rd.get('tail', 0)
+        assert t0 == kl_gate.tail_from(p) and len(rd['logits']) == len(p['ids']) - t0
+        feats = (engf.get(n) or {}).get('feats')
+        feats = feats if feats is not None else rd['feats']
+        keep = kl_gate.text_positions(p['ids'])[t0:]
+        band = list(noise[n].values())
+        r = dict(tokens=len(p['ids']), scored=int(keep.sum()), noise_mean_kl=max(b['mean_kl'] for b in band),
+                 noise_top1=min(b['top1'] for b in band))
+        for mode in (0, 1, 2):
+            with _env(MG_ATTN_FP8=mode):
+                le = _all_logits(c, p['ids'], feats, keep_from=t0)
+            k, t1 = kl_gate.kl_top1(rd['logits'], le)
+            k, t1 = k[keep], t1[keep]
+            m = dict(mean_kl=k.mean().item(), max_kl=k.max().item(), top1=t1.mean().item(),
+                     mean_pct=100 * sum(b['mean_kl'] < k.mean().item() for b in band) / len(band))
+            m['pass'] = (m['mean_kl'] <= kl_gate.MEAN_X * r['noise_mean_kl']
+                         and m['top1'] >= r['noise_top1'] - kl_gate.TOP1_PTS)
+            r[f'mode{mode}'] = m
+            del le
+        ok &= r['mode1']['pass']
+        report[n] = r
+        print(n, json.dumps(r, default=lambda x: round(x, 5)), flush=True)
+        del rd
+    return ok, report
+
+
+LONG_TAIL, LONG_SEEDS = 2048, (1, 2, 3, 4)
+
+
+def _long_prompts(c):
+    """long16k (data/prompts.pt) and ~64k / ~128k prompts (tiny: ~1k / ~2k): this repo's source text, sorted files
+    concatenated to the target length, as one user turn with a question at the end."""
+    tok = c.eng.tok
+    out = [('long16k', [p for p in torch.load(os.path.join(ROOT, 'data/prompts.pt'), weights_only=False)
+                        if p['name'] == 'long16k'][0]['ids'])] if c.gpu else []
+    files = sorted(os.path.join(dp, f) for dp, _, fs in os.walk(ROOT) for f in fs
+                   if f.endswith(('.py', '.cuh', '.md'))
+                   and not any(x in dp for x in ('third_party', '.venv', 'build', 'logs')))
+    for name, target in ((('long64k', 64000), ('long128k', 128000)) if c.gpu else (('long1k', 1000), ('long2k', 2000))):
+        parts, n = [], 0
+        for f in files:
+            t = open(f, errors='replace').read()
+            parts.append(f'=== {os.path.relpath(f, ROOT)} ===\n{t}')
+            n += len(tok.encode(t)) + 8
+            if n >= target:
+                break
+        doc = '\n\n'.join(parts)
+        doc = doc[:int(len(doc) * min(1.0, target / n))]  # (~target tokens: cut the text, keep the question)
+        out.append((name, prompt_ids(tok, doc + '\n\nWhich file above defines the attention kernels, and what do '
+                                         'they do?')))
+    return [(n, torch.as_tensor(i)) for n, i in out]
+
+
+def step_kl8long(c):
+    """fp8 prefill attention at long context on the GPU (the CPU long16k ref is too slow): teacher-forced logits of
+    long16k / ~64k / ~128k prompts, scored on their last LONG_TAIL text positions, fp8 mode 1 and 2 vs the bf16 GPU
+    engine. Band (§10.4 rule on the GPU): the bf16 engine with its embeddings nudged +-1 bf16 ulp under LONG_SEEDS vs
+    plain bf16 (deterministic kernels: the nudge is the only noise). Pass: mode 1 mean KL <= 1.05 x the worst seed
+    mean and top-1 >= the lowest seed top-1 - 2 points on every prompt (mode 2 and mode 1 vs mode 2 reported)."""
+    from tests import kl_gate
+    e = c.eng
+    report, ok = {}, True
+    ch = e.chunk if c.gpu else 512
+    for name, ids in _long_prompts(c):
+        t0 = max(0, len(ids) - LONG_TAIL)
+        keep = kl_gate.text_positions(ids)[t0:]
+        t = time.perf_counter()
+        with _env(MG_ATTN_FP8=0):
+            base = _all_logits(c, ids, keep_from=t0, chunk=ch)
+
+        def score(le, ref=base):
+            k, t1 = kl_gate.kl_top1(ref, le)
+            return dict(mean_kl=k[keep].mean().item(), max_kl=k[keep].max().item(), top1=t1[keep].mean().item())
+        band = []
+        for sd in LONG_SEEDS:
+            with _env(MG_ATTN_FP8=0):
+                band.append(score(_all_logits(c, ids, keep_from=t0, nudge_seed=sd, chunk=ch)))
+        r = dict(tokens=len(ids), scored=int(keep.sum()), noise_mean_kl=max(b['mean_kl'] for b in band),
+                 noise_top1=min(b['top1'] for b in band), seeds=band)
+        lg = {}
+        for mode in (1, 2):
+            with _env(MG_ATTN_FP8=mode):
+                lg[mode] = _all_logits(c, ids, keep_from=t0, chunk=ch)
+            m = score(lg[mode])
+            m['mean_pct'] = 100 * sum(b['mean_kl'] < m['mean_kl'] for b in band) / len(band)
+            m['pass'] = (m['mean_kl'] <= kl_gate.MEAN_X * r['noise_mean_kl']
+                         and m['top1'] >= r['noise_top1'] - kl_gate.TOP1_PTS)
+            r[f'mode{mode}'] = m
+        r['mode1_vs_mode2'] = score(lg[1], ref=lg[2])
+        r['s'] = round(time.perf_counter() - t, 1)
+        ok &= r['mode1']['pass'] or not c.gpu  # (tiny: random weights, only that it runs)
+        report[name] = r
+        print(name, json.dumps(r, default=lambda x: round(x, 5)), flush=True)
+        del base, lg
+        c.free()
+    return ok, report
+
+
+def step_copy(c):
+    """~60k-token copy task (greedy, effort low): 800 numbered records of random words, the model repeats one record
+    at ~40% depth verbatim. Runs with MG_ATTN_FP8=0 and with the window's mode (prefix cache dropped before each run,
+    so neither reuses the other's K/V). Pass: the fp8 answer holds the record exactly whenever the bf16 answer does
+    (answers equal: reported)."""
+    import random
+    e = c.eng
+    tok = e.tok
+    rng = random.Random(4242)
+    words = ('amber basalt cedar delta ember fjord granite harbor iris juniper kelp lumen marble nectar onyx pewter '
+             'quartz raven sable tundra umber velvet willow xenon yarrow zephyr').split()
+    nrec = 800 if c.gpu else 12  # (~60.7k tokens)
+    recs = [f'Record {i:04d}: ' + ' '.join(rng.choice(words) for _ in range(40))
+            + f' (checksum {rng.randrange(10**6):06d}).' for i in range(nrec)]
+    tgt = int(nrec * 0.4)
+    q = ('\n'.join(recs) + f'\n\nRepeat Record {tgt:04d} exactly as written above, from "Record {tgt:04d}:" to its '
+         'checksum, and nothing else.')
+    ids = prompt_ids(tok, q)
+    out = {}
+    for mode in (_fp8_mode(), 0):
+        e.pool._evict(len(e.pool.evict))  # (no prefix reuse across the two runs)
+        with _env(MG_ATTN_FP8=mode):
+            t0 = time.perf_counter()
+            r = drive(e, [request(e, ids, 1024 if c.gpu else 4, temperature=0.0)], chunk=e.chunk)[0]
+            sync(c)
+        ans = ''.join(r.text)
+        out[mode] = dict(s=round(time.perf_counter() - t0, 1), exact=recs[tgt] in ans, answer=ans[-400:])
+        c.free()
+    f8, b16 = out[_fp8_mode()], out[0]
+    res = dict(tokens=len(ids), target=recs[tgt], fp8=f8, bf16=b16, answers_equal=f8['answer'] == b16['answer'])
+    return (f8['exact'] or not b16['exact']) if c.gpu else True, res
 
 
 def step_tokens(c):
@@ -461,7 +652,7 @@ def step_drafter(c):
 
 class _G:
     """A decode-block row group without a request (synthetic-KV timing)."""
-    buffered, logits, media, tap, taps = True, 'last', None, False, None
+    buffered, logits, media, tap, taps, tree = True, 'last', None, False, None, None
 
     def __init__(self, j, seq, pos0):
         self.brow, self.seq, self.pos0, self.hids, self.ids = j, seq, pos0, [1000 + j], [1000 + j]
@@ -633,8 +824,9 @@ def main():
     ap.add_argument('--tiny')
     ap.add_argument('--keep-going', action='store_true')
     ap.add_argument('-k', nargs='*')
+    ap.add_argument('--out', help='results JSON (default data/window_a_engine.json)')
     a = ap.parse_args()
-    steps = [(n, t) for n, t in STEPS if not a.k or n in a.k or n == 'load']
+    steps = [(n, t) for n, t in STEPS if (n in a.k if a.k else n not in OPT_IN) or n == 'load']
     if a.list:
         for n, t in steps:
             print(f'{n:8s} ~{t:4d} s   {FN[n].__doc__.strip().splitlines()[0] if FN[n].__doc__ else ""}')
@@ -687,7 +879,8 @@ def main():
             bad += not ok
             if not ok and (not a.keep_going or n == 'load'):
                 break
-    path = os.path.join(a.tiny, 'window_a_engine.json') if a.tiny else os.path.join(ROOT, 'data', 'window_a_engine.json')
+    path = a.out or (os.path.join(a.tiny, 'window_a_engine.json') if a.tiny else
+                     os.path.join(ROOT, 'data', 'window_a_engine.json'))
     with open(path, 'w') as f:
         json.dump(c.res, f, indent=1, default=str)
     print('ALL PASS' if not bad else f'{bad} FAILED', '->', path)

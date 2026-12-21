@@ -7,13 +7,29 @@ namespace mg {
 
 namespace {
 template <int D, int QM, int KS, int HPG>
-void run_attn(AttnArgs p, int ncta, int heads_y, int jz, const int32_t* row_cta, int T, int nh, int64_t c2from = 0) {
+void run_attn(AttnArgs p, int ncta, int heads_y, int jz, const int32_t* row_cta, int T, int nh, int64_t c2from = 0,
+              int64_t vfrom = 0) {
   const bool direct = p.part_o == nullptr;
   constexpr bool CAN_COOP = D == 128 && QM == QM_GQA && HPG == 16 && KS != KS_GATHER;
   if constexpr (CAN_COOP) {
     // perf round 2: direct mode (prefill chunks, eager rows) on 8-warp CTAs with the row states in row_ws (same
     // outputs); MG_ATTN_PREFILL_V2=0 (or no row_ws) keeps attn_kernel
     if (direct && p.row_ws != nullptr && !p.block && env_int("MG_ATTN_PREFILL_V2", 1)) {
+      // fp8 prefill attention (default off): MG_ATTN_FP8=1 QK^T and P V in e4m3, 2 P V only; global layers only
+      if constexpr (KS == KS_PAGES) {
+        const int f8 = env_int("MG_ATTN_FP8", 0);
+        if (f8 == 1 || f8 == 2) {
+          TORCH_CHECK(p.window == 0, "attention fp8: global layers (no window)");
+          if (f8 == 1) {
+            MG_ALLOW_SMEM(attn_prefill8_kernel<true>, Pf8Smem<true>::BYTES);
+            launch(attn_prefill8_kernel<true>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8Smem<true>::BYTES, p);
+          } else {
+            MG_ALLOW_SMEM(attn_prefill8_kernel<false>, Pf8Smem<false>::BYTES);
+            launch(attn_prefill8_kernel<false>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8Smem<false>::BYTES, p);
+          }
+          return;
+        }
+      }
       MG_ALLOW_SMEM(attn_prefill_kernel<KS>, PfSmem<128>::BYTES);
       launch(attn_prefill_kernel<KS>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), PfSmem<128>::BYTES, p);
       return;
@@ -31,19 +47,41 @@ void run_attn(AttnArgs p, int ncta, int heads_y, int jz, const int32_t* row_cta,
       const int64_t cmax = int64_t(p.J) * p.G * SPLIT;
       const bool run2 = KS2 == KS_PAGES && (coop == 2 || (coop >= 3 && c2from <= cmax));
       const bool run1 = KS2 != KS_PAGES || coop == 1 || (coop >= 3 && c2from > 1);
+      // spec perf: verify rows (8-entry groups of one request) at context >= vfrom on the 8-warp verify kernel
+      const bool runv = KS2 == KS_PAGES && vfrom > 0 && ncta >= 8 && env_int("MG_VERIFY_MMA", 1);
+      if (runv) {
+        p.vsel = int(std::min<int64_t>(vfrom, INT32_MAX));
+        p.ncta = ncta;
+      }
       if (run1) {
         AttnArgs p1 = p;
         p1.csel = run2 ? int(c2from) : 0;  // (c2from <= cmax < 2^31 when both run)
-        MG_ALLOW_SMEM(attn_coop_kernel<KS2>, CoopSmem<KS2>::BYTES);
-        launch(attn_coop_kernel<KS2>, dim3(ncta, heads_y, jz), dim3(ATT_WARPS * 32), CoopSmem<KS2>::BYTES, p1);
+        if (p.tmask != nullptr) {  // tree spec: the remapping instantiation only for steps that carry masks
+          MG_ALLOW_SMEM((attn_coop_kernel<KS2, true>), CoopSmem<KS2>::BYTES);
+          launch(attn_coop_kernel<KS2, true>, dim3(ncta, heads_y, jz), dim3(ATT_WARPS * 32), CoopSmem<KS2>::BYTES, p1);
+        } else {
+          MG_ALLOW_SMEM(attn_coop_kernel<KS2>, CoopSmem<KS2>::BYTES);
+          launch(attn_coop_kernel<KS2>, dim3(ncta, heads_y, jz), dim3(ATT_WARPS * 32), CoopSmem<KS2>::BYTES, p1);
+        }
       }
       if constexpr (KS2 == KS_PAGES) {
         if (run2) {
           AttnArgs p2 = p;
           p2.csel = run1 ? -int(c2from) : 0;
-          MG_ALLOW_SMEM(attn_coop2_kernel, Coop2Smem::BYTES);
-          MG_PREFER_SMEM(attn_coop2_kernel);
-          launch(attn_coop2_kernel, dim3(ncta, heads_y, jz), dim3(ATT_WARPS * 32), Coop2Smem::BYTES, p2);
+          if (p.tmask != nullptr) {
+            MG_ALLOW_SMEM(attn_coop2_kernel<true>, Coop2Smem::BYTES);
+            MG_PREFER_SMEM(attn_coop2_kernel<true>);
+            launch(attn_coop2_kernel<true>, dim3(ncta, heads_y, jz), dim3(ATT_WARPS * 32), Coop2Smem::BYTES, p2);
+          } else {
+            MG_ALLOW_SMEM(attn_coop2_kernel<false>, Coop2Smem::BYTES);
+            MG_PREFER_SMEM(attn_coop2_kernel<false>);
+            launch(attn_coop2_kernel<false>, dim3(ncta, heads_y, jz), dim3(ATT_WARPS * 32), Coop2Smem::BYTES, p2);
+          }
+        }
+        if (runv) {
+          MG_ALLOW_SMEM((attn_prefill_kernel<KS_PAGES, true>), PfSmem<128>::BYTES);
+          launch(attn_prefill_kernel<KS_PAGES, true>, dim3(ncta / 8, heads_y, jz), dim3(PF_WARPS * 32),
+                 PfSmem<128>::BYTES, p);
         }
       }
       launch(attn_combine_kernel<D>, dim3(T, nh), dim3(D), 0, p, row_cta);
@@ -69,7 +107,7 @@ void attention(const Tensor& q, const OptT& gate, const Tensor& out, const OptT&
                const OptT& pk, const OptT& pks, const OptT& pv, const OptT& pvs, const OptT& tbl, int64_t glayer,
                const OptT& ring, int64_t layer, const OptT& k_scr, const OptT& v_scr, const OptT& kg,
                const OptT& vg, const OptT& idx, const OptT& part_o, const OptT& part_ml, const OptT& row_cta,
-               const OptT& row_ws, int64_t coop2_from) {
+               const OptT& row_ws, int64_t coop2_from, const OptT& tmask) {
   MG_CHECK_CUDA(q); MG_CHECK_CUDA(out); MG_CHECK_CUDA(cta);
   MG_CHECK_DT(q, at::kBFloat16);
   MG_CHECK_DT(out, at::kBFloat16);
@@ -81,6 +119,14 @@ void attention(const Tensor& q, const OptT& gate, const Tensor& out, const OptT&
   p.nh = nh; p.nkv = int(nkv); p.scale = float(scale); p.window = int(window); p.G = int(G);
   p.pos = optr<const int32_t>(pos); p.row_slot = optr<const int32_t>(row_slot);
   p.cta = reinterpret_cast<const int4*>(cta.data_ptr());
+  if (tmask.has_value()) {  // tree spec: per-row ancestor masks (decode rows on the coop / coop2 kernels only)
+    MG_CHECK_CUDA((*tmask));
+    MG_CHECK_DT((*tmask), at::kInt);
+    TORCH_CHECK(tmask->numel() == T && part_o.has_value() && (kind == 0 || kind == 1) && T == ncta &&
+                    !k_scr.has_value() && env_int("MG_ATTN_COOP", 3) != 0,
+                "attention: tmask needs decode rows with one CTA each on the coop kernels");
+    p.tmask = optr<const int32_t>(tmask);
+  }
   // (coop kernels and combine only) MG_PDL_EARLY: 1 (default) right after the PDL wait, 2 before it (perf round 2,
   // measured no gain: round 3 restored 1), 0 at the end
   p.early = env_int("MG_ATTN_COOP", 3) ? std::min(std::max(env_int("MG_PDL_EARLY", 1), 0), 2) : 0;
@@ -104,8 +150,11 @@ void attention(const Tensor& q, const OptT& gate, const Tensor& out, const OptT&
     p.pk = optr<const uint8_t>(pk); p.pks = optr<const uint8_t>(pks); p.pv = optr<const uint8_t>(pv);
     p.pvs = optr<const uint8_t>(pvs); p.tbl = optr<const int32_t>(tbl); p.tbl_stride = int(tbl->size(1));
     p.Gl = int(pk->size(pk->dim() - 3)); p.glayer = int(glayer);
-    run_attn<128, QM_GQA, KS_PAGES, 16>(p, ncta, int(nkv), jz, optr<const int32_t>(row_cta), T, nh,
-                                         std::max<int64_t>(coop2_from, 0));
+    // coop2_from: bits 0-31 the coop / coop2 crossover (keys), bits 32+ (spec perf) the context from which verify
+    // rows (8-entry groups of one request in a per-row table) run on the 8-warp verify kernel, 0 off
+    const int64_t c2 = std::max<int64_t>(coop2_from, 0);
+    run_attn<128, QM_GQA, KS_PAGES, 16>(p, ncta, int(nkv), jz, optr<const int32_t>(row_cta), T, nh, c2 & 0xffffffffLL,
+                                         c2 >> 32);
   } else if (kind == 1 || kind == 3) {
     TORCH_CHECK(D == 128 && (nh == 16 * nkv || nh == 4 * nkv) && pos.has_value() && row_slot.has_value() &&
                 ring.has_value(), "attention sliding / drafter: shapes (16 or 4 q heads per kv head)");

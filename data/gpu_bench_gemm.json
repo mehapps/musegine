@@ -1,0 +1,89 @@
+{
+ "rows": [
+  {
+   "name": "gu 39936x6656 T=2040",
+   "tflop": 1.0845,
+   "old_us": 2831.5,
+   "old_tflops": 383,
+   "new_us": 1529.1,
+   "new_tflops": 709,
+   "occ2_us": 1211.4,
+   "occ2_tflops": 895,
+   "x_new": 1.852,
+   "x_occ2": 2.337
+  },
+  {
+   "name": "down 6656x19968 T=2040",
+   "tflop": 0.5423,
+   "old_us": 728.3,
+   "old_tflops": 745,
+   "new_us": 727.8,
+   "new_tflops": 745,
+   "occ2_us": 609.6,
+   "occ2_tflops": 890,
+   "x_new": 1.001,
+   "x_occ2": 1.195
+  },
+  {
+   "name": "qkvg 8704x6656 T=2040",
+   "tflop": 0.2364,
+   "old_us": 1107.7,
+   "old_tflops": 213,
+   "new_us": 1107.3,
+   "new_tflops": 213,
+   "x_new": 1.0
+  },
+  {
+   "name": "o 6656x4096 T=2040",
+   "tflop": 0.1112,
+   "old_us": 525.9,
+   "old_tflops": 211,
+   "new_us": 526.0,
+   "new_tflops": 211,
+   "x_new": 1.0
+  }
+ ],
+ "suggested_occ2": 3,
+ "checks": [
+  {
+   "label": "gu: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "gu: new == old (amax)",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "gu: occ2 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "gu: occ2 == old (amax)",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "down: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "down: occ2 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "qkvg: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "o: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  }
+ ]
+}

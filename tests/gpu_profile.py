@@ -7,6 +7,9 @@ overlap and graph launch savings are absent from the per-op numbers; the graph /
   decode    B = 1 / 4 x context short / 128k / 1M (synthetic KV): per-op ms summed over the step by op (attention
             split by kind / mode, GEMMs by matrix), the launches of one global and one sliding layer, lm_head;
             totals: sum of per-op events, eager step, graph replay, graph + sampler + readback; the sampler alone
+  verify    spec perf: B = 1 verify steps of W = 1 / 16 / 32 rows at context short / 32k / 128k / 1M (as decode);
+            eager: CTA layouts old / 4-row / per-row, and per-row coop vs the 8-warp verify kernel -> its crossover
+            and the W / W = 1 cost per context (data/verify_cost.json: spec.py's table, model's mma_from)
   drafter   one DFlash-2 round at A = 1 / 4: graph replay (incl. readback) and its eager per-op breakdown
   prefill   one 2,048-row and one 2,040-row chunk at context 0 / 32k / 128k: per-op totals, eager wall
   trace     torch.profiler (CPU + CUDA activities) over graph-replayed and eager decode steps (B = 1, 128k):
@@ -36,7 +39,7 @@ sys.path.insert(0, ROOT)
 
 from tests import gpu_window_a_engine as wa  # noqa: E402
 
-STEPS = [('load', 45), ('decode', 60), ('drafter', 10), ('prefill', 50), ('trace', 15)]
+STEPS = [('load', 45), ('decode', 60), ('verify', 90), ('drafter', 10), ('prefill', 50), ('trace', 15), ('tree', 40)]
 KIND = {0: 'global', 1: 'sliding', 2: 'vit', 3: 'drafter'}
 OUT = os.path.join(ROOT, 'data', 'gpu_profile.json')
 TRACE = os.path.join(ROOT, 'logs', 'gpu_profile_trace.json')
@@ -180,10 +183,40 @@ def step_load(c):
     return ok, dict(seconds=r['seconds'], pool_tokens=r['pool_tokens'], graphs=r['graphs'], free_gib=r.get('free_gib'))
 
 
-def step_decode(c):
+def _decode_case(c, gs, label, reps):
+    """Per-op breakdown (eager), eager / graph / step (+ sampler + readback) ms of a decode-block step over groups gs."""
     import model
     e = c.eng
     cu = e.m.cuda
+    fwd = lambda: e.m.forward(gs)  # noqa: E731
+    fwd()
+    key = cu.last[:2]
+    L = cu.logits_buf
+    Bk, W, _ = cu.last
+    sargs = wa._greedy_args(c, Bk * W)
+
+    def stepf():
+        fwd()
+        cu.ops.sample(L[:Bk * W], *sargs)
+        if c.gpu:
+            e.samp.htok[:Bk * W].copy_(e.samp.tok[:Bk * W], non_blocking=True)
+    with NoGraph(cu.graphs, key):
+        calls = timed(c, fwd, reps)
+        eager = wall_us(c, fwd, reps)
+    r = summarize(c, calls)
+    ctx = gs[0].pos0
+    r.update(eager_ms=round(eager / 1e3, 3), graph_ms=round(wall_us(c, fwd, 2 * reps) / 1e3, 3) if key in
+             cu.graphs else None, step_ms=round(wa._wall(c, stepf, 2 * reps) / 1e3, 3),
+             sampler_us=round(wall_us(c, lambda: cu.ops.sample(L[:Bk * W], *sargs), reps), 1),
+             split=ctx // (model.kref.SPLIT * model.G_GLOBAL) + 1 > cu.jb.get(key, cu.jg))
+    print(f'  {label}: step {r["step_ms"]} ms, graph {r["graph_ms"]}, eager {r["eager_ms"]}, '
+          f'ops sum {r["ops_sum_ms"]} ({r["launches"]} launches); top: '
+          + ', '.join(f'{n} {v}' for n, v in list(r['by_op_ms'].items())[:5]), flush=True)
+    return r
+
+
+def step_decode(c):
+    e = c.eng
     ctxs = {'short': 512, '128k': 131072, '1M': (1 << 20) - 64} if c.gpu else {'short': 64, '4k': 4096}
     reps = 5 if c.gpu else 1
     out = {}
@@ -191,31 +224,70 @@ def step_decode(c):
         for B in (1, 4):
             if B > e.slots or ctx >= e.max_ctx:
                 continue
-            gs = wa._synthetic(c, B, ctx)
+            out[f'{name} B={B}'] = _decode_case(c, wa._synthetic(c, B, ctx), f'decode {name} B={B}', reps)
+    return True, out
+
+
+def step_verify(c):
+    """Spec perf: a B = 1 verify step of W = 16 / 32 rows (all rows' logits, as a spec round) vs W = 1 at context
+    short / 32k / 128k / 1M: the decode-attention CTA layouts old vs new (model.VERIFY_CTA 0: one CTA of W rows, 4:
+    4-row CTAs, 1: one per row, the default), and on the per-row layout the global attention's coop CTAs vs the 8-warp
+    verify kernel (Cuda.vmma: from which context). All eager (a graph keeps what it captured). -> 'mma_from' (the
+    first measured context where the verify kernel's W = 16 step is faster; None: never) and 'ratio' (eager step ms
+    W / W = 1 with that choice): data/verify_cost.json, spec.py's cost table and model.load_verify_mma_from."""
+    import model
+    e = c.eng
+    cu = e.m.cuda
+    ctxs = {'short': 512, '32k': 32768, '128k': 131072, '1M': (1 << 20) - 64} if c.gpu else {'short': 64, '4k': 4096}
+    reps = 5 if c.gpu else 1
+    out, eag = {}, {}
+
+    def eager(gs, **kw):
+        keep = {k: getattr(model, k) if k == 'VERIFY_CTA' else getattr(cu, k) for k in kw}
+        try:
+            for k, v in kw.items():
+                setattr(model if k == 'VERIFY_CTA' else cu, k, v)
             fwd = lambda: e.m.forward(gs)  # noqa: E731
             fwd()
-            key = cu.last[:2]
-            L = cu.logits_buf
-            Bk, W, _ = cu.last
-            sargs = wa._greedy_args(c, Bk * W)
-
-            def stepf():
-                fwd()
-                cu.ops.sample(L[:Bk * W], *sargs)
-                if c.gpu:
-                    e.samp.htok[:Bk * W].copy_(e.samp.tok[:Bk * W], non_blocking=True)
-            with NoGraph(cu.graphs, key):
+            with NoGraph(cu.graphs, cu.last[:2]):
                 calls = timed(c, fwd, reps)
-                eager = wall_us(c, fwd, reps)
-            r = summarize(c, calls)
-            r.update(eager_ms=round(eager / 1e3, 3), graph_ms=round(wall_us(c, fwd, 2 * reps) / 1e3, 3) if key in
-                     cu.graphs else None, step_ms=round(wa._wall(c, stepf, 2 * reps) / 1e3, 3),
-                     sampler_us=round(wall_us(c, lambda: cu.ops.sample(L[:Bk * W], *sargs), reps), 1),
-                     split=ctx // (model.kref.SPLIT * model.G_GLOBAL) + 1 > cu.jb.get(key, cu.jg))
-            out[f'{name} B={B}'] = r
-            print(f'  decode {name} B={B}: step {r["step_ms"]} ms, graph {r["graph_ms"]}, eager {r["eager_ms"]}, '
-                  f'ops sum {r["ops_sum_ms"]} ({r["launches"]} launches); top: '
-                  + ', '.join(f'{n} {v}' for n, v in list(r['by_op_ms'].items())[:5]), flush=True)
+                t = wall_us(c, fwd, reps) / 1e3
+            return t, sum(us for n, us in calls if n.startswith('attention:')) / 1e3
+        finally:
+            for k, v in keep.items():
+                setattr(model if k == 'VERIFY_CTA' else cu, k, v)
+    for name, ctx in ctxs.items():
+        if ctx >= e.max_ctx:
+            continue
+        for W in model.BUCKETS_W:
+            if W > cu.W:
+                continue
+            gs = wa._synthetic(c, 1, ctx)
+            g = gs[0]
+            g.hids = g.ids = list(range(1000, 1000 + W))
+            g.logits = 'all' if W > 1 else 'last'
+            out[f'{name} W={W}'] = _decode_case(c, gs, f'verify {name} W={W}', reps)
+            if W == 1:
+                eag[ctx, 1] = eager(gs)[0]
+                continue
+            for lab, kw in (('old (one CTA of W rows)', dict(VERIFY_CTA=0)), ('4-row CTAs', dict(VERIFY_CTA=4)),
+                            ('per-row, coop', dict(VERIFY_CTA=1, vmma=model.COOP2_NEVER)),
+                            ('per-row, verify kernel', dict(VERIFY_CTA=1, vmma=1))):
+                t, att = eager(gs, **kw)
+                eag[ctx, W, lab] = t
+                out[f'{name} W={W} {lab}'] = dict(eager_ms=round(t, 3), attention_ms=round(att, 3))
+                print(f'  verify {name} W={W} {lab}: eager {t:.3f} ms, attention {att:.3f} ms', flush=True)
+    ms = sorted(ctx for ctx, *r in eag if r == [1])
+    mma_from = next((ctx for ctx in ms if (ctx, 16, 'per-row, verify kernel') in eag and
+                     eag[ctx, 16, 'per-row, verify kernel'] < eag[ctx, 16, 'per-row, coop']), None)
+    ratio = {}
+    for ctx in ms:
+        for W in (16, 32):
+            lab = 'per-row, verify kernel' if mma_from is not None and ctx >= mma_from else 'per-row, coop'
+            if (ctx, W, lab) in eag:
+                ratio[f'{ctx}:{W}'] = round(eag[ctx, W, lab] / eag[ctx, 1], 3)
+    print(f'  verify: 8-warp kernel from {mma_from} keys; step W / W=1 = {ratio}', flush=True)
+    out.update(ratio=ratio, mma_from=mma_from)
     return True, out
 
 
@@ -300,6 +372,47 @@ def step_trace(c):
     return True, dict(path=os.path.relpath(path, ROOT), events=len(prof.events()))
 
 
+def step_tree(c):
+    """Tree spec cost on the plain path (after window A's 10.74 -> 11.44 ms short B = 1 regression): the graph-
+    replayed W = 1 step (no tmask: the plain coop kernels), then eager B = 1 steps at W = 1 / 16 with the backend's
+    tree flag off vs on (W = 16 on: linear masks 1, 11, 111, ... through tmask = the TREE kernel instantiations):
+    step and attention ms, and the logits of on == off bit for bit (a linear mask reads keys in place)."""
+    import model
+    e = c.eng
+    cu = e.m.cuda
+    ctxs = {'short': 512, '32k': 32768} if c.gpu else {'short': 64}
+    reps = 5 if c.gpu else 1
+    out, ok = {}, True
+    out['short W=1 graph'] = _decode_case(c, wa._synthetic(c, 1, ctxs['short']), 'tree: plain decode short W=1', reps)
+    for name, ctx in ctxs.items():
+        for W in (1, 16):
+            lg = {}
+            for tree in (0, 15):
+                gs = wa._synthetic(c, 1, ctx)
+                g = gs[0]
+                g.hids = g.ids = list(range(1000, 1000 + W))
+                g.logits = 'all' if W > 1 else 'last'
+                if tree and W > 1:
+                    g.tree = (list(range(W)), [(1 << (r + 1)) - 1 for r in range(W)])
+                keep, cu.tree = cu.tree, tree
+                try:
+                    fwd = lambda: e.m.forward(gs)  # noqa: E731
+                    fwd()
+                    lg[tree] = g.out.clone()
+                    with NoGraph(cu.graphs, cu.last[:2]):
+                        calls = timed(c, fwd, reps)
+                        t = wall_us(c, fwd, reps) / 1e3
+                finally:
+                    cu.tree = keep
+                att = sum(us for n_, us in calls if n_.startswith('attention:')) / 1e3
+                out[f'{name} W={W} tree={tree}'] = dict(eager_ms=round(t, 3), attention_ms=round(att, 3))
+                print(f'  tree {name} W={W} tree={tree}: eager {t:.3f} ms, attention {att:.3f} ms', flush=True)
+            same = torch.equal(lg[0], lg[15])
+            ok &= same
+            print(f'  tree {name} W={W}: logits tree on == off: {same}', flush=True)
+    return ok, out
+
+
 FN = {n: globals()['step_' + n] for n, _ in STEPS}
 
 
@@ -349,6 +462,17 @@ def main():
             bad += not ok
             if not ok and n == 'load':
                 break
+    v, dft = res.get('verify', {}), res.get('drafter', {})
+    if v.get('ok') and dft.get('ok') and not (a.old or a.r1):  # spec perf: spec.py's verify cost table
+        vr = v['result']
+        draft = dft['result']['A=1']['replay_ms'] / vr['short W=1']['step_ms']
+        cpath = os.path.join(a.tiny, 'verify_cost.json') if a.tiny else os.path.join(ROOT, 'data', 'verify_cost.json')
+        with open(cpath, 'w') as f:
+            json.dump(dict(ratio=vr['ratio'], draft=round(draft, 3), mma_from=vr['mma_from'],
+                           note='spec.py: verify step ms (W rows, B = 1) / W = 1 step ms per context; drafter '
+                                'round (A = 1) / plain step; mma_from: context from which verify groups use the '
+                                '8-warp global attention kernel; tests/gpu_profile.py -k verify drafter'), f, indent=1)
+        print(f'verify cost table -> {os.path.relpath(cpath, ROOT)} (draft {draft:.3f})')
     path = os.path.join(a.tiny, 'gpu_profile.json') if a.tiny else OUT
     if a.old or a.r1:
         path = path.replace('.json', '_old.json' if a.old else '_r1.json')

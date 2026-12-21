@@ -1,0 +1,1609 @@
+{
+ "load": {
+  "ok": true,
+  "seconds": 32.1,
+  "result": {
+   "seconds": 32.1,
+   "pool_tokens": 2097152,
+   "graphs": 12,
+   "free_gib": 3.7
+  }
+ },
+ "verify": {
+  "ok": true,
+  "seconds": 23.9,
+  "result": {
+   "short W=1": {
+    "ops_sum_ms": 15.403,
+    "launches": 476,
+    "by_op_ms": {
+     "gemm:gu": 5.349,
+     "gemm:down": 2.556,
+     "gemm:qkvg": 1.439,
+     "gemm:o": 1.329,
+     "post_attn(+act quant)": 1.281,
+     "attention:sliding:decode": 1.208,
+     "qkvg_post": 0.676,
+     "attention:global:decode": 0.473,
+     "gemm:lm_head": 0.454,
+     "post_mlp(+next prenorm)": 0.272,
+     "down_act_quant": 0.159,
+     "head_norm_rope": 0.14,
+     "embed_rows": 0.038,
+     "prenorm": 0.028
+    },
+    "pre_us": [
+     [
+      "embed_rows",
+      38.5
+     ],
+     [
+      "prenorm",
+      27.6
+     ]
+    ],
+    "post_us": [
+     [
+      "gemm:lm_head",
+      454.3
+     ]
+    ],
+    "global_layer_us": [
+     [
+      "gemm:qkvg",
+      26.8
+     ],
+     [
+      "qkvg_post",
+      11.8
+     ],
+     [
+      "attention:global:decode",
+      38.5
+     ],
+     [
+      "gemm:o",
+      26.3
+     ],
+     [
+      "post_attn(+act quant)",
+      24.8
+     ],
+     [
+      "gemm:gu",
+      103.3
+     ],
+     [
+      "down_act_quant",
+      2.9
+     ],
+     [
+      "gemm:down",
+      48.8
+     ],
+     [
+      "post_mlp(+next prenorm)",
+      5.1
+     ]
+    ],
+    "sliding_layer_us": [
+     [
+      "gemm:qkvg",
+      38.6
+     ],
+     [
+      "qkvg_post",
+      28.6
+     ],
+     [
+      "attention:sliding:decode",
+      32.2
+     ],
+     [
+      "gemm:o",
+      26.3
+     ],
+     [
+      "post_attn(+act quant)",
+      25.9
+     ],
+     [
+      "gemm:gu",
+      105.5
+     ],
+     [
+      "down_act_quant",
+      3.1
+     ],
+     [
+      "gemm:down",
+      48.8
+     ],
+     [
+      "post_mlp(+next prenorm)",
+      7.0
+     ]
+    ],
+    "eager_ms": 10.939,
+    "graph_ms": 10.763,
+    "step_ms": 11.048,
+    "sampler_us": 41.5,
+    "split": false
+   },
+   "short W=16": {
+    "ops_sum_ms": 12.834,
+    "launches": 476,
+    "by_op_ms": {
+     "gemm:gu": 5.057,
+     "gemm:down": 2.619,
+     "gemm:qkvg": 1.381,
+     "gemm:o": 0.826,
+     "attention:sliding:decode": 0.629,
+     "post_attn(+act quant)": 0.508,
+     "gemm:lm_head": 0.465,
+     "attention:global:decode": 0.448,
+     "post_mlp(+next prenorm)": 0.373,
+     "qkvg_post": 0.296,
+     "down_act_quant": 0.167,
+     "embed_rows": 0.029,
+     "prenorm": 0.02,
+     "head_norm_rope": 0.017
+    },
+    "pre_us": [
+     [
+      "embed_rows",
+      29.5
+     ],
+     [
+      "prenorm",
+      19.8
+     ]
+    ],
+    "post_us": [
+     [
+      "gemm:lm_head",
+      464.5
+     ]
+    ],
+    "global_layer_us": [
+     [
+      "gemm:qkvg",
+      25.9
+     ],
+     [
+      "qkvg_post",
+      5.1
+     ],
+     [
+      "attention:global:decode",
+      36.5
+     ],
+     [
+      "gemm:o",
+      17.4
+     ],
+     [
+      "post_attn(+act quant)",
+      9.3
+     ],
+     [
+      "gemm:gu",
+      97.5
+     ],
+     [
+      "down_act_quant",
+      3.1
+     ],
+     [
+      "gemm:down",
+      50.4
+     ],
+     [
+      "post_mlp(+next prenorm)",
+      7.2
+     ]
+    ],
+    "sliding_layer_us": [
+     [
+      "gemm:qkvg",
+      37.0
+     ],
+     [
+      "qkvg_post",
+      9.2
+     ],
+     [
+      "attention:sliding:decode",
+      29.8
+     ],
+     [
+      "gemm:o",
+      23.7
+     ],
+     [
+      "post_attn(+act quant)",
+      17.5
+     ],
+     [
+      "gemm:gu",
+      105.4
+     ],
+     [
+      "down_act_quant",
+      3.2
+     ],
+     [
+      "gemm:down",
+      50.8
+     ],
+     [
+      "post_mlp(+next prenorm)",
+      7.2
+     ]
+    ],
+    "eager_ms": 11.557,
+    "graph_ms": 11.418,
+    "step_ms": 11.775,
+    "sampler_us": 46.8,
+    "split": false
+   },
+   "short W=16 old (one CTA of W rows)": {
+    "eager_ms": 19.99,
+    "attention_ms": 9.623
+   },
+   "short W=16 4-row CTAs": {
+    "eager_ms": 13.072,
+    "attention_ms": 3.29
+   },
+   "short W=16 per-row, coop": {
+    "eager_ms": 11.654,
+    "attention_ms": 1.982
+   },
+   "short W=16 per-row, verify kernel": {
+    "eager_ms": 12.208,
+    "attention_ms": 2.455
+   },
+   "short W=32": {
+    "ops_sum_ms": 14.458,
+    "launches": 476,
+    "by_op_ms": {
+     "gemm:gu": 5.263,
+     "gemm:down": 2.752,
+     "gemm:qkvg": 1.836,
+     "gemm:o": 1.149,
+     "attention:global:decode": 0.823,
+     "attention:sliding:decode": 0.688,
+     "post_attn(+act quant)": 0.505,
+     "gemm:lm_head": 0.495,
+     "post_mlp(+next prenorm)": 0.38,
+     "qkvg_post": 0.322,
+     "down_act_quant": 0.177,
+     "embed_rows": 0.03,
+     "prenorm": 0.018,
+     "head_norm_rope": 0.018
+    },
+    "pre_us": [
+     [
+      "embed_rows",
+      29.9
+     ],
+     [
+      "prenorm",
+      18.1
+     ]
+    ],
+    "post_us": [
+     [
+      "gemm:lm_head",
+      495.3
+     ]
+    ],
+    "global_layer_us": [
+     [
+      "gemm:qkvg",
+      34.0
+     ],
+     [
+      "qkvg_post",
+      5.1
+     ],
+     [
+      "attention:global:decode",
+      65.2
+     ],
+     [
+      "gemm:o",
+      21.6
+     ],
+     [
+      "post_attn(+act quant)",
+      9.4
+     ],
+     [
+      "gemm:gu",
+      101.6
+     ],
+     [
+      "down_act_quant",
+      3.1
+     ],
+     [
+      "gemm:down",
+      52.4
+     ],
+     [
+      "post_mlp(+next prenorm)",
+      7.2
+     ]
+    ],
+    "sliding_layer_us": [
+     [
+      "gemm:qkvg",
+      43.8
+     ],
+     [
+      "qkvg_post",
+      7.8
+     ],
+     [
+      "attention:sliding:decode",
+      30.0
+     ],
+     [
+      "gemm:o",
+      30.1
+     ],
+     [
+      "post_attn(+act quant)",
+      10.2
+     ],
+     [
+      "gemm:gu",
+      108.8
+     ],
+     [
+      "down_act_quant",
+      3.1
+     ],
+     [
+      "gemm:down",
+      52.9
+     ],
+     [
+      "post_mlp(+next prenorm)",
+      7.3
+     ]
+    ],
+    "eager_ms": 13.44,
+    "graph_ms": 13.302,
+    "step_ms": 13.745,
+    "sampler_us": 48.4,
+    "split": false
+   },
+   "short W=32 old (one CTA of W rows)": {
+    "eager_ms": 30.445,
+    "attention_ms": 18.892
+   },
+   "short W=32 4-row CTAs": {
+    "eager_ms": 14.334,
+    "attention_ms": 3.334
+   },
+   "short W=32 per-row, coop": {
+    "eager_ms": 13.505,
+    "attention_ms": 2.19
+   },
+   "short W=32 per-row, verify kernel": {
+    "eager_ms": 14.192,
+    "attention_ms": 2.057
+   },
+   "32k W=1": {
+    "ops_sum_ms": 13.495,
+    "launches": 476,
+    "by_op_ms": {
+     "gemm:gu": 4.87,
+     "gemm:down": 2.594,
+     "gemm:qkvg": 1.365,
+     "attention:global:decode": 1.328,
+     "gemm:o": 0.825,
+     "attention:sliding:decode": 0.628,
+     "post_attn(+act quant)": 0.504,
+     "gemm:lm_head": 0.454,
+     "post_mlp(+next prenorm)": 0.345,
+     "qkvg_post": 0.34,
+     "down_act_quant": 0.184,
+     "embed_rows": 0.024,
+     "head_norm_rope": 0.019,
+     "prenorm": 0.016
+    },
+    "pre_us": [
+     [
+      "embed_rows",
+      23.7
+     ],
+     [
+      "prenorm",
+      16.0
+     ]
+    ],
+    "post_us": [
+     [
+      "gemm:lm_head",
+      454.3
+     ]
+    ],
+    "global_layer_us": [
+     [
+      "gemm:qkvg",
+      26.2
+     ],
+     [
+      "qkvg_post",
+      5.2
+     ],
+     [
+      "attention:global:decode",
+      101.9
+     ],
+     [
+      "gemm:o",
+      15.5
+     ],
+     [
+      "post_attn(+act quant)",
+      9.4
+     ],
+     [
+      "gemm:gu",
+      93.3
+     ],
+     [
+      "down_act_quant",
+      3.0
+     ],
+     [
+      "gemm:down",
+      50.4
+     ],
+     [
+      "post_mlp(+next prenorm)",
+      5.2
+     ]
+    ],
+    "sliding_layer_us": [
+     [
+      "gemm:qkvg",
+      32.7
+     ],
+     [
+      "qkvg_post",
+      7.1
+     ],
+     [
+      "attention:sliding:decode",
+      25.3
+     ],
+     [
+      "gemm:o",
+      20.8
+     ],
+     [
+      "post_attn(+act quant)",
+      15.6
+     ],
+     [
+      "gemm:gu",
+      97.8
+     ],
+     [
+      "down_act_quant",
+      4.8
+     ],
+     [
+      "gemm:down",
+      48.8
+     ],
+     [
+      "post_mlp(+next prenorm)",
+      5.3
+     ]
+    ],
+    "eager_ms": 12.018,
+    "graph_ms": 11.846,
+    "step_ms": 12.115,
+    "sampler_us": 40.3,
+    "split": false
+   },
+   "32k W=16": {
+    "ops_sum_ms": 17.036,
+    "launches": 476,
+    "by_op_ms": {
+     "gemm:gu": 5.056,
+     "attention:global:decode": 4.473,
+     "gemm:down": 2.63,
+     "gemm:qkvg": 1.389,
+     "gemm:o": 0.853,
+     "attention:sliding:decode": 0.708,
+     "post_attn(+act quant)": 0.512,
+     "gemm:lm_head": 0.466,
+     "post_mlp(+next prenorm)": 0.363,
+     "qkvg_post": 0.335,
+     "down_act_quant": 0.186,
+     "embed_rows": 0.03,
+     "prenorm": 0.018,
+     "head_norm_rope": 0.017
+    },
+    "pre_us": [
+     [
+      "embed_rows",
+      29.9
+     ],
+     [
+      "prenorm",
+      17.5
+     ]
+    ],
+    "post_us": [
+     [
+      "gemm:lm_head",
+      465.6
+     ]
+    ],
+    "global_layer_us": [
+     [
+      "gemm:qkvg",
+      25.9
+     ],
+     [
+      "qkvg_post",
+      5.3
+     ],
+     [
+      "attention:global:decode",
+      345.8
+     ],
+     [
+      "gemm:o",
+      16.8
+     ],
+     [
+      "post_attn(+act quant)",
+      9.3
+     ],
+     [
+      "gemm:gu",
+      97.5
+     ],
+     [
+      "down_act_quant",
+      3.0
+     ],
+     [
+      "gemm:down",
+      50.4
+     ],
+     [
+      "post_mlp(+next prenorm)",
+      7.3
+     ]
+    ],
+    "sliding_layer_us": [
+     [
+      "gemm:qkvg",
+      36.3
+     ],
+     [
+      "qkvg_post",
+      7.7
+     ],
+     [
+      "attention:sliding:decode",
+      28.8
+     ],
+     [
+      "gemm:o",
+      23.1
+     ],
+     [
+      "post_attn(+act quant)",
+      15.8
+     ],
+     [
+      "gemm:gu",
+      103.6
+     ],
+     [
+      "down_act_quant",
+      3.1
+     ],
+     [
+      "gemm:down",
+      50.8
+     ],
+     [
+      "post_mlp(+next prenorm)",
+      7.3
+     ]
+    ],
+    "eager_ms": 15.554,
+    "graph_ms": 15.416,
+    "step_ms": 15.713,
+    "sampler_us": 44.1,
+    "split": false
+   },
+   "32k W=16 old (one CTA of W rows)": {
+    "eager_ms": 31.37,
+    "attention_ms": 21.009
+   },
+   "32k W=16 4-row CTAs": {
+    "eager_ms": 16.065,
+    "attention_ms": 5.718
+   },
+   "32k W=16 per-row, coop": {
+    "eager_ms": 13.82,
+    "attention_ms": 3.455
+   },
+   "32k W=16 per-row, verify kernel": {
+    "eager_ms": 15.561,
+    "attention_ms": 5.183
+   },
+   "32k W=32": {
+    "ops_sum_ms": 18.919,
+    "launches": 476,
+    "by_op_ms": {
+     "gemm:gu": 5.259,
+     "attention:global:decode": 4.794,
+     "gemm:down": 2.752,
+     "gemm:qkvg": 1.842,
+     "gemm:o": 1.148,
+     "attention:sliding:decode": 1.111,
+     "post_attn(+act quant)": 0.51,
+     "gemm:lm_head": 0.498,
+     "post_mlp(+next prenorm)": 0.385,
+     "qkvg_post": 0.356,
+     "down_act_quant": 0.185,
+     "embed_rows": 0.042,
+     "prenorm": 0.019,
+     "head_norm_rope": 0.018
+    },
+    "pre_us": [
+     [
+      "embed_rows",
+      41.6
+     ],
+     [
+      "prenorm",
+      18.9
+     ]
+    ],
+    "post_us": [
+     [
+      "gemm:lm_head",
+      498.3
+     ]
+    ],
+    "global_layer_us": [
+     [
+      "gemm:qkvg",
+      34.0
+     ],
+     [
+      "qkvg_post",
+      5.2
+     ],
+     [
+      "attention:global:decode",
+      370.3
+     ],
+     [
+      "gemm:o",
+      23.2
+     ],
+     [
+      "post_attn(+act quant)",
+      9.4
+     ],
+     [
+      "gemm:gu",
+      101.6
+     ],
+     [
+      "down_act_quant",
+      3.5
+     ],
+     [
+      "gemm:down",
+      52.9
+     ],
+     [
+      "post_mlp(+next prenorm)",
+      7.3
+     ]
+    ],
+    "sliding_layer_us": [
+     [
+      "gemm:qkvg",
+      45.5
+     ],
+     [
+      "qkvg_post",
+      8.2
+     ],
+     [
+      "attention:sliding:decode",
+      40.3
+     ],
+     [
+      "gemm:o",
+      24.5
+     ],
+     [
+      "post_attn(+act quant)",
+      17.2
+     ],
+     [
+      "gemm:gu",
+      111.1
+     ],
+     [
+      "down_act_quant",
+      2.9
+     ],
+     [
+      "gemm:down",
+      52.9
+     ],
+     [
+      "post_mlp(+next prenorm)",
+      7.2
+     ]
+    ],
+    "eager_ms": 17.906,
+    "graph_ms": 17.758,
+    "step_ms": 18.064,
+    "sampler_us": 45.7,
+    "split": false
+   },
+   "32k W=32 old (one CTA of W rows)": {
+    "eager_ms": 52.831,
+    "attention_ms": 41.356
+   },
+   "32k W=32 4-row CTAs": {
+    "eager_ms": 17.323,
+    "attention_ms": 5.771
+   },
+   "32k W=32 per-row, coop": {
+    "eager_ms": 18.384,
+    "attention_ms": 6.455
+   },
+   "32k W=32 per-row, verify kernel": {
+    "eager_ms": 17.936,
+    "attention_ms": 5.914
+   },
+   "128k W=1": {
+    "ops_sum_ms": 13.574,
+    "launches": 476,
+    "by_op_ms": {
+     "gemm:gu": 4.873,
+     "gemm:down": 2.591,
+     "attention:global:decode": 1.379,
+     "gemm:qkvg": 1.372,
+     "gemm:o": 0.832,
+     "attention:sliding:decode": 0.627,
+     "post_attn(+act quant)": 0.514,
+     "gemm:lm_head": 0.453,
+     "qkvg_post": 0.353,
+     "post_mlp(+next prenorm)": 0.335,
+     "down_act_quant": 0.178,
+     "embed_rows": 0.031,
+     "prenorm": 0.018,
+     "head_norm_rope": 0.018
+    },
+    "pre_us": [
+     [
+      "embed_rows",
+      31.5
+     ],
+     [
+      "prenorm",
+      18.3
+     ]
+    ],
+    "post_us": [
+     [
+      "gemm:lm_head",
+      453.3
+     ]
+    ],
+    "global_layer_us": [
+     [
+      "gemm:qkvg",
+      26.2
+     ],
+     [
+      "qkvg_post",
+      5.3
+     ],
+     [
+      "attention:global:decode",
+      106.1
+     ],
+     [
+      "gemm:o",
+      15.3
+     ],
+     [
+      "post_attn(+act quant)",
+      9.3
+     ],
+     [
+      "gemm:gu",
+      93.4
+     ],
+     [
+      "down_act_quant",
+      3.1
+     ],
+     [
+      "gemm:down",
+      50.2
+     ],
+     [
+      "post_mlp(+next prenorm)",
+      5.2
+     ]
+    ],
+    "sliding_layer_us": [
+     [
+      "gemm:qkvg",
+      35.5
+     ],
+     [
+      "qkvg_post",
+      8.3
+     ],
+     [
+      "attention:sliding:decode",
+      27.2
+     ],
+     [
+      "gemm:o",
+      22.7
+     ],
+     [
+      "post_attn(+act quant)",
+      17.5
+     ],
+     [
+      "gemm:gu",
+      100.1
+     ],
+     [
+      "down_act_quant",
+      3.0
+     ],
+     [
+      "gemm:down",
+      48.8
+     ],
+     [
+      "post_mlp(+next prenorm)",
+      5.2
+     ]
+    ],
+    "eager_ms": 12.142,
+    "graph_ms": 11.904,
+    "step_ms": 12.078,
+    "sampler_us": 41.0,
+    "split": false
+   },
+   "128k W=16": {
+    "ops_sum_ms": 17.164,
+    "launches": 476,
+    "by_op_ms": {
+     "gemm:gu": 5.054,
+     "attention:global:decode": 4.556,
+     "gemm:down": 2.631,
+     "gemm:qkvg": 1.396,
+     "gemm:o": 0.873,
+     "attention:sliding:decode": 0.707,
+     "post_attn(+act quant)": 0.51,
+     "gemm:lm_head": 0.469,
+     "post_mlp(+next prenorm)": 0.37,
+     "qkvg_post": 0.353,
+     "down_act_quant": 0.186,
+     "embed_rows": 0.025,
+     "head_norm_rope": 0.017,
+     "prenorm": 0.016
+    },
+    "pre_us": [
+     [
+      "embed_rows",
+      25.1
+     ],
+     [
+      "prenorm",
+      16.1
+     ]
+    ],
+    "post_us": [
+     [
+      "gemm:lm_head",
+      468.6
+     ]
+    ],
+    "global_layer_us": [
+     [
+      "gemm:qkvg",
+      26.3
+     ],
+     [
+      "qkvg_post",
+      5.3
+     ],
+     [
+      "attention:global:decode",
+      351.4
+     ],
+     [
+      "gemm:o",
+      16.7
+     ],
+     [
+      "post_attn(+act quant)",
+      9.4
+     ],
+     [
+      "gemm:gu",
+      97.5
+     ],
+     [
+      "down_act_quant",
+      3.1
+     ],
+     [
+      "gemm:down",
+      50.8
+     ],
+     [
+      "post_mlp(+next prenorm)",
+      7.3
+     ]
+    ],
+    "sliding_layer_us": [
+     [
+      "gemm:qkvg",
+      34.7
+     ],
+     [
+      "qkvg_post",
+      8.2
+     ],
+     [
+      "attention:sliding:decode",
+      27.5
+     ],
+     [
+      "gemm:o",
+      23.2
+     ],
+     [
+      "post_attn(+act quant)",
+      15.3
+     ],
+     [
+      "gemm:gu",
+      106.0
+     ],
+     [
+      "down_act_quant",
+      3.1
+     ],
+     [
+      "gemm:down",
+      50.8
+     ],
+     [
+      "post_mlp(+next prenorm)",
+      7.2
+     ]
+    ],
+    "eager_ms": 15.665,
+    "graph_ms": 15.509,
+    "step_ms": 15.769,
+    "sampler_us": 43.9,
+    "split": false
+   },
+   "128k W=16 old (one CTA of W rows)": {
+    "eager_ms": 32.18,
+    "attention_ms": 21.784
+   },
+   "128k W=16 4-row CTAs": {
+    "eager_ms": 19.741,
+    "attention_ms": 9.346
+   },
+   "128k W=16 per-row, coop": {
+    "eager_ms": 18.029,
+    "attention_ms": 7.629
+   },
+   "128k W=16 per-row, verify kernel": {
+    "eager_ms": 15.668,
+    "attention_ms": 5.265
+   },
+   "128k W=32": {
+    "ops_sum_ms": 23.138,
+    "launches": 476,
+    "by_op_ms": {
+     "attention:global:decode": 8.955,
+     "gemm:gu": 5.255,
+     "gemm:down": 2.751,
+     "gemm:qkvg": 1.859,
+     "gemm:o": 1.157,
+     "attention:sliding:decode": 1.114,
+     "post_attn(+act quant)": 0.512,
+     "gemm:lm_head": 0.5,
+     "post_mlp(+next prenorm)": 0.384,
+     "qkvg_post": 0.363,
+     "down_act_quant": 0.191,
+     "embed_rows": 0.056,
+     "prenorm": 0.021,
+     "head_norm_rope": 0.018
+    },
+    "pre_us": [
+     [
+      "embed_rows",
+      55.7
+     ],
+     [
+      "prenorm",
+      20.9
+     ]
+    ],
+    "post_us": [
+     [
+      "gemm:lm_head",
+      500.4
+     ]
+    ],
+    "global_layer_us": [
+     [
+      "gemm:qkvg",
+      34.0
+     ],
+     [
+      "qkvg_post",
+      5.2
+     ],
+     [
+      "attention:global:decode",
+      689.9
+     ],
+     [
+      "gemm:o",
+      24.0
+     ],
+     [
+      "post_attn(+act quant)",
+      9.9
+     ],
+     [
+      "gemm:gu",
+      102.0
+     ],
+     [
+      "down_act_quant",
+      3.7
+     ],
+     [
+      "gemm:down",
+      52.8
+     ],
+     [
+      "post_mlp(+next prenorm)",
+      7.3
+     ]
+    ],
+    "sliding_layer_us": [
+     [
+      "gemm:qkvg",
+      47.2
+     ],
+     [
+      "qkvg_post",
+      8.4
+     ],
+     [
+      "attention:sliding:decode",
+      43.6
+     ],
+     [
+      "gemm:o",
+      24.1
+     ],
+     [
+      "post_attn(+act quant)",
+      16.7
+     ],
+     [
+      "gemm:gu",
+      111.8
+     ],
+     [
+      "down_act_quant",
+      3.0
+     ],
+     [
+      "gemm:down",
+      52.9
+     ],
+     [
+      "post_mlp(+next prenorm)",
+      7.3
+     ]
+    ],
+    "eager_ms": 22.215,
+    "graph_ms": 21.936,
+    "step_ms": 22.27,
+    "sampler_us": 44.8,
+    "split": false
+   },
+   "128k W=32 old (one CTA of W rows)": {
+    "eager_ms": 54.706,
+    "attention_ms": 43.091
+   },
+   "128k W=32 4-row CTAs": {
+    "eager_ms": 27.173,
+    "attention_ms": 15.479
+   },
+   "128k W=32 per-row, coop": {
+    "eager_ms": 25.422,
+    "attention_ms": 13.372
+   },
+   "128k W=32 per-row, verify kernel": {
+    "eager_ms": 22.149,
+    "attention_ms": 10.069
+   },
+   "1M W=1": {
+    "ops_sum_ms": 17.121,
+    "launches": 476,
+    "by_op_ms": {
+     "gemm:gu": 4.876,
+     "attention:global:decode": 4.792,
+     "gemm:down": 2.601,
+     "gemm:qkvg": 1.383,
+     "gemm:o": 0.836,
+     "attention:sliding:decode": 0.657,
+     "post_attn(+act quant)": 0.517,
+     "gemm:lm_head": 0.454,
+     "qkvg_post": 0.365,
+     "post_mlp(+next prenorm)": 0.359,
+     "down_act_quant": 0.188,
+     "embed_rows": 0.053,
+     "prenorm": 0.021,
+     "head_norm_rope": 0.019
+    },
+    "pre_us": [
+     [
+      "embed_rows",
+      53.0
+     ],
+     [
+      "prenorm",
+      20.6
+     ]
+    ],
+    "post_us": [
+     [
+      "gemm:lm_head",
+      454.3
+     ]
+    ],
+    "global_layer_us": [
+     [
+      "gemm:qkvg",
+      26.3
+     ],
+     [
+      "qkvg_post",
+      5.0
+     ],
+     [
+      "attention:global:decode",
+      366.6
+     ],
+     [
+      "gemm:o",
+      17.3
+     ],
+     [
+      "post_attn(+act quant)",
+      9.5
+     ],
+     [
+      "gemm:gu",
+      93.4
+     ],
+     [
+      "down_act_quant",
+      3.0
+     ],
+     [
+      "gemm:down",
+      48.8
+     ],
+     [
+      "post_mlp(+next prenorm)",
+      6.9
+     ]
+    ],
+    "sliding_layer_us": [
+     [
+      "gemm:qkvg",
+      38.3
+     ],
+     [
+      "qkvg_post",
+      15.4
+     ],
+     [
+      "attention:sliding:decode",
+      29.7
+     ],
+     [
+      "gemm:o",
+      23.3
+     ],
+     [
+      "post_attn(+act quant)",
+      20.3
+     ],
+     [
+      "gemm:gu",
+      101.7
+     ],
+     [
+      "down_act_quant",
+      3.1
+     ],
+     [
+      "gemm:down",
+      48.6
+     ],
+     [
+      "post_mlp(+next prenorm)",
+      5.2
+     ]
+    ],
+    "eager_ms": 15.613,
+    "graph_ms": 15.309,
+    "step_ms": 15.52,
+    "sampler_us": 41.1,
+    "split": false
+   },
+   "1M W=16": {
+    "ops_sum_ms": 41.969,
+    "launches": 476,
+    "by_op_ms": {
+     "attention:global:decode": 29.299,
+     "gemm:gu": 5.061,
+     "gemm:down": 2.631,
+     "gemm:qkvg": 1.405,
+     "gemm:o": 0.872,
+     "attention:sliding:decode": 0.712,
+     "post_attn(+act quant)": 0.517,
+     "gemm:lm_head": 0.47,
+     "post_mlp(+next prenorm)": 0.372,
+     "qkvg_post": 0.359,
+     "down_act_quant": 0.189,
+     "embed_rows": 0.045,
+     "prenorm": 0.02,
+     "head_norm_rope": 0.018
+    },
+    "pre_us": [
+     [
+      "embed_rows",
+      45.2
+     ],
+     [
+      "prenorm",
+      19.7
+     ]
+    ],
+    "post_us": [
+     [
+      "gemm:lm_head",
+      469.7
+     ]
+    ],
+    "global_layer_us": [
+     [
+      "gemm:qkvg",
+      26.3
+     ],
+     [
+      "qkvg_post",
+      5.2
+     ],
+     [
+      "attention:global:decode",
+      2253.5
+     ],
+     [
+      "gemm:o",
+      17.7
+     ],
+     [
+      "post_attn(+act quant)",
+      9.9
+     ],
+     [
+      "gemm:gu",
+      97.6
+     ],
+     [
+      "down_act_quant",
+      3.7
+     ],
+     [
+      "gemm:down",
+      50.4
+     ],
+     [
+      "post_mlp(+next prenorm)",
+      7.4
+     ]
+    ],
+    "sliding_layer_us": [
+     [
+      "gemm:qkvg",
+      39.3
+     ],
+     [
+      "qkvg_post",
+      10.1
+     ],
+     [
+      "attention:sliding:decode",
+      31.0
+     ],
+     [
+      "gemm:o",
+      23.8
+     ],
+     [
+      "post_attn(+act quant)",
+      19.7
+     ],
+     [
+      "gemm:gu",
+      107.5
+     ],
+     [
+      "down_act_quant",
+      3.1
+     ],
+     [
+      "gemm:down",
+      50.5
+     ],
+     [
+      "post_mlp(+next prenorm)",
+      7.2
+     ]
+    ],
+    "eager_ms": 40.499,
+    "graph_ms": 40.265,
+    "step_ms": 40.642,
+    "sampler_us": 43.5,
+    "split": false
+   },
+   "1M W=16 old (one CTA of W rows)": {
+    "eager_ms": 74.89,
+    "attention_ms": 64.431
+   },
+   "1M W=16 4-row CTAs": {
+    "eager_ms": 57.824,
+    "attention_ms": 47.43
+   },
+   "1M W=16 per-row, coop": {
+    "eager_ms": 55.305,
+    "attention_ms": 44.009
+   },
+   "1M W=16 per-row, verify kernel": {
+    "eager_ms": 40.642,
+    "attention_ms": 30.164
+   },
+   "1M W=32": {
+    "ops_sum_ms": 68.745,
+    "launches": 476,
+    "by_op_ms": {
+     "attention:global:decode": 54.479,
+     "gemm:gu": 5.253,
+     "gemm:down": 2.76,
+     "gemm:qkvg": 1.872,
+     "gemm:o": 1.182,
+     "attention:sliding:decode": 1.123,
+     "post_attn(+act quant)": 0.527,
+     "gemm:lm_head": 0.499,
+     "post_mlp(+next prenorm)": 0.389,
+     "qkvg_post": 0.366,
+     "down_act_quant": 0.198,
+     "embed_rows": 0.058,
+     "prenorm": 0.021,
+     "head_norm_rope": 0.018
+    },
+    "pre_us": [
+     [
+      "embed_rows",
+      58.5
+     ],
+     [
+      "prenorm",
+      21.2
+     ]
+    ],
+    "post_us": [
+     [
+      "gemm:lm_head",
+      499.4
+     ]
+    ],
+    "global_layer_us": [
+     [
+      "gemm:qkvg",
+      34.0
+     ],
+     [
+      "qkvg_post",
+      5.3
+     ],
+     [
+      "attention:global:decode",
+      4190.5
+     ],
+     [
+      "gemm:o",
+      24.5
+     ],
+     [
+      "post_attn(+act quant)",
+      11.2
+     ],
+     [
+      "gemm:gu",
+      101.9
+     ],
+     [
+      "down_act_quant",
+      3.7
+     ],
+     [
+      "gemm:down",
+      52.9
+     ],
+     [
+      "post_mlp(+next prenorm)",
+      7.9
+     ]
+    ],
+    "sliding_layer_us": [
+     [
+      "gemm:qkvg",
+      47.1
+     ],
+     [
+      "qkvg_post",
+      8.2
+     ],
+     [
+      "attention:sliding:decode",
+      43.1
+     ],
+     [
+      "gemm:o",
+      27.9
+     ],
+     [
+      "post_attn(+act quant)",
+      18.6
+     ],
+     [
+      "gemm:gu",
+      110.7
+     ],
+     [
+      "down_act_quant",
+      3.1
+     ],
+     [
+      "gemm:down",
+      52.9
+     ],
+     [
+      "post_mlp(+next prenorm)",
+      7.2
+     ]
+    ],
+    "eager_ms": 67.777,
+    "graph_ms": 67.567,
+    "step_ms": 67.907,
+    "sampler_us": 44.2,
+    "split": false
+   },
+   "1M W=32 old (one CTA of W rows)": {
+    "eager_ms": 139.922,
+    "attention_ms": 128.172
+   },
+   "1M W=32 4-row CTAs": {
+    "eager_ms": 100.606,
+    "attention_ms": 88.667
+   },
+   "1M W=32 per-row, coop": {
+    "eager_ms": 100.961,
+    "attention_ms": 87.769
+   },
+   "1M W=32 per-row, verify kernel": {
+    "eager_ms": 67.77,
+    "attention_ms": 55.593
+   },
+   "ratio": {
+    "512:16": 1.059,
+    "512:32": 1.227,
+    "32768:16": 1.146,
+    "32768:32": 1.525,
+    "131072:16": 1.295,
+    "131072:32": 1.831,
+    "1048512:16": 2.603,
+    "1048512:32": 4.34
+   },
+   "mma_from": 131072
+  }
+ },
+ "drafter": {
+  "ok": true,
+  "seconds": 0.2,
+  "result": {
+   "A=1": {
+    "replay_ms": 3.007,
+    "eager_ms": 3.375,
+    "ops_sum_ms": 3.764,
+    "launches": 91,
+    "by_op_ms": {
+     "attention:drafter:decode": 0.622,
+     "gemm:39936": 0.582,
+     "gemm:o": 0.511,
+     "gemm:lm_head": 0.483,
+     "head_norm_rope": 0.37,
+     "drafter_conv": 0.27,
+     "vit_gemm": 0.269,
+     "gemm:6144": 0.211,
+     "topk_rows": 0.189,
+     "prenorm": 0.168,
+     "drafter_embed": 0.042,
+     "swiglu_bf16": 0.025,
+     "codebook_scores": 0.02
+    }
+   },
+   "A=4": {
+    "replay_ms": 4.629,
+    "eager_ms": 4.698,
+    "ops_sum_ms": 4.502,
+    "launches": 91,
+    "by_op_ms": {
+     "gemm:39936": 0.946,
+     "gemm:o": 0.92,
+     "gemm:lm_head": 0.813,
+     "attention:drafter:decode": 0.577,
+     "vit_gemm": 0.307,
+     "gemm:6144": 0.302,
+     "topk_rows": 0.212,
+     "drafter_conv": 0.135,
+     "head_norm_rope": 0.118,
+     "prenorm": 0.069,
+     "drafter_embed": 0.045,
+     "swiglu_bf16": 0.037,
+     "codebook_scores": 0.02
+    }
+   }
+  }
+ }
+}

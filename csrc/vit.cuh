@@ -44,7 +44,8 @@ __global__ void nvfp4_dequant_kernel(const uint8_t* __restrict__ c, const uint8_
 // C [M, N] = A [M, K] (bf16, row-major) . B [N, K]^T (bf16), fp32 accumulation; epilogue v = acc (* ws2) + bias,
 // then: fp32 store | fp32 residual add (res += v) | bf16(gelu(v)). CTA 128 x 128, 8 warps (2 x 4), k-step 32,
 // 3-stage cp.async, ldmatrix; rows padded to 80 B in smem. Requires K % 32 == 0, N % 128 == 0.
-enum VEpi : int { VE_F32 = 0, VE_RESID = 1, VE_GELU_BF16 = 2 };
+// VE_F32_DEC: VE_F32 through bf16_skinny_kernel below (any M; the drafter's small-M projections).
+enum VEpi : int { VE_F32 = 0, VE_RESID = 1, VE_GELU_BF16 = 2, VE_F32_DEC = 3 };
 
 struct VGemmArgs {
   const __nv_bfloat16* a;
@@ -132,6 +133,69 @@ __global__ void __launch_bounds__(256) vit_gemm_kernel(VGemmArgs p) {
         else if constexpr (EPI == VE_RESID) p.out[m * p.N + n] = __fadd_rn(p.out[m * p.N + n], v);
         else p.out_bf[m * p.N + n] = __float2bfloat16_rn(gelu_erf(v));
       }
+}
+
+// ------------------------------------------------------------------- bf16 GEMM, few rows (spec perf, VE_F32_DEC)
+// The drafter's conv kernel projections (N 1,664) and selector projection (N 256) over K 6,656 at M = 16 A rows: the
+// 128 x 128 CTA above gets 13 (2) CTAs and runs at ~100 GB/s. Here: swap-AB like w4a16_decode (weight rows = MMA M,
+// tokens = MMA N, the same per-lane k layout: lane t takes bytes [32 t, 32 t + 32) of each 64-k step of its row and of
+// the activation row), one CTA per 16 weight rows, its SK warps each take a fixed K slice (bounds from K only), then
+// the slices are summed in warp order through smem. An element's value depends only on its row, column and K, never
+// on M or its neighbours (batched == alone). M <= 8 NT per launch (the host loops over 64-row chunks).
+// Requires K % 64 == 0, N % 16 == 0.
+template <int NT, int SK>
+__global__ void __launch_bounds__(SK * 32) bf16_skinny_kernel(VGemmArgs p) {
+  __shared__ float red[SK][16][8 * NT];
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+  const int64_t n0 = int64_t(blockIdx.x) * 16;
+  const int KS = p.K / 64, s0 = warp * KS / SK, s1 = (warp + 1) * KS / SK;
+  const uint8_t* wg = reinterpret_cast<const uint8_t*>(p.b + (n0 + g) * p.K) + 32 * t;
+  const uint8_t* wh = wg + int64_t(8) * p.K * 2;
+  const uint8_t* xb = reinterpret_cast<const uint8_t*>(p.a) + 32 * t;
+  uint32_t xoff[NT];
+#pragma unroll
+  for (int j = 0; j < NT; ++j) xoff[j] = uint32_t(min(8 * j + g, p.M - 1)) * uint32_t(p.K) * 2u;
+  float acc[NT][4];
+#pragma unroll
+  for (int j = 0; j < NT; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.f;
+  uint4 nw[4];
+  if (s0 < s1) {
+    nw[0] = ldg_nc_v4(wg + s0 * 128); nw[1] = ldg_nc_v4(wg + s0 * 128 + 16);
+    nw[2] = ldg_nc_v4(wh + s0 * 128); nw[3] = ldg_nc_v4(wh + s0 * 128 + 16);
+  }
+  pdl_wait();
+  for (int s = s0; s < s1; ++s) {
+    uint4 cw[4] = {nw[0], nw[1], nw[2], nw[3]};
+    if (s + 1 < s1) {
+      nw[0] = ldg_nc_v4(wg + (s + 1) * 128); nw[1] = ldg_nc_v4(wg + (s + 1) * 128 + 16);
+      nw[2] = ldg_nc_v4(wh + (s + 1) * 128); nw[3] = ldg_nc_v4(wh + (s + 1) * 128 + 16);
+    }
+    const uint32_t* ag = reinterpret_cast<const uint32_t*>(&cw[0]);
+    const uint32_t* ah = reinterpret_cast<const uint32_t*>(&cw[2]);
+#pragma unroll
+    for (int j = 0; j < NT; ++j) {
+      uint4 x[2] = {ldg_v4(xb + xoff[j] + s * 128), ldg_v4(xb + xoff[j] + s * 128 + 16)};
+      const uint32_t* xw = reinterpret_cast<const uint32_t*>(&x[0]);
+#pragma unroll
+      for (int m = 0; m < 4; ++m) mma_bf16(acc[j], ag[2 * m], ah[2 * m], ag[2 * m + 1], ah[2 * m + 1], xw[2 * m], xw[2 * m + 1]);
+    }
+  }
+  pdl_launch();
+#pragma unroll
+  for (int j = 0; j < NT; ++j)
+#pragma unroll
+    for (int e = 0; e < 4; ++e) red[warp][g + 8 * (e >> 1)][8 * j + 2 * t + (e & 1)] = acc[j][e];
+  __syncthreads();
+  for (int i = threadIdx.x; i < 16 * 8 * NT; i += SK * 32) {
+    const int r = i / (8 * NT), m = i % (8 * NT);
+    if (m >= p.M) continue;
+    float v = red[0][r][m];
+#pragma unroll
+    for (int w = 1; w < SK; ++w) v = __fadd_rn(v, red[w][r][m]);
+    if (p.ws2 != 1.0f) v = __fmul_rn(v, p.ws2);
+    if (p.bias) v = __fadd_rn(v, p.bias[n0 + r]);
+    p.out[int64_t(m) * p.N + n0 + r] = v;
+  }
 }
 
 // ----------------------------------------------------------------------------- fp32 patch embedding + position

@@ -113,6 +113,8 @@ class Draft:
     cand: torch.Tensor  # [k, 16] candidate ids per row
     q: torch.Tensor  # [k, 16] the law each draft was drawn from, over its row's candidates
     conf: list  # [k] max of softmax(row / 1) a draft was drawn from (the width gate's feature)
+    z: torch.Tensor = None  # [k, 16, 16] the lattice scores the walk ranks (S, at T > 0 S / T + the target's Gumbel
+    #                         noise of each step): spec.tree's input (engine drafters only)
 
     def dense(self, V=ref.VOCAB):
         """q as [k, V] rows (spec.accept)."""
@@ -380,7 +382,8 @@ class RingDrafter:
     def extend(self, items):
         """items [(seq, pos0, taps [n, 5, H])]: context rows c = bf16(rms(fc(taps)) * hidden_norm), then per layer
         K = drafter_qk(c Wk, k_norm, pos), V = c Wv into seq.dring (slots pos % R; the last R rows of a long chunk).
-        One pass over the weights for every item."""
+        One pass over the weights for every item. A 4th element rows (tree spec): the kept rows of taps, in order."""
+        items = [(it[0], it[1], it[2][list(it[3])] if len(it) > 3 else it[2]) for it in items]
         items = [(s, p + len(t) - len(t[-self.R:]), t[-self.R:]) for s, p, t in items if len(t)]
         if items:
             taps = torch.cat([t.reshape(len(t), -1) for _, _, t in items])
@@ -465,14 +468,15 @@ class RingDrafter:
     @staticmethod
     def _walk(cand, S, temperature, seed, step):
         ids, conf, prev = [], [], 0
+        z = S
+        if temperature > 0:  # (row j of z = the walk's noisy row, same ops: its argmax chain is the walk's)
+            nz = torch.stack([torch.log(-torch.log(coupled_u(seed, step + j, cand[j]))) for j in range(len(cand))])
+            z = S / kref.f32(temperature) - nz[:, None, :]
         for j in range(len(cand)):
-            row = S[j, prev]
-            conf.append(float(row.softmax(-1).max()))
-            if temperature > 0:
-                row = row / kref.f32(temperature) - torch.log(-torch.log(coupled_u(seed, step + j, cand[j])))
-            prev = int(row.argmax())
+            conf.append(float(S[j, prev].softmax(-1).max()))
+            prev = int(z[j, prev].argmax())
             ids.append(int(cand[j, prev]))
-        return Draft(ids, cand, None, conf)
+        return Draft(ids, cand, None, conf, z)
 
 
 class CudaDrafter(RingDrafter):
@@ -505,9 +509,10 @@ class CudaDrafter(RingDrafter):
             (dev if ok else host).append(it)
         if host:
             super().extend(host)
-        if dev:
-            self.c.drafter_extend([(s, p, self.c.tap_rows(t), len(t)) for s, p, t in dev])
-            self._grow([(s, p, len(t)) for s, p, t in dev])
+        if dev:  # (a tree item's kept rows: it[3], offsets into its taps; their positions are the rows' pos meta)
+            self.c.drafter_extend([(it[0], it[1], self.c.tap_rows(it[2]), list(it[3]) if len(it) > 3 else len(it[2]))
+                                   for it in dev])
+            self._grow([(it[0], it[1], len(it[3]) if len(it) > 3 else len(it[2])) for it in dev])
 
     @torch.no_grad()
     def draft(self, items, k=BLOCK - 1):

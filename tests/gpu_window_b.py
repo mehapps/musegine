@@ -146,9 +146,13 @@ def drive(ctx, reqs):
     for r in reqs:
         r.emit = lambda kind, ev, r=r: emit(r, kind, ev)
         s.submit(r)
+    it = 0
     while s.running() or s.depth():
         s.iterate(wait=False)
-        ctx.free_gib()
+        it += 1
+        if it % 32 == 0:  # (cudaMemGetInfo per step was ~0.4 ms of the per-round "gap": spec perf)
+            ctx.free_gib()
+    ctx.free_gib()
     for r in reqs:
         check(getattr(r, 'kind', None) == 'done', f'request ended {getattr(r, "kind", None)}: {r.err}')
         r.t_end = time.time()
@@ -260,18 +264,30 @@ def spec_step(ctx):
     """Spec on == off (greedy + seeded) per category; tok/s vs §9; batched B = 2..8; a 128k prompt."""
     S, tok = ctx.S, ctx.tok
     cs = chats(tok)
+    from engine import fmt_spec
+
+    def stats(tag):  # MG_SPEC_STATS=1: the per-round accounting of the steps since the last call (spec perf)
+        s = ctx.eng.spec_report()
+        for line in (fmt_spec(s) if s else ()):
+            log(f'    {tag} {line}')
+
     for name, p in cs.items():
         for sp in (dict(temperature=0.0), dict(temperature=1.0, top_p=0.95, top_k=64, seed=7)):
             off = requests_for(ctx, [p], S['spec_gen'], spec=False, **sp)[0]
             on = requests_for(ctx, [p], S['spec_gen'], spec=True, **sp)[0]
-            a, b = drive(ctx, [off])[off], drive(ctx, [on])[on]
+            a = drive(ctx, [off])[off]
+            stats(f'{name} T={sp["temperature"]} off:')
+            b = drive(ctx, [on])[on]
             same(b, a, f'spec {name} {sp}')
             if sp['temperature'] == 0.0:
                 ctx.target(name, rate([on]))
+            stats(f'{name} T={sp["temperature"]} on:')
     ps = list(cs.values()) * 2
     for B in S['B'][1:]:
         rs = requests_for(ctx, ps[:B], S['spec_gen'], spec=True)
+        ctx.eng.spec_report()
         got = drive(ctx, rs)
+        stats(f'B={B}:')
         for i, r in enumerate(rs):
             a = requests_for(ctx, [ps[i]], S['spec_gen'], spec=False, seed=r.sp.seed)[0]
             same(got[r], drive(ctx, [a])[a], f'spec batch B={B} stream {i}')
@@ -283,7 +299,10 @@ def spec_step(ctx):
             log(f'  WARNING: {c.deager} drafter rounds ran eager (spec speeds understated): {c.failed}')
     long = filler(tok, S['long_spec'], 5) + cs['code']
     a, b = (requests_for(ctx, [long], S['spec_gen'], spec=f, keep=True)[0] for f in (False, True))
-    same(drive(ctx, [b])[b], drive(ctx, [a])[a], 'long-context spec')
+    ctx.eng.spec_report()
+    got = drive(ctx, [b])[b]
+    stats(f'{len(long)} context on:')
+    same(got, drive(ctx, [a])[a], 'long-context spec')
     log(f'  {len(long)} context: spec on {rate([b]):.1f} tok/s, off {rate([a]):.1f}')
 
 

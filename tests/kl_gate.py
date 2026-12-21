@@ -10,8 +10,13 @@ Informational: both chains against the BF16 + edit oracle (data/oracle_bf16_edit
 top 256), and the engine's ViT features vs ref.vision.
 The engine runs every prompt in one step (weights read once per pass), 'license' in two chunks (1024 + rest).
 Intermediate results are cached in data/kl_*.pt (git-ignored), so a rerun only redoes what is missing.
+Long prompts (TAIL: 'long16k', 16.5k tokens) are scored on their last TAIL positions only ([T, V] fp32 logits of the
+whole prompt would be 13 GB): the ref pass keeps logits of those rows. `--ref-only` stops after the ref pass (the
+GPU window's fp8 gate scores the engine there: tests/gpu_window_a_engine.py step kl8).
 
-    nice -n 19 .venv/bin/python tests/kl_gate.py [prompt names] [--stock]      (MG_MODEL, MG_EDIT)
+    nice -n 19 .venv/bin/python tests/kl_gate.py [prompt names] [--stock] [--ref-only]   (MG_MODEL, MG_EDIT)
+    nice -n 19 .venv/bin/python tests/kl_gate.py long16k --ref-only     # fp8 gate prep: ~8 h on 4 threads, < 11 GB
+    MG_ATTN_FP8=1 nice -n 19 .venv/bin/python tests/kl_gate.py           # fp8 prefill attention emulated (kref)
 """
 import json
 import os
@@ -32,6 +37,12 @@ MEAN_X, TOP1_PTS, SEEDS = 1.05, 0.02, tuple(range(1, 9))  # the phase 2 noise-ba
 EDIT = os.environ.get('MG_EDIT', os.path.expanduser(
     '~/llm/models/Muse-Glimmer-1.5-30B-Uncensored-edit/abliteration_edit.safetensors'))
 CHUNK1 = 1024
+TAIL = {'long16k': 2048}  # scored positions of a long prompt: its last TAIL (the answer needs the long context)
+
+
+def tail_from(p):
+    """First scored position of prompt p (0: every position)."""
+    return max(0, len(p['ids']) - TAIL[p['name']]) if p['name'] in TAIL else 0
 
 
 def text_positions(ids):
@@ -43,9 +54,15 @@ def text_positions(ids):
     return torch.cat([~inside[1:], torch.tensor([True])])
 
 
-def kl_top1(a, b):
-    la, lb = a.log_softmax(-1), b.log_softmax(-1)
-    return (la.exp() * (la - lb)).sum(-1), (a.argmax(-1) == b.argmax(-1)).float()
+def kl_top1(a, b, rows=256):
+    """Per-row KL(a || b) and top-1 agreement, in row chunks (bounds the [n, V] temporaries)."""
+    ks, ts = [], []
+    for i in range(0, len(a), rows):
+        x, y = a[i:i + rows], b[i:i + rows]
+        la, lb = x.log_softmax(-1), y.log_softmax(-1)
+        ks.append((la.exp() * (la - lb)).sum(-1))
+        ts.append((x.argmax(-1) == y.argmax(-1)).float())
+    return torch.cat(ks), torch.cat(ts)
 
 
 def kl_oracle(o, b, i):
@@ -88,11 +105,12 @@ def ref_pass(ck, prompts, opts, tag):
             print(f'ref layer {i} {time.time() - t0:.0f}s ({len(xs)} chains)', flush=True)
         head = ref.LMHead(ck)
         for p, s in sorted(chains, key=lambda c: c[1] is not None):  # bases first: the seeds compare against them
-            lg = head(ref.final_hidden(ck, xs.pop((p['name'], s))))
+            t0 = tail_from(p)  # (long prompts: logits of the scored tail only)
+            lg = head(ref.final_hidden(ck, xs.pop((p['name'], s))[t0:]))
             if s is None:
-                torch.save({'logits': lg, 'feats': feats[p['name']]}, path(p))
+                torch.save({'logits': lg, 'feats': feats[p['name']], 'tail': t0}, path(p))
                 continue
-            keep = text_positions(p['ids'])
+            keep = text_positions(p['ids'])[t0:]
             k, t1 = kl_top1(torch.load(path(p))['logits'], lg)
             noise.setdefault(p['name'], {})[str(s)] = dict(mean_kl=k[keep].mean().item(), max_kl=k[keep].max().item(),
                                                           top1=t1[keep].mean().item())
@@ -153,8 +171,15 @@ def main():
         ck = ref.Checkpoint.from_dir(MODEL_DIR)
         rpath, noise = ref_pass(ck, prompts, ref.Opts(**ref.TRAINED, edit=edit), tag)
         del ck
+        if '--ref-only' in sys.argv:
+            for p in prompts:
+                print(p['name'], json.dumps(noise[p['name']]))
+            return True
+        assert not any(p['name'] in TAIL for p in prompts), 'long prompts: GPU engine only (gpu_window_a_engine kl8)'
         m = model.Model(MODEL_DIR, edit)
-        eng = engine_pass(m, prompts, tag)
+        f8 = model.kref.attn_fp8_mode()  # MG_ATTN_FP8: the torch path's fp8 prefill attention (kref.attn_prefill_fp8)
+        etag = tag + (f'_fp8m{f8}' if f8 else '')
+        eng = engine_pass(m, prompts, etag)
         oracle = {o['name']: o for o in torch.load(os.path.join(ROOT, 'data/oracle_bf16_edit.pt'))['prompts']} \
             if not stock else {}
         report, ok = {}, True
@@ -183,7 +208,7 @@ def main():
             report[n] = r
             print(n, json.dumps({a: round(b, 5) if isinstance(b, float) else b for a, b in r.items()}), flush=True)
             del lr, le, rd
-    with open(os.path.join(ROOT, f'data/kl_gate_{tag}.json'), 'w') as f:
+    with open(os.path.join(ROOT, f'data/kl_gate_{etag}.json'), 'w') as f:
         json.dump(dict(gate=dict(mean_x=MEAN_X, top1_pts=TOP1_PTS, seeds=SEEDS), passed=ok, prompts=report), f,
                   indent=1)
     print('PASS' if ok else 'FAIL')

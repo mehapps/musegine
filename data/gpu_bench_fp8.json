@@ -1,0 +1,90 @@
+{
+ "rows": [
+  {
+   "name": "fp8: prefill attn global 2040 rows at 0",
+   "bf16_us": 427.0,
+   "fp8_us": 318.4,
+   "pv8_us": 374.8,
+   "bf16_tflops": 80,
+   "fp8_tflops": 107,
+   "pv8_tflops": 91,
+   "fp8_x": 1.341,
+   "pv8_x": 1.139
+  },
+  {
+   "name": "fp8: prefill attn global 2040 rows at 32768",
+   "bf16_us": 7843.8,
+   "fp8_us": 5231.7,
+   "pv8_us": 6536.0,
+   "bf16_tflops": 144,
+   "fp8_tflops": 216,
+   "pv8_tflops": 173,
+   "fp8_x": 1.499,
+   "pv8_x": 1.2
+  },
+  {
+   "name": "fp8: prefill attn global 2040 rows at 131072",
+   "bf16_us": 30123.3,
+   "fp8_us": 20182.0,
+   "pv8_us": 25292.5,
+   "bf16_tflops": 147,
+   "fp8_tflops": 219,
+   "pv8_tflops": 175,
+   "fp8_x": 1.493,
+   "pv8_x": 1.191
+  },
+  {
+   "name": "fp8: prefill attn global 2040 rows at 262144",
+   "bf16_us": 59730.9,
+   "fp8_us": 39860.9,
+   "pv8_us": 49835.1,
+   "bf16_tflops": 147,
+   "fp8_tflops": 221,
+   "pv8_tflops": 176,
+   "fp8_x": 1.498,
+   "pv8_x": 1.199
+  }
+ ],
+ "checks": [
+  {
+   "label": "ctx 0: MG_ATTN_FP8=0 == default",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "ctx 0: fp8 output finite",
+   "ok": true,
+   "detail": "finite?"
+  },
+  {
+   "label": "ctx 32768: MG_ATTN_FP8=0 == default",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "ctx 32768: fp8 output finite",
+   "ok": true,
+   "detail": "finite?"
+  },
+  {
+   "label": "ctx 131072: MG_ATTN_FP8=0 == default",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "ctx 131072: fp8 output finite",
+   "ok": true,
+   "detail": "finite?"
+  },
+  {
+   "label": "ctx 262144: MG_ATTN_FP8=0 == default",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "ctx 262144: fp8 output finite",
+   "ok": true,
+   "detail": "finite?"
+  }
+ ]
+}

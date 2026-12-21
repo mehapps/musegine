@@ -200,6 +200,146 @@ static void test_lut() {
   }
 }
 
+// ------------------------------------------------------------------------- fp8 prefill attention fragments
+// e4m3 byte of a small integer-or-half value (exact in e4m3; products and sums stay exact in double)
+static uint8_t e4m3_signed(double x) { return uint8_t(e4m3_sw(float(std::fabs(x))) | (x < 0 ? 0x80 : 0)); }
+
+// emulated ldmatrix.x4 b16 (rows of matrix m from lanes 8m..8m+7): lane L, reg m = word L % 4 of row L / 4
+// (non-trans), or b16 elements (row 2 (L % 4), col L / 4) low and (row 2 (L % 4) + 1, col L / 4) high (trans)
+static void ldmatrix_emu(const uint8_t* smem, const int* row_off, bool trans, uint32_t out[32][4]) {
+  for (int L = 0; L < 32; ++L)
+    for (int m = 0; m < 4; ++m) {
+      if (!trans) {
+        std::memcpy(&out[L][m], smem + row_off[8 * m + L / 4] + 4 * (L % 4), 4);
+      } else {
+        uint16_t lo, hi;
+        std::memcpy(&lo, smem + row_off[8 * m + 2 * (L % 4)] + 2 * (L / 4), 2);
+        std::memcpy(&hi, smem + row_off[8 * m + 2 * (L % 4) + 1] + 2 * (L / 4), 2);
+        out[L][m] = uint32_t(lo) | (uint32_t(hi) << 16);
+      }
+    }
+}
+
+// emulated mma.m16n8k32 e4m3 (index.h layouts): D[16][8] += A B
+static void mma_f8_emu(const uint32_t a[32][4], const uint32_t b[32][2], double d[16][8]) {
+  double A[16][32], B[32][8];
+  for (int L = 0; L < 32; ++L) {
+    const int g = L / 4, t = L % 4;
+    for (int r = 0; r < 4; ++r)
+      for (int j = 0; j < 4; ++j) A[g + 8 * (r & 1)][4 * t + j + 16 * (r >> 1)] = e4m3_value(uint8_t(a[L][r] >> (8 * j)));
+    for (int r = 0; r < 2; ++r)
+      for (int j = 0; j < 4; ++j) B[4 * t + j + 16 * r][g] = e4m3_value(uint8_t(b[L][r] >> (8 * j)));
+  }
+  for (int i = 0; i < 16; ++i)
+    for (int n = 0; n < 8; ++n)
+      for (int k = 0; k < 32; ++k) d[i][n] += A[i][k] * B[k][n];
+}
+
+// the attn_prefill8 kernel's fragment flow on one 64-key sub-chunk: S = Q K^T (Q regs, swz8 K, non-trans ldmatrix)
+// and O = P V (P bytes packed from the S accumulator layout, swz8 V, trans ldmatrix + f8_vfrag, f8_o_col) == direct
+static void test_f8_attn() {
+  const int D = 128, KC = 64;
+  static const double vals[] = {0, .5, 1, 1.5, 2, 3, -1, -2, 4, -0.5, 6, -3};
+  auto rv = [] { return vals[rng() % 12]; };
+  double Q[16][D], K[KC][D], P[16][KC], V[KC][D];
+  for (auto& r : Q) for (auto& x : r) x = rv();
+  for (auto& r : K) for (auto& x : r) x = rv();
+  for (auto& r : P) for (auto& x : r) x = std::fabs(rv());
+  for (auto& r : V) for (auto& x : r) x = rv();
+  std::vector<uint8_t> sk(KC * 128), sv(KC * 128);
+  for (int key = 0; key < KC; ++key)
+    for (int d = 0; d < D; ++d) {
+      sk[swz8(key, d / 16) + d % 16] = e4m3_signed(K[key][d]);
+      sv[swz8(key, d / 16) + d % 16] = e4m3_signed(V[key][d]);
+    }
+  // ---- S = Q K^T
+  double S[16][KC] = {};
+  for (int np = 0; np < 4; ++np)
+    for (int kk = 0; kk < 4; ++kk) {
+      int off[32];
+      for (int L = 0; L < 32; ++L) off[L] = swz8(f8_k_key(np, L), f8_k_chunk(kk, L)) - 0;
+      // ldmatrix row addresses: matrix m's row i comes from lane 8m + i
+      uint32_t r[32][4];
+      ldmatrix_emu(sk.data(), off, false, r);
+      uint32_t a[32][4], b0[32][2], b1[32][2];
+      for (int L = 0; L < 32; ++L) {
+        const int g = L / 4, t = L % 4;
+        for (int q = 0; q < 4; ++q) {
+          uint32_t w = 0;
+          for (int j = 0; j < 4; ++j)
+            w |= uint32_t(e4m3_signed(Q[g + 8 * (q & 1)][32 * kk + 16 * (q >> 1) + 4 * t + j])) << (8 * j);
+          a[L][q] = w;
+        }
+        b0[L][0] = r[L][0]; b0[L][1] = r[L][1];
+        b1[L][0] = r[L][2]; b1[L][1] = r[L][3];
+      }
+      double d0[16][8] = {}, d1[16][8] = {};
+      mma_f8_emu(a, b0, d0);
+      mma_f8_emu(a, b1, d1);
+      for (int i = 0; i < 16; ++i)
+        for (int n = 0; n < 8; ++n) {
+          S[i][16 * np + n] += d0[i][n];
+          S[i][16 * np + 8 + n] += d1[i][n];
+        }
+    }
+  for (int i = 0; i < 16; ++i)
+    for (int key = 0; key < KC; ++key) {
+      double want = 0;
+      for (int d = 0; d < D; ++d) want += Q[i][d] * K[key][d];
+      CHECK(S[i][key] == want, "f8 QK^T row %d key %d: %g vs %g", i, key, S[i][key], want);
+    }
+  // ---- O = P V: lane (g, t) holds P at the C layout (nt, i): row g + 8 (i >> 1), key 8 nt + 2t + (i & 1)
+  double O[16][D] = {};
+  for (int kk2 = 0; kk2 < 2; ++kk2) {
+    uint32_t a[32][4] = {};
+    for (int L = 0; L < 32; ++L) {
+      const int g = L / 4, t = L % 4;
+      for (int nt = 4 * kk2; nt < 4 * kk2 + 4; ++nt) {  // the kernel's packing: pa8[nt >> 2][(nt & 2) + h] << 16 (nt & 1)
+        for (int h = 0; h < 2; ++h) {
+          uint32_t pr = uint32_t(e4m3_signed(P[g + 8 * h][8 * nt + 2 * t])) |
+                        uint32_t(e4m3_signed(P[g + 8 * h][8 * nt + 2 * t + 1])) << 8;
+          a[L][(nt & 2) + h] |= pr << (16 * (nt & 1));
+        }
+      }
+      for (int r = 0; r < 4; ++r)  // the packing above is f8_pv_key's permutation
+        for (int j = 0; j < 4; ++j)
+          CHECK(e4m3_value(uint8_t(a[L][r] >> (8 * j))) == P[g + 8 * (r & 1)][32 * kk2 + f8_pv_key(r, t, j)],
+                "f8 P pack lane %d r %d j %d", L, r, j);
+    }
+    for (int c = 0; c < D / 16; ++c) {
+      int off[32];
+      for (int L = 0; L < 32; ++L) off[L] = swz8(f8_v_key(kk2, L), c);
+      uint32_t r[32][4];
+      ldmatrix_emu(sv.data(), off, true, r);
+      uint32_t be[32][2], bo[32][2];
+      for (int L = 0; L < 32; ++L) {
+        f8_vfrag(r[L][0], r[L][1], be[L][0], bo[L][0]);
+        f8_vfrag(r[L][2], r[L][3], be[L][1], bo[L][1]);
+      }
+      double de[16][8] = {}, dd[16][8] = {};
+      mma_f8_emu(a, be, de);
+      mma_f8_emu(a, bo, dd);
+      // accumulator element (row, n) of n-tile nd = 2c + odd is lane (row % 8, n / 2)'s o[nd][2 (row / 8) + n % 2]
+      for (int i = 0; i < 16; ++i)
+        for (int n = 0; n < 8; ++n) {
+          O[i][f8_o_col(2 * c, n / 2, n % 2)] += de[i][n];
+          O[i][f8_o_col(2 * c + 1, n / 2, n % 2)] += dd[i][n];
+        }
+    }
+  }
+  for (int i = 0; i < 16; ++i)
+    for (int d = 0; d < D; ++d) {
+      double want = 0;
+      for (int key = 0; key < KC; ++key) want += P[i][key] * V[key][d];
+      CHECK(O[i][d] == want, "f8 P V row %d d %d: %g vs %g", i, d, O[i][d], want);
+    }
+  int seen[16] = {};
+  for (int nd = 0; nd < 2; ++nd)
+    for (int t = 0; t < 4; ++t)
+      for (int e = 0; e < 2; ++e) seen[f8_o_col(nd, t, e)]++;
+  for (int d = 0; d < 16; ++d) CHECK(seen[d] == 1, "f8_o_col covers %d %d times", d, seen[d]);
+}
+
 static void test_slots() {
   int32_t tbl[4] = {7, 2, 9, 0};
   CHECK(page_slot(tbl, 0) == 7 * 256, "page_slot 0");
@@ -210,6 +350,10 @@ static void test_slots() {
   CHECK(group_of(4095, G_GLOBAL) == 0 && group_of(4096, G_GLOBAL) == 1, "group_of");
   CHECK(first_key(5000, 2048) == 2953 && first_key(100, 2048) == 0 && first_key(5000, 0) == 0, "first_key");
   CHECK(visible(5000, 2953, 2048) && !visible(5000, 2952, 2048) && !visible(5000, 5001, 0), "visible");
+  CHECK(tree_key(99, 102, 0b1011u) == 99 && tree_key(100, 102, 0b1011u) == 100 && tree_key(101, 102, 0b1011u) == 101 &&
+            tree_key(102, 102, 0b1011u) == 103 && tree_key(7, 9, 0u) == 7 && tree_key(5, 7, 0b111u) == 5 &&
+            tree_key(7, 7, 0b111u) == 7 && tree_key(1, 1, (1u << 31) | 1u) == 31,
+        "tree_key");
   for (int L = 0; L < 32; ++L) CHECK(sfa_row(L) == (L >> 2) + 8 * (L & 1), "sfa_row");
   // attention warp rows cover each (token, head) of their tokens exactly once: 16 / hpg tokens x hpg heads
   for (int hpg : {16, 4, 1}) {
@@ -248,6 +392,7 @@ int main(int argc, char** argv) {
     test_w4a4(ROWS_SWIGLU);
     test_w4a16();
     test_lut();
+    for (int i = 0; i < 4; ++i) test_f8_attn();
     test_slots();
     std::printf(fails ? "%d failures\n" : "ok\n", fails);
     return fails ? 1 : 0;

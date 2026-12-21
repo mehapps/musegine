@@ -24,7 +24,7 @@ from tests import kref
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 F8, BF, U8 = torch.float8_e4m3fn, torch.bfloat16, torch.uint8
 EPI_PLAIN, EPI_SWIGLU, EPI_SOFTCAP, EPI_BIAS = 0, 1, 2, 3
-VE_F32, VE_RESID, VE_GELU_BF16 = 0, 1, 2
+VE_F32, VE_RESID, VE_GELU_BF16, VE_F32_DEC = 0, 1, 2, 3
 LP_MAX = 20
 
 
@@ -35,9 +35,10 @@ def schemas():
     for name, args in re.findall(r'm\.def\("(\w+)\((.*?)\) -> \(\)"', re.sub(r'"\s*\n\s*"', '', src), re.S):
         out[name] = []
         for a in args.split(','):
+            a, dflt = (a.split('=') + [None])[:2]  # (trailing '=None' defaults: callers may leave them out)
             typ, nm = a.strip().rsplit(' ', 1)
             typ = re.sub(r'\([a-z]!\)', '', typ)
-            out[name].append((nm, typ))
+            out[name].append((nm, typ) if dflt is None else (nm, typ, dflt.strip()))
     return out
 
 
@@ -115,6 +116,7 @@ class Emu:
         impl = getattr(self, '_' + name)
 
         def call(*args):
+            args = args + (None,) * (len(self.sch[name]) - len(args))  # (defaults are all None)
             self._check(name, args)
             self.calls[name] = self.calls.get(name, 0) + 1
             if self._rec is not None:
@@ -127,7 +129,7 @@ class Emu:
     def _check(self, name, args):
         sch = self.sch[name]
         assert len(args) == len(sch), f'{name}: {len(args)} args, schema has {len(sch)}'
-        for (an, typ), v in zip(sch, args):
+        for (an, typ, *_), v in zip(sch, args):
             where = f'{name}({an})'
             if typ == 'Tensor':
                 assert isinstance(v, torch.Tensor), f'{where}: Tensor expected, got {type(v).__name__}'
@@ -142,9 +144,9 @@ class Emu:
                     f'{where}: [T, heads, 128], rows may be strided'
             elif isinstance(v, torch.Tensor) and name != 'drafter_conv':
                 assert v.is_contiguous(), f'{where}: must be contiguous (MG_CHECK_CUDA)'
-        a = dict(zip([n for n, _ in sch], args))
+        a = dict(zip([n for n, *_ in sch], args))
         for k in ('ids', 'pos', 'row_slot', 'row_flags', 'tbl', 'cta', 'row_cta', 'idx', 'top_k', 'ban', 'lp_k',
-                  'token'):
+                  'token', 'tmask'):
             if a.get(k) is not None and not (name == 'topk_rows' and k == 'ids'):  # (topk_rows: int64 ids)
                 assert a[k].dtype == torch.int32, f'{name}({k}): int32 expected, got {a[k].dtype}'
         for k in ('seed', 'step', 'bias', 'counts', 'seen', 'bits') if name == 'sample' else ():
@@ -271,6 +273,7 @@ class Emu:
                    pvs, tbl, glayer, k_out, v_out, k_scr, v_scr, kq, kqs, vq, vqs):
         assert acc.dtype == torch.float32 and acc.shape[1] == (2 * nh + 2 * nkv) * 128
         p = pos.long()
+        wp = p + ((row_flags.long() >> 8) & 63 if row_flags is not None else 0)  # tree spec: K / V write position
         cos = sin = None
         if inv is not None:
             a = p.float()[:, None] * inv
@@ -282,14 +285,14 @@ class Emu:
         if ring is not None:
             assert ring.dim() == 6 and row_slot is not None
             w = torch.ones(len(p), dtype=torch.bool) if row_flags is None else (row_flags & 1).bool()
-            rs, sl = row_slot.long()[w], p[w] % ring.shape[1]
+            rs, sl = row_slot.long()[w], wp[w] % ring.shape[1]
             ring[rs, sl, layer, 0] = k[w].to(BF)
             ring[rs, sl, layer, 1] = v[w].to(BF)
         if pk is not None or kq is not None:
             rows = kref.kv_page_write(k, v)
             if pk is not None:
                 assert tbl is not None and row_slot is not None and tbl.dtype == torch.int32
-                slot = tbl.long()[row_slot.long(), p // kref_page()] * kref_page() + p % kref_page()
+                slot = tbl.long()[row_slot.long(), wp // kref_page()] * kref_page() + wp % kref_page()
                 for t, n in ((pk, 'k'), (pks, 'ks'), (pv, 'v'), (pvs, 'vs')):
                     t.view(U8)[slot, glayer] = rows[n].view(U8)
             if kq is not None:
@@ -324,7 +327,8 @@ class Emu:
 
     # -------------------------------------------------------------------- attention
     def _attention(self, q, gate, out, pos, row_slot, cta, nkv, scale, window, G, kind, pk, pks, pv, pvs, tbl,
-                   glayer, ring, layer, k_scr, v_scr, kg, vg, idx, part_o, part_ml, row_cta, row_ws, coop2_from):
+                   glayer, ring, layer, k_scr, v_scr, kg, vg, idx, part_o, part_ml, row_cta, row_ws, coop2_from,
+                   tmask=None):
         """kref.attention per sequence (consecutive CTAs with the same (z, w) are one call over their rows: kref's
         grouping, and the kernel's result doesn't depend on how rows split into CTAs). row_ws (perf round 2: the
         8-warp prefill kernel's row states) is overwritten with NaN, as the kernel overwrites it, so a caller that
@@ -352,36 +356,63 @@ class Emu:
         p = pos.long()
         if part_o is not None:
             assert part_ml is not None and row_cta is not None and part_o.shape[0] == q.shape[0]
-            J = part_o.shape[2]
+        if tmask is not None:
+            assert part_o is not None and kind in (0, 1) and len(tmask) == q.shape[0] == cta.shape[0] and \
+                k_scr is None, 'attention: tmask needs decode rows with one CTA each'
+            tm = tmask.long() & 0xFFFFFFFF
         for x0, x1, z, w in self._seqs(cta):
-            qp = p[x0:x1]
-            first = max(0, int(p[x0]) - (window - 1)) if window > 0 else 0
-            last = int(qp.max())
-            if part_o is not None:  # decode: the workspace must hold every key group of the CTA's range
-                grp = kref.SPLIT * G
-                need = last // grp - first // grp + 1
-                assert need <= J, f'attention decode: {need} key groups > J = {J} (workspace too small)'
-            kpos = torch.arange(first, last + 1)
-            rs = int(row_slot[x0])
-            if kind == 0:
-                sl = tbl.long()[rs, kpos // kref_page()] * kref_page() + kpos % kref_page()
-                rows = {n: t.view(U8)[sl, glayer] for t, n in ((pk, 'k'), (pks, 'ks'), (pv, 'v'), (pvs, 'vs'))}
-                rows['ks'], rows['vs'] = rows['ks'].view(F8), rows['vs'].view(F8)
-                k, v = kref.kv_page_read(rows)
-                k, v = k.to(BF), v.to(BF)
-                win = None
-            else:
-                kv = ring[rs, kpos % ring.shape[1], layer]
-                k, v = kv[:, 0].clone(), kv[:, 1].clone()
-                if k_scr is not None:
-                    ps0 = int(p[z])
-                    own = kpos >= ps0
-                    k[own] = k_scr[z + (kpos[own] - ps0)]
-                    v[own] = v_scr[z + (kpos[own] - ps0)]
-                win = window
-            o = kref.attention(q[x0:x1], qp, k, v, kpos, window=win, gate=gate[x0:x1] if gate is not None else None,
-                               scale=scale)
-            out[x0:x1] = o.reshape(x1 - x0, -1)
+            if tmask is not None and bool((tm[x0:x1] != 0).any()):  # tree rows: one kref call per row
+                for r in range(x0, x1):
+                    self._attn_rows(q, gate, out, p, row_slot, r, r + 1, z, window, G, kind, pk, pks, pv, pvs, tbl,
+                                    glayer, ring, layer, None, None, part_o, row_ws, scale, int(tm[r]))
+                continue
+            self._attn_rows(q, gate, out, p, row_slot, x0, x1, z, window, G, kind, pk, pks, pv, pvs, tbl, glayer,
+                            ring, layer, k_scr, v_scr, part_o, row_ws, scale, 0)
+
+    def _attn_rows(self, q, gate, out, p, row_slot, x0, x1, z, window, G, kind, pk, pks, pv, pvs, tbl, glayer, ring,
+                   layer, k_scr, v_scr, part_o, row_ws, scale, tm):
+        """Rows [x0, x1) of one sequence; tm != 0: one tree row whose keys from its anchor on are read at
+        index.h tree_key's positions (the logical key positions, hence kref's splits / masks, are unchanged)."""
+        J = part_o.shape[2] if part_o is not None else 0
+        qp = p[x0:x1]
+        first = max(0, int(p[x0]) - (window - 1)) if window > 0 else 0
+        last = int(qp.max())
+        if part_o is not None:  # decode: the workspace must hold every key group of the CTA's range
+            grp = kref.SPLIT * G
+            need = last // grp - first // grp + 1
+            assert need <= J, f'attention decode: {need} key groups > J = {J} (workspace too small)'
+        kpos = torch.arange(first, last + 1)
+        spos = kpos.clone()  # storage positions
+        if tm:
+            bits = [i for i in range(32) if (tm >> i) & 1]
+            anchor = int(p[x0]) - (len(bits) - 1)
+            own = kpos >= anchor
+            spos[own] = anchor + torch.tensor(bits)[kpos[own] - anchor]
+        rs = int(row_slot[x0])
+        if kind == 0:
+            sl = tbl.long()[rs, spos // kref_page()] * kref_page() + spos % kref_page()
+            rows = {n: t.view(U8)[sl, glayer] for t, n in ((pk, 'k'), (pks, 'ks'), (pv, 'v'), (pvs, 'vs'))}
+            rows['ks'], rows['vs'] = rows['ks'].view(F8), rows['vs'].view(F8)
+            k, v = kref.kv_page_read(rows)
+            k, v = k.to(BF), v.to(BF)
+            win = None
+        else:
+            kv = ring[rs, spos % ring.shape[1], layer]
+            k, v = kv[:, 0].clone(), kv[:, 1].clone()
+            if k_scr is not None:
+                ps0 = int(p[z])
+                own = kpos >= ps0
+                k[own] = k_scr[z + (kpos[own] - ps0)]
+                v[own] = v_scr[z + (kpos[own] - ps0)]
+            win = window
+        f8 = kref.attn_fp8_mode() if kind == 0 and row_ws is not None else 0  # (ops_attn.cu: the 8-warp kernel)
+        if f8:
+            o = kref.attn_prefill_fp8(q[x0:x1], qp, k, v, kpos, gate=gate[x0:x1] if gate is not None else None,
+                                      scale=scale, G=G, qk8=f8 == 1)
+        else:
+            o = kref.attention(q[x0:x1], qp, k, v, kpos, window=win,
+                               gate=gate[x0:x1] if gate is not None else None, scale=scale)
+        out[x0:x1] = o.reshape(x1 - x0, -1)
 
     def _attention_drafter(self, q, out, pos, row_slot, cta, scale, window, ring, layer, k_scr, v_scr, part_o):
         """kind 3 (attn.cuh block mode) per CTA (x, y, z, w): keys [first_key(pos[x]), pos[w - 1]], the block's own
@@ -448,7 +479,7 @@ class Emu:
 
     def _vit_gemm(self, a, b, bias, ws2, epi, out, out_bf):
         y = kref.vit_linear(a, b, bias if bias is not None else torch.zeros(b.shape[0]), ws2 if ws2 != 1.0 else None)
-        if epi == VE_F32:
+        if epi in (VE_F32, VE_F32_DEC):  # (DEC: another accumulation order, same contract)
             out.copy_(y)
         elif epi == VE_RESID:
             out.add_(y)

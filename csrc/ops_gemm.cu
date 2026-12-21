@@ -77,12 +77,34 @@ void w4a4_dec_cfg(const GemmArgs& p, int warps, int pf) {
   }
 }
 
+// prefill perf: MG_GEMM_RASTER (default 1) token tiles on grid.x, 0 = the old row-major grid; read at every launch
+// like the other switches (graphs freeze it at capture). Same bits either way (gemm.cuh w4a4_prefill).
+GemmArgs raster(GemmArgs p) {
+  p.tmaj = env_int("MG_GEMM_RASTER", 1) != 0;
+  return p;
+}
+dim3 pre_grid(const GemmArgs& p, int rows) {
+  const unsigned rb = unsigned(p.N / rows), tb = unsigned((p.T + 63) / 64);
+  return p.tmaj ? dim3(tb, rb) : dim3(rb, tb);
+}
+
+template <int EPI, int ST, int MINB>
+void w4a4_pre_run(const GemmArgs& q) {
+  constexpr int RT = 2, WARPS = 8, SM = w4a4_prefill_smem(RT, WARPS, ST);
+  static_assert(SM <= SMEM_LIMIT && (MINB == 1 || MINB * (SM + 1024) <= 102400), "smem");
+  const GemmArgs p = raster(q);
+  MG_ALLOW_SMEM((w4a4_prefill<RT, WARPS, EPI, ST, MINB>), SM);
+  if constexpr (MINB > 1) MG_PREFER_SMEM((w4a4_prefill<RT, WARPS, EPI, ST, MINB>));
+  launch(w4a4_prefill<RT, WARPS, EPI, ST, MINB>, pre_grid(p, 16 * RT * WARPS), dim3(WARPS * 32), SM, p);
+}
+
+// prefill perf: MG_GEMM_OCC2 (bit 1: gate|up / SWIGLU, bit 2: PLAIN, i.e. down) runs two CTAs per SM (3 stages,
+// <= 128 regs) so one CTA's barrier / epilogue / pipeline fill overlaps the other's MMAs; default 3 (both; window PF: gu 1529 -> 1211 us, down 728 -> 610 us, bit-exact) - 0 = the 4-stage,
+// one-CTA kernel) until a window measures it (down: 832 CTAs = 2.45 waves of 340, vs 4.89 of 170).
 template <int EPI>
 void w4a4_pre(const GemmArgs& p) {
-  constexpr int RT = 2, WARPS = 8, ST = 4, SM = w4a4_prefill_smem(RT, WARPS, ST);
-  static_assert(SM <= SMEM_LIMIT, "smem");
-  MG_ALLOW_SMEM((w4a4_prefill<RT, WARPS, EPI, ST>), SM);
-  launch(w4a4_prefill<RT, WARPS, EPI, ST>, dim3(p.N / (16 * RT * WARPS), (p.T + 63) / 64), dim3(WARPS * 32), SM, p);
+  if (env_int("MG_GEMM_OCC2", 3) & (EPI == EPI_SWIGLU ? 1 : 2)) w4a4_pre_run<EPI, 3, 2>(p);
+  else w4a4_pre_run<EPI, 4, 1>(p);
 }
 
 template <int NT, int WARPS, int EPI, int PF>
@@ -109,11 +131,12 @@ void w4a16_dec_cfg(const GemmArgs& p, int warps, int pf) {
 }
 
 template <int WARPS, int EPI>
-void w4a16_pre(const GemmArgs& p) {
+void w4a16_pre(const GemmArgs& q) {
   constexpr int RT = 1, ST = 3, SM = w4a16_prefill_smem(RT, WARPS, ST);
   static_assert(SM <= SMEM_LIMIT, "smem");
+  const GemmArgs p = raster(q);
   MG_ALLOW_SMEM((w4a16_prefill<RT, WARPS, EPI, ST>), SM);
-  launch(w4a16_prefill<RT, WARPS, EPI, ST>, dim3(p.N / (16 * RT * WARPS), (p.T + 63) / 64), dim3(WARPS * 32), SM, p);
+  launch(w4a16_prefill<RT, WARPS, EPI, ST>, pre_grid(p, 16 * RT * WARPS), dim3(WARPS * 32), SM, p);
 }
 
 // decode config by shape: CTA rows 16 x warps (32 or 64), the deepest prefetch dividing the k-steps

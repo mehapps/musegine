@@ -19,19 +19,56 @@ copy), and every choice of how many drafts to verify depends only on the drafts 
 stopping rule), so accept() emits tokens distributed exactly as plain sampling from the target rows; greedy emits the
 argmax chain. tests/test_phase2_dflash_spec.py checks both.
 """
+import json
+import os
+
 import numpy as np
 import torch
 
-# Relative cost of a verify round with n drafts (n + 1 rows) vs a plain step [e, §8]: a dense step is memory-bound, so
-# 16 rows cost ~1.2 plain steps; copies verify up to COPY_K drafts (32 rows) on the same line. A drafter round adds
-# DRAFT (~2.4 GB of reads vs ~15 GB a step). shortcut: estimates; window B measures them (qwengine's learned VER/FIT).
+# Relative cost of a verify round with n drafts (n + 1 rows) vs a plain step, at context ctx. Verify rows run in the
+# decode buckets W in {1, 16, 32} (model.BUCKETS_W), so 1..15 drafts cost the 16-row bucket and 16..31 (copies) the
+# 32-row one: flat inside a bucket. The W-row step grows with context faster than a plain one (every verify row reads
+# its own keys: attention compute is W x), so the ratio comes per context from data/verify_cost.json, written by
+# `tests/gpu_profile.py -k verify drafter` (window_spec.sh): {"ratio": {"<ctx>:<W>": step ms / W = 1 step ms},
+# "draft": drafter round / plain step}, linear in ctx between measured contexts, clamped outside (ARCHITECTURE §8
+# "spec perf"). Without the file: window_spec #1's numbers (before the per-row verify CTAs).
 COPY_K, DRAFT_K = 31, 15
-STEP = tuple(1.0 + 0.2 * n / 15 for n in range(COPY_K + 1))
-DRAFT = 0.16
+COST_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'verify_cost.json')
+DEFAULT_COSTS = {'ratio': {'512:16': 1.82, '512:32': 2.77, '131072:16': 2.64, '131072:32': 4.47}, 'draft': 0.29}
 
 
-def cost(kind, n):
-    return (STEP[n] if n else 1.0) + (DRAFT if kind == "draft" else 0.0)
+def load_costs(path=COST_FILE):
+    """-> ({W: [(ctx, ratio)] ascending}, draft) from path, else DEFAULT_COSTS."""
+    try:
+        with open(path) as f:
+            js = json.load(f)
+    except (OSError, ValueError):
+        js = DEFAULT_COSTS
+    tab = {}
+    for k, v in js['ratio'].items():
+        ctx, w = (int(x) for x in k.split(':'))
+        tab.setdefault(w, []).append((ctx, float(v)))
+    return {w: sorted(p) for w, p in tab.items()}, float(js['draft'])
+
+
+VERIFY, DRAFT = load_costs()
+
+
+def verify_cost(n, ctx=0):
+    """A verify step of n drafts at context ctx, in plain steps (n = 0: a plain step)."""
+    if n == 0:
+        return 1.0
+    pts = VERIFY[16 if n < 16 or 32 not in VERIFY else 32]
+    if ctx <= pts[0][0]:
+        return pts[0][1]
+    for (c0, r0), (c1, r1) in zip(pts, pts[1:]):
+        if ctx <= c1:
+            return r0 + (r1 - r0) * (ctx - c0) / (c1 - c0)
+    return pts[-1][1]
+
+
+def cost(kind, n, ctx=0):
+    return verify_cost(n, ctx) + (DRAFT if kind == "draft" else 0.0)
 
 
 class Lookup:
@@ -159,11 +196,12 @@ class Gate:
             return True
         return False
 
-    def update(self, conf, m, kept):
+    def update(self, conf, m, kept, w=None):
+        """w: drafts verified when not m (tree spec: the tree's nodes; the bins learn from the walk's first m)."""
         for i in range(min(m, kept + 1)):
             b = self.bin(conf[i])
             self.a[b] += self.ema * ((i < kept) - self.a[b])
-        self.gain += 0.1 * ((1.0 + kept) / self.cost("draft", m) - self.gain)
+        self.gain += 0.1 * ((1.0 + kept) / self.cost("draft", m if w is None else w) - self.gain)
         self.probe = 16 if self.gain > 1.0 else min(2 * self.probe, 128)
 
 
@@ -219,12 +257,16 @@ class Spec:
     no copy; offline measurements)."""
 
     def __init__(self, dr, prompt_ids, temperature=0.0, top_p=1.0, top_k=0, enabled=True, stop=(), fixed=None,
-                 cost=cost):
-        self.dr, self.enabled, self.stop, self.fixed, self.cost = dr, enabled, tuple(stop), fixed, cost
+                 cost=cost):  # cost(kind, n, ctx)
+        self.ctx = 0  # the request's context (the engine sets it each round): costs grow with it
+        self.dr, self.enabled, self.stop, self.fixed = dr, enabled, tuple(stop), fixed
+        self.cost = lambda kind, n: cost(kind, n, self.ctx)  # noqa: E731
         self.temperature, self.top_p, self.top_k = temperature, top_p, top_k
-        self.look, self.copy, self.gate = Lookup(prompt_ids), Copy(cost=cost), Gate(cost=cost)
+        self.look, self.copy, self.gate = Lookup(prompt_ids), Copy(cost=self.cost), Gate(cost=self.cost)
         self.st = dr.state() if dr is not None and enabled else None
         self.last = None  # (source, detail) of the last proposal, for commit()
+        self.tree_n = 0   # tree spec: the engine sets the tree's node count when this request may verify a tree
+        self.tree = None  # (parents, depths) of the last proposal when it is a tree (drafts in topological order)
 
     def prefill(self, taps=None, c=None):
         if self.st is not None:
@@ -233,7 +275,7 @@ class Spec:
     def prep(self, x0, left=None):
         """A round's start: the anchor joins the copy source; the copy match and its best width; the drafter go /
         no-go. -> (wants a drafter round, plan)."""
-        self.last = None
+        self.last = self.tree = None
         self.look.extend([x0])
         cap = COPY_K if left is None else min(COPY_K, left - 1)
         if not self.enabled or cap <= 0:
@@ -262,6 +304,10 @@ class Spec:
             self.last = ("draft", d, m)
             drf = self.cost("draft", 0) - self.cost("copy", 0)  # the drafter round is paid either way
             if m and (self.fixed or self.gate.here >= copy[1] / (self.cost("copy", copy[0]) + drf)):
+                if self.tree_n and d.z is not None and not self.fixed:  # tree spec: the lattice's best nodes
+                    ids, par, dep = tree(d.cand, d.z, min(self.tree_n, cap))
+                    self.tree = (par, dep)
+                    return ids, None
                 ids = d.ids[:m]
                 if not self.fixed and copy[0] > m and self.look.span(j, m) == ids:
                     # the drafts are the copy's start: verify its continuation after them (point masses)
@@ -299,6 +345,81 @@ class Spec:
             return
         if self.last[0] == "copy":
             self.copy.update(self.last[1], self.last[2], kept)
+        elif self.tree is not None:
+            d, m = self.last[1], self.last[2]
+            self.gate.update(d.conf, min(m, len(d.conf)), kept, w=len(draft))
         else:
             d, m = self.last[1], self.last[2]
             self.gate.update(d.conf, m, kept)
+
+
+# ------------------------------------------------------------------------------------------------------- tree drafts
+# Tree speculation (ARCHITECTURE §8 "tree spec"): the drafter's lattice already scores every row's 16 candidates
+# after each candidate of the row before, so several paths cost no extra drafter work; on the dense target a verify
+# row is nearly free (16 rows 1.06x a plain step, 32 rows 1.23x), so the verify takes the best n nodes of the lattice
+# instead of one path. MG_TREE = the tree's nodes (15: the 16-row verify bucket, 31: 32 rows); 0 = linear drafts.
+TREE = int(os.environ.get("MG_TREE", "15"))
+# Tree rows stay on the per-row coop kernels at every context (the 8-warp verify kernel shares K / V tiles across
+# rows, so it can't take per-row ancestor masks): window spec #2's 1.50x (128k) / 3.57x (1M) W=16 verify instead of
+# the verify kernel's 1.30x / 2.60x. Past MG_TREE_CTX linear drafts on the verify kernel are worth more.
+TREE_CTX = int(os.environ.get("MG_TREE_CTX", 1 << 19))
+
+
+def tree(cand, S, n, chain=(), z=None):
+    """Best-first draft tree. cand [k, 16] row j's candidate ids, S [k, 16, 16] (S[j, a, c]: row j's score of candidate
+    c after row j - 1's candidate a; row 0 reads S[0, 0]); z: the same scores perturbed (T > 0: S / T + the target's
+    Gumbel noise of each step, dflash2.coupled_u), else S. A node's value = the sum of log softmax(z) along its path,
+    so a node never outranks its parent: popping the n best puts parents first. chain: ids verified first as a path
+    from the anchor (a prompt-lookup copy); lattice nodes equal to one of its nodes merge into it.
+    -> (ids [m], parent [m] (-1 = the anchor), depth [m]) with m <= n, topologically ordered."""
+    import heapq
+    ids, par, dep, at = [], [], [], {}
+    for t in list(chain)[:n]:
+        p = len(ids) - 1
+        at[(p, int(t))] = len(ids)
+        ids.append(int(t)); par.append(p); dep.append(len(ids) - 1)
+    if cand is None or not len(cand) or len(ids) >= n:
+        return ids, par, dep
+    L = torch.log_softmax((S if z is None else z).float(), -1).tolist()
+    cand = cand.tolist()
+    k = len(cand)
+    heap = [(-v, 0, c, -1) for c, v in enumerate(L[0][0])]  # (-value, row, candidate, parent tree node)
+    heapq.heapify(heap)
+    val = [0.0] * len(ids)  # (chain nodes rank first)
+    while heap and len(ids) < n:
+        nv, j, c, p = heapq.heappop(heap)
+        key = (p, cand[j][c])
+        node = at.get(key)
+        if node is None:
+            node = at[key] = len(ids)
+            ids.append(cand[j][c]); par.append(p); dep.append(j); val.append(nv)
+        if j + 1 < k:
+            for c2, v in enumerate(L[j + 1][c]):
+                heapq.heappush(heap, (nv - v, j + 1, c2, node))
+    # depth-first order, best child first: the likeliest path takes rows 1, 2, ... (row == depth), so a kept path
+    # along it needs no K / V move (model.tree_move)
+    kids = {}
+    for i in sorted(range(len(ids)), key=lambda i: val[i]):
+        kids.setdefault(par[i], []).append(i)
+    order, stack = [], list(reversed(kids.get(-1, [])))
+    while stack:
+        i = stack.pop()
+        order.append(i)
+        stack += reversed(kids.get(i, []))
+    new = {o: r for r, o in enumerate(order)}
+    return [ids[o] for o in order], [new[par[o]] if par[o] >= 0 else -1 for o in order], [dep[o] for o in order]
+
+
+def tree_accept(par, ids, target):
+    """The nodes kept when target(i) gives the target's own token after node i (i = -1: the anchor): from the anchor,
+    follow the child equal to the target's token while there is one. -> kept node indices (a path, in order)."""
+    kids = {}
+    for i, p in enumerate(par):
+        kids.setdefault(p, {})[ids[i]] = i
+    path, node = [], -1
+    while True:
+        nxt = kids.get(node, {}).get(target(node))
+        if nxt is None:
+            return path
+        path.append(nxt)
+        node = nxt

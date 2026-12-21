@@ -233,3 +233,18 @@ def test_matrix_checks_compare_e4m3_as_bytes_and_ties_by_lowest_id():
     assert kref.top_ids(x, 5).tolist() == [1, 3, 4, 2, 6]
     assert kref.selector_top(x[None], 5)[0].tolist() == [[5.0, 5.0, 5.0, 3.0, 3.0]]
     assert [i for i, _ in kref.logprobs(x, 0, 3)[1]] == [1, 3, 4]
+
+
+def test_image_extension_guard(tmp_path):
+    """window C prep: the Docker image's extension (MG_EXT_SO) is refused when the mounted tree's csrc differs from
+    the csrc it was built from (CSRC_SHA beside it, deploy/Dockerfile)."""
+    import musegine_ext
+    sys.path.insert(0, CSRC)
+    import toolchain
+    so = tmp_path / '_C.so'
+    so.write_bytes(b'')
+    assert musegine_ext.stale(str(so), CSRC) is None                      # no tag: a dev build, not checked
+    (tmp_path / 'CSRC_SHA').write_text(toolchain.sources_sha() + '\n')
+    assert musegine_ext.stale(str(so), CSRC) is None
+    (tmp_path / 'CSRC_SHA').write_text('0' * 64)
+    assert 'rebuild the image' in musegine_ext.stale(str(so), CSRC)

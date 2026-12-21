@@ -46,6 +46,7 @@ import ctypes
 import os
 import tempfile
 import threading
+import time
 import warnings
 import weakref
 from types import SimpleNamespace
@@ -59,6 +60,7 @@ import media
 import ref
 import spec
 from chat.tok import EOS, EOT, Tok
+import model
 from model import BF, R, Model, Rows, Seq
 from tests import kref
 
@@ -381,12 +383,13 @@ class DevSampler:
                     self.owner[r.slot] = r
                 bp = self.bias[r.slot].data_ptr()
             base = g.brow * W + len(ids) - len(d) - 1
+            dep = g.tree[0] if g.tree is not None else range(len(d) + 1)  # tree spec: a row samples step out + depth
             for j in range(len(d) + 1):
                 i = base + j
                 nf[0, i], nf[1, i], nf[2, i] = sp.temperature, sp.top_p, sp.min_p
                 nk[0, i], nk[1, i] = sp.top_k, -1 if lp is None else lp
-                nl[0, i], nl[1, i], nl[2, i] = sp.seed & ((1 << 63) - 1), len(r.out) + j, bp
-                if len(r.out) + j < sp.min_tokens:
+                nl[0, i], nl[1, i], nl[2, i] = sp.seed & ((1 << 63) - 1), len(r.out) + dep[j], bp
+                if len(r.out) + dep[j] < sp.min_tokens:
                     nb[i, :len(ban)] = ban
                 if ms[j] is not None:
                     self.nm[i] = ms[j].numpy()
@@ -403,9 +406,11 @@ class DevSampler:
             self.dm[:n].copy_(self.hm[:n], non_blocking=True)
         L = c.logits_buf[:n]
         df, dk, dl = self.df, self.dk, self.dl
+        c.mark('s0')
         self.ops.sample(L, df[0, :n], df[1, :n], dk[0, :n], df[2, :n], df[3, :n], df[4, :n], df[5, :n], dl[0, :n],
                         dl[1, :n], dl[2, :n], None, None, dl[3, :n], self.db[:n], dk[1, :n], self.tok[:n], None,
                         self.lpt[:n], self.lpi[:n], self.lpv[:n])
+        c.mark('s1')
         self.htok[:n].copy_(self.tok[:n], non_blocking=True)
         if any_lp:
             for h, dv in zip(self.hlp, (self.lpt, self.lpi, self.lpv)):
@@ -415,16 +420,75 @@ class DevSampler:
         tok = self.htok.numpy()
         out = [None] * len(rows)
         for gi, base, k, lp in plan:
-            res = []
-            for j in range(k):
-                i = base + j
-                info = None
-                if lp is not None:
-                    info = (float(self.hlp[0][i]), list(zip(self.hlp[1][i, :lp].tolist(), self.hlp[2][i, :lp].tolist())))
-                res.append((int(tok[i]), info))
+            if lp is None:
+                res = [(int(t), None) for t in tok[base:base + k]]
+            else:  # (one tolist per block, not two per row: spec perf, host time)
+                lt, li, lv = (self.hlp[0][base:base + k].tolist(), self.hlp[1][base:base + k, :lp].tolist(),
+                              self.hlp[2][base:base + k, :lp].tolist())
+                res = [(int(tok[base + j]), (lt[j], list(zip(li[j], lv[j])))) for j in range(k)]
             out[gi] = res
             self.rows += k
         return out
+
+
+def spec_summary(entries, gap_max=0.05):
+    """Per-round accounting of Engine.sstats (decode steps without a prefill riding along), by step kind: 'draft'
+    (a drafter round ran), 'copy' (copied drafts only), 'plain'. Per kind: steps, emitted tokens per step, drafts
+    verified per request round (m) and kept, verify bucket W, and ms per step: drafter round (d), verify forward (v),
+    sampler (s), drafter extend (e) as GPU spans (CUDA events; host wall on the CPU paths), wall = Engine.step,
+    gap = scheduler time to the next step (<= gap_max s), host = wall + gap - (d + v + s + e) (the GPU idles or
+    the host waits on it). tok_s = emitted tokens / (wall + gap) over all steps."""
+    def span(marks, a, b):
+        t = dict(marks)
+        if a not in t or b not in t:
+            return 0.0
+        x, y = t[a], t[b]
+        return x.elapsed_time(y) if hasattr(x, 'elapsed_time') else (y - x) * 1e3
+
+    rows = [e for e in entries if not e['pf']]
+    kinds, tot_t, tot_ms = {}, 0, 0.0
+    for i, e in enumerate(rows):
+        gap = rows[i + 1]['t0'] - e['t1'] if i + 1 < len(rows) else 0.0
+        gap = gap if 0 <= gap <= gap_max else 0.0
+        kind = 'draft' if any(t == 'd0' for t, _ in e['marks']) else \
+            'copy' if any(k == 'copy' for k, _, _ in e['reqs']) else 'plain'
+        k = kinds.setdefault(kind, dict(steps=0, tok=0, req=0, m=0, kept=0, W=0, d=0.0, v=0.0, s=0.0, e=0.0,
+                                        wall=0.0, gap=0.0))
+        ms = {x: span(e['marks'], x + '0', x + '1') for x in 'dvse'}
+        k['steps'] += 1
+        k['W'] += e['W']
+        k['wall'] += (e['t1'] - e['t0']) * 1e3
+        k['gap'] += gap * 1e3
+        for x in 'dvse':
+            k[x] += ms[x]
+        for _, m, n in e['reqs']:
+            k['tok'] += n
+            k['req'] += 1
+            k['m'] += m
+            k['kept'] += max(0, n - 1) if m else 0
+        tot_t += sum(n for _, _, n in e['reqs'])
+        tot_ms += (e['t1'] - e['t0']) * 1e3 + gap * 1e3
+    out = dict(steps=len(rows), tokens=tot_t, tok_s=round(tot_t / tot_ms * 1e3, 1) if tot_ms else 0.0)
+    for kind, k in kinds.items():
+        n, rq = k['steps'], max(k['req'], 1)
+        r = dict(steps=n, tok_per_step=round(k['tok'] / n, 2), m=round(k['m'] / rq, 2),
+                 kept=round(k['kept'] / rq, 2), W=round(k['W'] / n, 1))
+        r.update({x + '_ms': round(k[x] / n, 3) for x in ('d', 'v', 's', 'e', 'wall', 'gap')})
+        r['host_ms'] = round((k['wall'] + k['gap'] - k['d'] - k['v'] - k['s'] - k['e']) / n, 3)
+        out[kind] = r
+    return out
+
+
+def fmt_spec(s):
+    """One log line per step kind of a spec_summary."""
+    lines = [f"{s['steps']} steps, {s['tokens']} tokens, {s['tok_s']} tok/s (wall + gap)"]
+    for kind in ('draft', 'copy', 'plain'):
+        if kind in s:
+            r = s[kind]
+            lines.append(f"{kind}: {r['steps']} steps, {r['tok_per_step']} tok/step, m {r['m']} kept {r['kept']} "
+                         f"W {r['W']}; ms/step d {r['d_ms']} v {r['v_ms']} s {r['s_ms']} e {r['e_ms']} "
+                         f"host {r['host_ms']} (wall {r['wall_ms']} + gap {r['gap_ms']})")
+    return lines
 
 
 class Engine(ea.Engine):
@@ -445,6 +509,7 @@ class Engine(ea.Engine):
         self.tok = Tok(model_dir)
         self.slots = slots or int(os.environ.get('MG_SLOTS', 4))
         self.spec = SPEC if spec is None else spec
+        self.sstats = [] if os.environ.get('MG_SPEC_STATS', '0') != '0' else None  # spec perf: per-step records
         dpath = os.environ.get('MG_DRAFTER', model_dir + '-assistant') if drafter is None else drafter
         dpath = dpath if self.spec and dpath and os.path.isdir(dpath) else None
         if cuda and self.device != 'emu':  # weights + the smallest pool must fit before anything is loaded
@@ -556,7 +621,9 @@ class Engine(ea.Engine):
 
     def start(self, r):
         keys = self._ckeys(r)
+        d0 = self.pool.restores['disk']
         tbl, S, st = self.pool.restore(keys)
+        r.stats.setdefault('src', 'cold' if not S else 'disk' if self.pool.restores['disk'] > d0 else 'gpu')
         if tbl is None:
             tbl, S = self.pool.new_table(), 0
         if not self.pool.reserve(tbl, r.need()):
@@ -600,6 +667,12 @@ class Engine(ea.Engine):
             if not r.done and not self.pool.reserve(r._s.tbl, r._n + len(r.pending)):
                 r.err, r.done = ea.OutOfMemory('KV pool full: no pages for the injected tool output'), True
         dec = [r for r in decode if not r.done]
+        cu = self.m.cuda
+        rec = [] if self.sstats is not None and dec else None
+        if rec is not None:
+            t0 = time.perf_counter()
+            if cu is not None:
+                cu.prof = []
         rows = self._prep(dec, self._propose(dec))
         pf = self._forward(prefill, pf, [g for *_, g in rows])
         # decode / verify rows: sample in order, keep drafts while the sample equals the draft
@@ -607,6 +680,22 @@ class Engine(ea.Engine):
         ext, o = [], 0
         for gi, (r, d, ids, g) in enumerate(rows):
             n0, k0 = r._n, len(r.out)
+            if getattr(g, 'tree', None) is not None:  # tree spec: kept rows = a path; their K / V move to it
+                if dev is not None and dev[gi] is not None:
+                    res = dev[gi]
+                    kept = self._take_tree(r, d, r._sp.tree[0], lambda j: self._feed(r, *res[j]))
+                else:  # (host sampling: the request's state advances along the path, as on the device)
+                    kept = self._take_tree(r, d, r._sp.tree[0], lambda j: self._take(r, g.out[j]))
+                model.tree_move(r._s, n0, [(a, b) for b, a in enumerate(kept) if a != b])
+                r._hist += [ids[j] for j in kept]
+                r._n += len(kept)
+                if g.taps is not None:
+                    ext.append((r._s, n0, g.taps, kept))
+                if rec is not None:
+                    rec.append(('draft', len(d), len(r.out) - k0))
+                if len(r.out) > k0:
+                    r._sp.commit(None, d, r.out[k0:])
+                continue
             if dev is not None and dev[gi] is not None:  # (CUDA path: sampled on the device, rows in order)
                 k = len(ids) - len(d) - 1 + self._take_dev(r, d, dev[gi])
             else:
@@ -620,11 +709,21 @@ class Engine(ea.Engine):
             r._n += k
             if g.taps is not None:
                 ext.append((r._s, n0, g.taps[:k]))
+            if rec is not None:
+                last = r._sp.last if r._sp is not None else None
+                rec.append(('copy' if d and last and last[0] == 'copy' else 'draft' if d else 'plain', len(d),
+                            len(r.out) - k0))
             if r._sp is not None and len(r.out) > k0:
                 r._sp.commit(None, d, r.out[k0:])
         if pf is not None and pf.taps is not None:
             ext.append((prefill._s, pf.pos0, pf.taps))
         self._extend(ext)
+        if rec is not None:
+            self.sstats.append(dict(t0=t0, t1=time.perf_counter(), pf=pf is not None, reqs=rec,
+                                    W=cu.last[1] if cu is not None else 0, marks=cu.prof if cu is not None else []))
+            if cu is not None:
+                cu.prof = None
+            del self.sstats[:-100000]
         if pf is not None:
             r, end = prefill, prefill.a + len(pf.ids)
             r.a = r._n = end
@@ -695,6 +794,17 @@ class Engine(ea.Engine):
         return pk if pk in self.pool.parks else None
 
     # ------------------------------------------------------------------------------------------------ speculation
+    def spec_report(self, reset=True):
+        """MG_SPEC_STATS: spec_summary of the steps recorded since the last reset (None when stats are off)."""
+        if self.sstats is None:
+            return None
+        if self.m.cuda is not None and self.m.cuda.gpu:
+            torch.cuda.synchronize(self.m.cuda.dev)
+        out = spec_summary(self.sstats)
+        if reset:
+            self.sstats = []
+        return out
+
     def _propose(self, dec):
         """-> drafts [ids] per decoding request: one batched drafter round for those whose policy wants it, copies
         for the rest (spec.Spec.prep / take), [] when not speculating."""
@@ -703,6 +813,8 @@ class Engine(ea.Engine):
             sp, plan = r._sp, None
             if sp is not None and len(r.pending) == 1:
                 left = min(r.max_tokens - len(r.out), len(r._s.tbl.pages) * kvpool.PAGE - r._n)
+                sp.ctx = r._n  # (verify costs grow with context: spec.verify_cost)
+                sp.tree_n = self.m.cuda.tree if self._tree_ok(r) else 0
                 go, plan = sp.prep(r.pending[0], left)
                 s = r._s
                 if go and s.dring is not None and s.dn == r._n:
@@ -721,6 +833,33 @@ class Engine(ea.Engine):
                 self._free_vram()
                 drafts = [None] * len(dec)
         return [(r._sp.take(d, p)[0] if p is not None else []) for r, d, p in zip(dec, drafts, plans)]
+
+    def _tree_ok(self, r):
+        """Tree spec: this request's drafts may form a tree (ARCHITECTURE §8 "tree spec"): the CUDA decode block with
+        per-row ancestor masks, a decode-buffer slot, and rows the device samples with no state carried between them
+        (no grammar, no penalties; DevSampler.run). Others verify linear drafts."""
+        c, sp = self.m.cuda, r.sp
+        return (c is not None and c.tree and self.samp is not None and r.slot is not None and r.slot < self.slots
+                and r._n < spec.TREE_CTX
+                and r.cons is None and sp.repetition == 1.0 and not sp.frequency and not sp.presence
+                and len(r.stop_ids) + 2 <= NBAN and (sp.logprobs or 0) <= LP_MAX)
+
+    def _take_tree(self, r, d, par, sample):
+        """Acceptance over a tree (anchor = row 0, drafts d[i] = row i + 1 with parents par): from the anchor, sample
+        the current node's row (sample(row) -> (token, alive), the request's state advancing with each kept token,
+        so a node at depth k is sampled at output step len(out) + k: plain decoding's sample of that path) and keep
+        the child equal to it. -> kept rows (anchor first)."""
+        kids = {}
+        for i, p in enumerate(par):
+            kids.setdefault(p, {})[d[i]] = i
+        node, rows = -1, [0]
+        while True:
+            t, alive = sample(node + 1)
+            nxt = kids.get(node, {}).get(t)
+            if not alive or nxt is None or len(r.pending) != 1:
+                return rows
+            rows.append(nxt + 1)
+            node = nxt
 
     def _take_rows(self, r, lg, d):
         """Sample the rows of anchor + drafts d in order -> rows whose K/V stay (= tokens fed)."""
@@ -747,8 +886,8 @@ class Engine(ea.Engine):
             self.dr.extend(items)
         except torch.OutOfMemoryError:
             self._free_vram()
-            for s, p, t in items:
-                s.dlo = s.dn = p + len(t)
+            for s, p, t, *kept in items:
+                s.dlo = s.dn = p + (len(kept[0]) if kept else len(t))
 
     # ------------------------------------------------------------------------------------------------ decode buffers
     def _prep(self, dec, drafts):
@@ -761,6 +900,7 @@ class Engine(ea.Engine):
         for r, d in zip(dec, drafts):
             ids = r.pending + d
             if r.slot is None or r.slot >= self.slots or len(ids) > b.W:
+                assert not (d and r._sp is not None and r._sp.tree), 'tree drafts need a decode-buffer slot'
                 g = Rows(r._s, r._n, ids, logits='all' if d else 'last', tap=r._s.dring is not None)
                 g.buffered = False
                 out.append((r, d, ids, g))
@@ -784,6 +924,13 @@ class Engine(ea.Engine):
             seq = SimpleNamespace(pool=self.pool, tbl=SimpleNamespace(t=b.tbl[g]), ring=self.rings[slot])
             rows = Rows(seq, p0, b.di[g, b.IDS:b.IDS + n], logits='all' if d else 'last', tap=r._s.dring is not None)
             rows.buffered, rows.brow, rows.hids = True, g, ids  # (decode-block row + host ids: the CUDA path)
+            tr = r._sp.tree if r._sp is not None and d else None
+            if tr is not None:  # tree spec: row depths and ancestor masks (model.Rows.tree)
+                par, dep = tr
+                msk = [1]
+                for k, p in enumerate(par):
+                    msk.append(msk[p + 1] | (1 << (k + 1)))
+                rows.tree = ([0] + [x + 1 for x in dep], msk)
             out[i] = (r, d, ids, rows)
         return out
 

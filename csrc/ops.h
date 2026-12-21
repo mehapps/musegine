@@ -30,6 +30,7 @@ inline bool pdl_enabled() {
 // combine release their dependents before their PDL wait instead of after it (1). perf round 3: MG_PDL_EARLY and
 // MG_L2_PF_DEEP_MB defaults back to round 1 (1, 0: measured no gain); MG_ATTN_COOP=3 (default) coop / coop2 per row
 // by the op's coop2_from, 2 coop2 only, 1 coop only.
+// fp8 prefill attention (default off, KL-gated): MG_ATTN_FP8=1 the global prefill rows' QK^T and P V in e4m3, 2 P V only.
 inline int env_int(const char* name, int def) {
   const char* e = std::getenv(name);
   return e && *e ? std::atoi(e) : def;
@@ -116,7 +117,8 @@ void attention(const Tensor& q, const OptT& gate, const Tensor& out, const OptT&
                const OptT& pk, const OptT& pks, const OptT& pv, const OptT& pvs, const OptT& tbl, int64_t glayer,
                const OptT& ring, int64_t layer, const OptT& k_scr, const OptT& v_scr, const OptT& kg,
                const OptT& vg, const OptT& idx, const OptT& part_o, const OptT& part_ml, const OptT& row_cta,
-               const OptT& row_ws, int64_t coop2_from);
+               const OptT& row_ws, int64_t coop2_from,
+               const OptT& tmask);
 
 void sample(const Tensor& logits, const Tensor& temp, const Tensor& top_p, const Tensor& top_k, const Tensor& min_p,
             const Tensor& rep, const Tensor& freq, const Tensor& pres, const Tensor& seed, const Tensor& step,

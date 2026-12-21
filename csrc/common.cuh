@@ -51,6 +51,14 @@ __device__ __forceinline__ uint32_t f32x2_to_e2m1(float lo, float hi) {
   return r;
 }
 
+// 8 e2m1 codes (element i in nibble i) -> 4 f16x2 with the hardware cvt, exact (w4a4_decode_cc, fp8 attention)
+__device__ __forceinline__ void e2m1x8_to_f16x8(uint32_t w, uint32_t h[4]) {
+  asm("{\n .reg .b8 b0, b1, b2, b3;\n mov.b32 {b0, b1, b2, b3}, %4;\n"
+      " cvt.rn.f16x2.e2m1x2 %0, b0;\n cvt.rn.f16x2.e2m1x2 %1, b1;\n"
+      " cvt.rn.f16x2.e2m1x2 %2, b2;\n cvt.rn.f16x2.e2m1x2 %3, b3;\n}"
+      : "=r"(h[0]), "=r"(h[1]), "=r"(h[2]), "=r"(h[3]) : "r"(w));
+}
+
 // e2m1 code (4 bits) -> fp32 value, exact
 __device__ __forceinline__ float e2m1_dev(uint32_t c) {
   uint32_t i = c & 7, bits = i == 0 ? 0u : (i == 1 ? 0x3F000000u : (((i >> 1) + 126u) << 23) | ((i & 1u) << 22));
@@ -90,6 +98,35 @@ __device__ __forceinline__ void mma_bf16(float d[4], uint32_t a0, uint32_t a1, u
       "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
       : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// D += A(16x32 e4m3, row) B(32x8 e4m3, col), fp32 accumulate (fp8 prefill attention; layouts: index.h f8_*)
+__device__ __forceinline__ void mma_e4m3(float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
+                                         uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+// two fp32 -> e4m3 (lo -> low byte), RTNE saturating (kref.e4m3s)
+__device__ __forceinline__ uint32_t f32x2_to_e4m3x2(float lo, float hi) {
+  uint16_t r;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(r) : "f"(hi), "f"(lo));
+  return r;
+}
+// f16x2 -> e4m3x2 (low half -> low byte, as cuda_fp8.hpp's __nv_cvt_halfraw2_to_fp8x2), RTNE saturating
+__device__ __forceinline__ uint32_t f16x2_to_e4m3x2(uint32_t h) {
+  uint16_t r;
+  asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(r) : "r"(h));
+  return r;
+}
+__device__ __forceinline__ uint32_t f16x2_mul(uint32_t a, uint32_t b) {
+  __half2 r = __hmul2(*reinterpret_cast<__half2*>(&a), *reinterpret_cast<__half2*>(&b));
+  return *reinterpret_cast<uint32_t*>(&r);
+}
+__device__ __forceinline__ uint32_t f16x2_bcast(float x) {
+  __half2 r = __float2half2_rn(x);
+  return *reinterpret_cast<uint32_t*>(&r);
 }
 
 __device__ __forceinline__ void ldmatrix_x4(uint32_t r[4], const void* smem) {

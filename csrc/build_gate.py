@@ -88,6 +88,8 @@ def dynamic_smem(name):
         return 2 * 64 * 256 + 2 * 4 * 16 * (d + 2) * 4
     if a := args('attn_coop_kernel'):
         return 4 * (2 * 64 * 64 + 2 * 64 * 8) + 2 * 64 * 256 + 4 * 16 * 4 + 64 * 4 if a[0] == 0 else 3 * 2 * 64 * 256 + 4 * 16 * 4
+    if 'attn_prefill8_kernel' in name:  # fp8 prefill attention (smem.h attn_prefill8_smem)
+        return 64 * (128 if '<true>' in name else 256) + 64 * 128 + 8 * 16 * (128 + 2) * 4
     if 'attn_prefill_kernel' in name:  # perf round 2 (smem.h attn_prefill_smem / attn_coop2_smem)
         return 2 * 64 * 256 + 8 * 16 * (128 + 2) * 4
     if 'attn_coop2_kernel' in name:
