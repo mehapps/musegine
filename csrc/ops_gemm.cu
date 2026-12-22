@@ -1,5 +1,6 @@
 // Launchers for #1 / #2 / #6 / #7 and the weight repack. Variant selection depends only on the weight shape and
-// the epilogue (never on T beyond the n-tile count), so every row's arithmetic is the same at any batch size.
+// the epilogue (never on T beyond the n-tile count), so every row's arithmetic is the same at any batch size; the
+// one T-dependent pick (w4a4_pre: v1 vs the v2 forms) is between kernels with equal bits.
 #include "gemm.cuh"
 #include "ops.h"
 #include "smem.h"
@@ -103,20 +104,40 @@ void w4a4_pre_run(const GemmArgs& q) {
 // one-CTA kernel) until a window measures it (down: 832 CTAs = 2.45 waves of 340, vs 4.89 of 170).
 // prefill perf r2: MG_GEMM_V2 (default 0 = v1 above) 1: w4a4_prefill2 256 rows x 128 tokens, 4 stages; 2: 6 stages.
 // Same bits as v1 (gemm.cuh w4a4_prefill2); MG_GEMM_RASTER applies, MG_GEMM_OCC2 is v1 only.
-template <int EPI, int ST>
+template <int EPI, int ST, int KSUB = 1>
 void w4a4_pre2_run(const GemmArgs& q) {
-  constexpr int WM = 4, WN = 2, RT = 4, SM = w4a4_prefill2_smem(WM, WN, RT, ST);
+  constexpr int WM = 4, WN = 2, RT = 4, SM = w4a4_prefill2_smem(WM, WN, RT, ST * KSUB);
   static_assert(SM <= SMEM_LIMIT, "smem");
   const GemmArgs p = raster(q);
-  MG_ALLOW_SMEM((w4a4_prefill2<WM, WN, RT, EPI, ST>), SM);
-  launch(w4a4_prefill2<WM, WN, RT, EPI, ST>, pre_grid(p, 16 * RT * WM, 64 * WN), dim3(WM * WN * 32), SM, p);
+  MG_ALLOW_SMEM((w4a4_prefill2<WM, WN, RT, EPI, ST, KSUB>), SM);
+  launch(w4a4_prefill2<WM, WN, RT, EPI, ST, KSUB>, pre_grid(p, 16 * RT * WM, 64 * WN), dim3(WM * WN * 32), SM, p);
 }
 
+// prefill perf r3: v2 with per-stage full / empty mbarriers instead of the CTA barrier (gemm.cuh w4a4_prefill2mb)
+template <int EPI, int ST>
+void w4a4_pre2mb_run(const GemmArgs& q) {
+  constexpr int WM = 4, WN = 2, RT = 4, SM = w4a4_prefill2mb_smem(WM, WN, RT, ST);
+  static_assert(SM <= SMEM_LIMIT, "smem");
+  const GemmArgs p = raster(q);
+  MG_ALLOW_SMEM((w4a4_prefill2mb<WM, WN, RT, EPI, ST>), SM);
+  launch(w4a4_prefill2mb<WM, WN, RT, EPI, ST>, pre_grid(p, 16 * RT * WM, 64 * WN), dim3(WM * WN * 32), SM, p);
+}
+
+// MG_GEMM_V2: 1 = v2 (4 stages, default), 2 = v2 6 stages, 0 = v1 (OCC2 applies); prefill perf r3 (all == v2 bit for
+// bit): 3 = two k-steps per stage x 2 stages (half the barriers), 4 / 5 = mbarrier pipeline, 4 / 5 stages
+// prefill perf r3: the v2 forms (256 x 128 tiles) only from T rows on; below, v1 + OCC2 (more CTAs: down at T = 128
+// is 26 v2 CTAs on 170 SMs; batched verify at T = 64 / 128 lost ~15% with v2). Same bits either way (the matrix
+// checks every form == v1), so dispatching on T keeps batched == alone. Defaults from CTA counts until --bench-gemm's
+// T sweep measures the crossover (MG_GEMM_V2_FROM_GU / _DOWN; gu 512 keeps every decode bucket, <= 256 rows, on v1).
 template <int EPI>
 void w4a4_pre(const GemmArgs& p) {
-  const int v2 = env_int("MG_GEMM_V2", 1);  // window r2: gu+down 1822 -> 1529 us vs occ2, bit-exact
+  const int from = EPI == EPI_SWIGLU ? env_int("MG_GEMM_V2_FROM_GU", 128) : env_int("MG_GEMM_V2_FROM_DOWN", 128);  // window g5b: mbarrier v2 from 128 rows, spec B=8 539 -> 590
+  const int v2 = p.T >= from ? env_int("MG_GEMM_V2", 5) : 0;  // window gemm5: mbarrier 5-stage gu+down 1348 us (v2 1524, occ2 1820), bit-exact
   if (v2 == 1) return w4a4_pre2_run<EPI, 4>(p);
   if (v2 == 2) return w4a4_pre2_run<EPI, 6>(p);
+  if (v2 == 3) return (p.K / 64) % 2 ? w4a4_pre2_run<EPI, 4>(p) : w4a4_pre2_run<EPI, 2, 2>(p);
+  if (v2 == 4) return w4a4_pre2mb_run<EPI, 4>(p);
+  if (v2 == 5) return w4a4_pre2mb_run<EPI, 5>(p);
   if (env_int("MG_GEMM_OCC2", 3) & (EPI == EPI_SWIGLU ? 1 : 2)) w4a4_pre_run<EPI, 3, 2>(p);
   else w4a4_pre_run<EPI, 4, 1>(p);
 }
@@ -134,6 +155,19 @@ void w4a16_dec_nt(const GemmArgs& p) {
     case 4: w4a16_dec<4, WARPS, EPI, PF>(p); break;
     default: w4a16_dec<8, WARPS, EPI, PF>(p); break;
   }
+}
+
+// decode r4: the warp-specialized decode kernel (gemm.cuh w4a16_decode_ws), one CTA per 16-row tile, n-tiles <= 2
+template <int NT, int EPI>
+void w4a16_ws_run(const GemmArgs& p) {
+  MG_PREFER_SMEM((w4a16_decode_ws<NT, EPI>));  // (four CTAs per SM need the 100 KB carveout)
+  launch(w4a16_decode_ws<NT, EPI>, dim3(p.N / 16), dim3((WS_P + 1) * 32), w4a16_ws_smem(NT), p);
+}
+
+template <int EPI>
+void w4a16_ws(const GemmArgs& p) {
+  if (nt_of(p.T) == 1) w4a16_ws_run<1, EPI>(p);
+  else w4a16_ws_run<2, EPI>(p);
 }
 
 template <int EPI>
@@ -175,8 +209,46 @@ int l2_pre(int N, int KS, int pf, bool deep) {
 
 }  // namespace
 
+// prefill perf r3 (MG_PROJ_FP8): e4m3 activations for the W4A16 prefill GEMMs (gemm.cuh act_quant8_kernel)
+void act_quant8(const Tensor& x, const Tensor& x8, const Tensor& gs) {
+  MG_CHECK_CUDA(x); MG_CHECK_CUDA(x8); MG_CHECK_CUDA(gs);
+  MG_CHECK_DT(x, at::kBFloat16);
+  MG_CHECK_DT(gs, at::kFloat);
+  const int T = int(x.size(0)), K = int(x.size(1));
+  TORCH_CHECK(x.dim() == 2 && x.is_contiguous() && x8.is_contiguous() && K % 8 == 0 && x8.element_size() == 1 &&
+                  x8.numel() == int64_t(T) * K && gs.numel() == T, "act_quant8: x bf16 [T, K % 8], x8 [T, K], gs [T]");
+  if (T == 0) return;
+  const c10::cuda::CUDAGuard guard(x.device());
+  launch(act_quant8_kernel, dim3(T), dim3(256), 0, ptr<const __nv_bfloat16>(x), ptr<uint8_t>(x8), ptr<float>(gs), K);
+}
+
+// out fp32 [T, N] = (x8 . e4m3(W 2^-wsh)) * (ws2 2^wsh) / gs[t]; w / ws: the W4A16-repacked weight (kref.gemm_w4a16_x8)
+void gemm_w4a16_x8(const Tensor& w, const Tensor& ws, const Tensor& x8, const Tensor& gs, double ws2, int64_t wsh,
+                   const Tensor& out) {
+  MG_CHECK_CUDA(w); MG_CHECK_CUDA(ws); MG_CHECK_CUDA(x8); MG_CHECK_CUDA(gs); MG_CHECK_CUDA(out);
+  MG_CHECK_DT(gs, at::kFloat);
+  MG_CHECK_DT(out, at::kFloat);
+  const int T = int(x8.size(0)), K = int(x8.size(1)), N = int(w.numel() / (K / 2));
+  TORCH_CHECK(x8.dim() == 2 && x8.element_size() == 1 && T >= 1 && K % 256 == 0 && N % 128 == 0 && wsh >= 0 &&
+                  wsh <= 3, "gemm_w4a16_x8: x8 [T, K % 256], N % 128, wsh 0..3");
+  TORCH_CHECK(ws.numel() == int64_t(N) * K / 16 && out.numel() == int64_t(T) * N && gs.numel() == T,
+              "gemm_w4a16_x8: shapes");
+  GemmArgs q{};
+  q.w = ptr<const uint8_t>(w); q.ws = ptr<const uint8_t>(ws); q.a = x8.data_ptr(); q.gs = ptr<const float>(gs);
+  q.out = out.data_ptr(); q.T = T; q.N = N; q.K = K;
+  q.ws2 = float(ws2 * double(1 << wsh)); q.w8 = 1.0f / float(1 << wsh);  // (exact powers of two)
+  const c10::cuda::CUDAGuard guard(w.device());
+  constexpr int WARPS = 8, ST = 4, SM = w4a16_prefill8_smem(WARPS, ST);
+  static_assert(SM <= SMEM_LIMIT, "smem");
+  const GemmArgs p = raster(q);
+  MG_ALLOW_SMEM((w4a16_prefill8<WARPS, ST, 1>), SM);
+  launch(w4a16_prefill8<WARPS, ST, 1>, pre_grid(p, 16 * WARPS, 128), dim3(WARPS * 32), SM, p);
+}
+
 // variant: 0 auto (T <= 64: decode MMA, else prefill), 1 decode MMA, 2 decode CUDA-core (T <= 4), 3 prefill;
 // + 16 * cfg (decode warps override: 1 -> 2 warps, 2 -> 4 warps; prefetch: + 64 -> PF 4; + 128 -> deep L2 prefetch)
+// decode r4, W4A16 only: + 256 -> the warp-specialized decode kernel at n-tiles <= 2 (T <= 16; above, and with
+// MG_GEMM_WS=0, the variant's w4a16_decode config: same bits either way)
 void gemm_w4a4(const Tensor& w, const Tensor& ws, const Tensor& a, const Tensor& as, const Tensor& gs, double ws2,
                int64_t epi, const Tensor& out, const OptT& amax, int64_t variant) {
   MG_CHECK_CUDA(w); MG_CHECK_CUDA(ws); MG_CHECK_CUDA(a); MG_CHECK_CUDA(as); MG_CHECK_CUDA(gs); MG_CHECK_CUDA(out);
@@ -243,11 +315,14 @@ void gemm_w4a16(const Tensor& w, const Tensor& ws, const Tensor& x, double ws2, 
   pick_decode(N, K / 64, &warps, &pf);
   if (cfg) warps = cfg == 1 ? 2 : 4;
   if (variant & 64) pf = 4;
-  if (kind == 1) p.pre = l2_pre(N, K / 64, pf, variant & 128);
+  const bool wsk = kind == 1 && (variant & 256) && nt_of(T) <= 2 && (K / 64) % WS_P == 0 && env_int("MG_GEMM_WS", 0);
+  if (kind == 1) p.pre = l2_pre(N, K / 64, wsk ? WS_PP * WS_P : pf, variant & 128);
   if (kind == 1) {
     TORCH_CHECK(T <= 64, "gemm_w4a16 decode: T <= 64");
     TORCH_CHECK(epi != EPI_BIAS, "gemm_w4a16 decode: no BIAS variant (ViT runs prefill)");
-    if (epi == EPI_SOFTCAP) w4a16_dec_cfg<EPI_SOFTCAP>(p, warps, pf);
+    if (wsk && epi == EPI_SOFTCAP) w4a16_ws<EPI_SOFTCAP>(p);
+    else if (wsk) w4a16_ws<EPI_PLAIN>(p);
+    else if (epi == EPI_SOFTCAP) w4a16_dec_cfg<EPI_SOFTCAP>(p, warps, pf);
     else w4a16_dec_cfg<EPI_PLAIN>(p, warps, pf);
   } else {
     TORCH_CHECK(kind == 3, "gemm_w4a16: variant 0 | 1 | 3");

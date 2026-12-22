@@ -42,7 +42,7 @@ need_ck = pytest.mark.skipif(not os.path.isdir(tiny.REAL), reason='checkpoint (t
 def test_constants_match_extension():
     import musegine_ext as me
     for n in ('EPI_PLAIN', 'EPI_SWIGLU', 'EPI_SOFTCAP', 'GEMM_AUTO', 'GEMM_DECODE', 'GEMM_CUDA_CORE', 'GEMM_PREFILL',
-              'GEMM_PF_DEEP', 'ROWS_PLAIN', 'ROWS_SWIGLU', 'ATTN_GLOBAL', 'ATTN_SLIDING', 'G_GLOBAL', 'G_SLIDING'):
+              'GEMM_PF_DEEP', 'GEMM_WS', 'ROWS_PLAIN', 'ROWS_SWIGLU', 'ATTN_GLOBAL', 'ATTN_SLIDING', 'G_GLOBAL', 'G_SLIDING'):
         assert getattr(model, n) == getattr(me, n), n
     assert (model.REPACK_W4A4, model.REPACK_W4A16) == (me.REPACK_W4A4, me.REPACK_W4A16)
     assert model.R - kvpool.W >= 2 * max(model.BUCKETS_W)  # verify rows never clobber a live ring slot
@@ -655,7 +655,7 @@ def test_emu_tree_spec_off_branch_paths(dengines, monkeypatch):
         cur['sp'] = self
         return take0(self, d, plan)
 
-    def oracle(cand, S, n, chain=(), z=None):
+    def oracle(cand, S, n, chain=(), z=None, gram=None):
         a = cur['sp'].look
         L, ctx = a.L, a.a[:a.L].tolist()
         fut = next((f[L:] for f in full if f[:L] == ctx), [])
@@ -701,3 +701,61 @@ def test_emu_tree_spec_off_branch_paths(dengines, monkeypatch):
     r3 = rq(cold, p2, **sp2)
     drun(cold, [r3], chunk=96)
     assert r2.out == r3.out, (r2.out, r3.out)
+
+
+@need_ck
+def test_emu_tree_spec_grammar_equals_plain(dengines):
+    """Host + tools spec: grammar requests (a json_object answer; a forced tool call, whose header and call text the
+    grammar forces) verify trees over their grammar states (refused candidates pruned, forced runs inserted, every row
+    masked by its own path's state on the device), greedy and seeded, batched with an unconstrained tree request:
+    tokens and logits rows == spec off, and the grammar requests really verified trees."""
+    tok = dengines('cpu', spec=False).tok
+    tj = grammar.compile_turn(tok, response_format={'type': 'json_object'}, think_budget=0)
+    tc = grammar.compile_turn(tok, {'get_weather': {'type': 'object', 'properties': {'city': {'type': 'string'}}}},
+                              'get_weather', max_tokens=40, think_budget=0)
+    specs = [(ids(60, 4), dict(temperature=0.0, max_tokens=16, raw=False, cons=lambda: grammar.Turn(tj))),
+             (ids(80, 6), dict(temperature=1.0, top_k=50, seed=11, max_tokens=24, raw=False,
+                               cons=lambda: grammar.Turn(tc))),
+             (ids(150, 1), dict(temperature=0.0, max_tokens=12))]
+
+    def mk(r):
+        return {k: v() if callable(v) else v for k, v in r.items()}
+    e = dengines('emu', spec=False)
+    rs = [rq(e, p, **mk(sp)) for p, sp in specs]
+    seen, _, _ = drun(e, rs, chunk=96)
+    ref = ([r.out for r in rs], [seen[r] for r in rs])
+    trees = []
+    take0 = spec.Spec.take
+
+    def take(self, d, plan):
+        out = take0(self, d, plan)
+        if self.gram is not None:
+            trees.append((self.tree is not None, self.last and self.last[0]))
+        return out
+    spec.Spec.take = take
+    try:
+        e = dengines('emu', tree=15)
+        rs = [rq(e, p, **mk(sp)) for p, sp in specs]
+        seen, _, _ = drun(e, rs, chunk=96)
+    finally:
+        spec.Spec.take = take0
+    _same(ref, ([r.out for r in rs], [seen[r] for r in rs]))
+    assert any(t for t, _ in trees) and any(k == 'jump' for _, k in trees), trees
+    assert e.samp.host == 0  # (every grammar row sampled on the device with its path's mask)
+
+
+@need_ck
+def test_emu_proj_fp8(engines, monkeypatch):
+    """prefill perf r3: MG_PROJ_FP8=1 sends the eager rows' q|k|v|gate / o_proj through act_quant8 + gemm_w4a16_x8
+    (schema-checked, kref numerics; dc / dg as scratch) while decode steps replay their graphs (W4A16, untouched);
+    flag off calls neither op. Tokens may differ from flag off (new numerics), so only that it runs."""
+    e = engines('emu')
+    run(e, [rq(e, ids(50, 3), max_tokens=4, temperature=0.0)], chunk=96)
+    assert 'gemm_w4a16_x8' not in e.m.cuda.ops.calls
+    monkeypatch.setenv('MG_PROJ_FP8', '1')
+    e = engines('emu')
+    rs = [rq(e, ids(130, 4), max_tokens=6, temperature=0.0), rq(e, ids(40, 5), max_tokens=6, temperature=0.0)]
+    run(e, rs, chunk=96)
+    c = e.m.cuda
+    assert c.ops.calls.get('act_quant8', 0) > 0 and c.ops.calls.get('gemm_w4a16_x8', 0) > 0
+    assert all(len(r.out) == 6 for r in rs) and c.replays > 0

@@ -228,6 +228,19 @@ class Emu:
                 y = y + bias
         out.view(y.shape).copy_(y)
 
+    def _act_quant8(self, x, x8, gs):
+        assert x.dtype == BF and gs.dtype == torch.float32 and x.shape[1] % 8 == 0 and x8.numel() == x.numel()
+        q, g = kref.act_quant8(x)
+        x8.view(F8).view(q.shape).copy_(q)
+        gs.copy_(g)
+
+    def _gemm_w4a16_x8(self, w, ws, x8, gs, ws2, wsh, out):
+        T, K = x8.shape
+        assert out.dtype == torch.float32 and gs.dtype == torch.float32 and K % 256 == 0 and 0 <= wsh <= 3
+        c, s = self._w4(w, ws, K, False)
+        y = kref.gemm_w4a16_x8(x8.view(F8), gs, c, s, ws2, wsh)
+        out.view(y.shape).copy_(y)
+
     # -------------------------------------------------------------------- glue
     def _embed_rows(self, ids, codes, scales, ws2, eps, x):
         i = ids.long()
@@ -343,8 +356,8 @@ class Emu:
             row_ws.view(-1)[:n].fill_(float('nan'))
         if kvs is not None:  # cold prefill (fp8 v2 scratch table): host (first row, keys) per sequence; same bits
             assert kvs.device.type == 'cpu' and kvs.dtype == torch.int32 and kvs.dim() == 2 and kvs.shape[1] == 2 \
-                and 1 <= kvs.shape[0] <= 4 and kind == 0 and row_ws is not None and part_o is None, \
-                'attention: kvs is a CPU int32 [1..4, 2] table of direct-mode global rows'
+                and 1 <= kvs.shape[0] <= 4 and kind in (0, 1) and row_ws is not None and part_o is None, \
+                'attention: kvs is a CPU int32 [1..4, 2] table of direct-mode global / sliding rows'
             seqs = {int(z): int(pos[w - 1]) + 1 for _, _, z, w in self._seqs(cta)}
             assert {int(a): int(b) for a, b in kvs.tolist()} == seqs, f'attention: kvs {kvs.tolist()} != {seqs}'
         if kind == 2:  # ViT: gathered sets
@@ -373,10 +386,11 @@ class Emu:
                                     glayer, ring, layer, None, None, part_o, row_ws, scale, int(tm[r]))
                 continue
             self._attn_rows(q, gate, out, p, row_slot, x0, x1, z, window, G, kind, pk, pks, pv, pvs, tbl, glayer,
-                            ring, layer, k_scr, v_scr, part_o, row_ws, scale, 0)
+                            ring, layer, k_scr, v_scr, part_o, row_ws, scale, 0,
+                            kvs is not None and _slide8_fits(kvs, q.shape[0], window, nkv))
 
     def _attn_rows(self, q, gate, out, p, row_slot, x0, x1, z, window, G, kind, pk, pks, pv, pvs, tbl, glayer, ring,
-                   layer, k_scr, v_scr, part_o, row_ws, scale, tm):
+                   layer, k_scr, v_scr, part_o, row_ws, scale, tm, kvs=False):
         """Rows [x0, x1) of one sequence; tm != 0: one tree row whose keys from its anchor on are read at
         index.h tree_key's positions (the logical key positions, hence kref's splits / masks, are unchanged)."""
         J = part_o.shape[2] if part_o is not None else 0
@@ -412,10 +426,13 @@ class Emu:
                 v[own] = v_scr[z + (kpos[own] - ps0)]
             win = window
         f8 = kref.attn_fp8_mode() if kind == 0 and row_ws is not None else 0  # (ops_attn.cu: the 8-warp kernel)
-        if f8:
+        if kind == 1 and row_ws is not None and kvs and G == 1 and window > 0 and kref.attn_slide8():  # (run_slide8)
+            o = kref.attn_prefill_fp8(q[x0:x1], qp, k, v, kpos, gate=gate[x0:x1] if gate is not None else None,
+                                      scale=scale, G=1, fast=True, window=window)
+        elif f8:
             o = kref.attn_prefill_fp8(q[x0:x1], qp, k, v, kpos, gate=gate[x0:x1] if gate is not None else None,
                                       scale=scale, G=G, qk8=f8 == 1, fast=kref.attn_fp8_fast(),
-                                      i8=kref.attn_fp8_i8())
+                                      i8=kref.attn_fp8_i8(), fast_pv=kref.attn_fp8_fast_pv())
         else:
             o = kref.attention(q[x0:x1], qp, k, v, kpos, window=win,
                                gate=gate[x0:x1] if gate is not None else None, scale=scale)
@@ -579,6 +596,19 @@ class Emu:
 
     def _add_raw(self, dst, src):
         dst.add_(src)
+
+
+def _slide8_fits(kvs, T, window, nkv):
+    """ops_attn.cu run_slide8's size test: one piece per sequence (whole 512-key splits from first_key(pos0) down to
+    a split boundary, to its last key) within MG_KV8_MB, else the bf16 PF kernel runs."""
+    if window <= 0:
+        return False
+    t, P = kvs.tolist(), 0
+    for j, (r0, keys) in enumerate(t):
+        rows = (t[j + 1][0] if j + 1 < len(t) else T) - r0
+        s0 = max(0, keys - rows - (window - 1)) // kref.SPLIT * kref.SPLIT
+        P = max(P, -(-(keys - s0) // kref.SPLIT) * kref.SPLIT)
+    return P * len(t) * nkv * 256 <= max(int(os.environ.get('MG_KV8_MB', '64') or 64), 0) << 20
 
 
 def kref_page():

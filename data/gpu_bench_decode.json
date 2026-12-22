@@ -1,0 +1,111 @@
+{
+ "rows": [
+  {
+   "name": "r4: gemm qkvg T=1 (alone)",
+   "old_us": 23.35,
+   "new_us": 21.82
+  },
+  {
+   "name": "r4: gemm qkvg T=4 (alone)",
+   "old_us": 27.25,
+   "new_us": 21.81
+  },
+  {
+   "name": "r4: gemm o T=1 (alone)",
+   "old_us": 11.45,
+   "new_us": 10.9
+  },
+  {
+   "name": "r4: gemm o T=4 (alone)",
+   "old_us": 14.12,
+   "new_us": 10.92
+  },
+  {
+   "name": "r4: pair post_mlp -> gemm qkvg",
+   "old_us": 21.47,
+   "new_us": 22.13
+  },
+  {
+   "name": "r4: pair attention -> gemm o",
+   "old_us": 22.09,
+   "new_us": 20.0
+  },
+  {
+   "name": "r4: qkvg_post -> attention -> gemm o",
+   "old_us": 26.38,
+   "new_us": 24.03
+  },
+  {
+   "name": "r4: layer sliding B=1",
+   "old_us": 191.98,
+   "new_us": 194.37
+  },
+  {
+   "name": "r4: layer sliding B=4",
+   "old_us": 193.55,
+   "new_us": 198.63
+  },
+  {
+   "name": "r4: layer global ctx 131072 B=1",
+   "old_us": 276.06,
+   "new_us": 278.4
+  },
+  {
+   "name": "r4: pair attention -> gemm o, deep 16 MB vs 8",
+   "old_us": 19.87,
+   "new_us": 20.25
+  },
+  {
+   "name": "r4: pair attention -> gemm o, comb release 1 vs 2",
+   "old_us": 20.96,
+   "new_us": 19.95
+  },
+  {
+   "name": "r4: pair attention -> gemm o, ws off vs on",
+   "old_us": 20.28,
+   "new_us": 20.09
+  },
+  {
+   "name": "r4: qkvg_post -> attention -> gemm o, deep 16 MB vs 8",
+   "old_us": 24.04,
+   "new_us": 24.88
+  },
+  {
+   "name": "r4: qkvg_post -> attention -> gemm o, comb release 1 vs 2",
+   "old_us": 25.89,
+   "new_us": 24.08
+  },
+  {
+   "name": "r4: qkvg_post -> attention -> gemm o, ws off vs on",
+   "old_us": 24.54,
+   "new_us": 23.93
+  },
+  {
+   "name": "r4: layer sliding B=1, deep 16 MB vs 8",
+   "old_us": 195.04,
+   "new_us": 194.2
+  },
+  {
+   "name": "r4: layer sliding B=1, comb release 1 vs 2",
+   "old_us": 193.65,
+   "new_us": 195.04
+  },
+  {
+   "name": "r4: layer sliding B=1, ws off vs on",
+   "old_us": 192.41,
+   "new_us": 194.93
+  }
+ ],
+ "checks": [
+  {
+   "label": "r4: layer sliding x3: r4 graph == old eager",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r4: layer global 128k x3: r4 graph == old eager",
+   "ok": true,
+   "detail": "bit-exact"
+  }
+ ]
+}

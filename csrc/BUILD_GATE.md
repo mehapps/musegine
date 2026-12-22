@@ -17,14 +17,29 @@
 | ops_attn.cu | attn_prefill8_kernel<false> | 255 | 0 | 0 | 0 | 91136 | ok |
 | ops_attn.cu | attn_prefill8_kernel<true> | 248 | 0 | 0 | 0 | 82944 | ok |
 | ops_attn.cu | attn_prefill8pp_kernel<0> | 254 | 0 | 0 | 0 | 99328 | ok |
+| ops_attn.cu | attn_prefill8pp_kernel<1112> | 254 | 0 | 0 | 16 | 99328 | ok |
+| ops_attn.cu | attn_prefill8pp_kernel<1116> | 254 | 0 | 0 | 16 | 99328 | ok |
 | ops_attn.cu | attn_prefill8pp_kernel<1> | 254 | 0 | 0 | 0 | 99328 | ok |
+| ops_attn.cu | attn_prefill8pp_kernel<200> | 254 | 0 | 0 | 16 | 99328 | ok |
+| ops_attn.cu | attn_prefill8pp_kernel<204> | 254 | 0 | 0 | 16 | 99328 | ok |
 | ops_attn.cu | attn_prefill8pp_kernel<24> | 254 | 0 | 0 | 16 | 99328 | ok |
 | ops_attn.cu | attn_prefill8pp_kernel<28> | 254 | 0 | 0 | 16 | 99328 | ok |
+| ops_attn.cu | attn_prefill8pp_kernel<3160> | 254 | 0 | 0 | 16 | 99328 | ok |
+| ops_attn.cu | attn_prefill8pp_kernel<3164> | 254 | 0 | 0 | 16 | 99328 | ok |
+| ops_attn.cu | attn_prefill8pp_kernel<344> | 254 | 0 | 0 | 16 | 99328 | ok |
+| ops_attn.cu | attn_prefill8pp_kernel<348> | 254 | 0 | 0 | 16 | 99328 | ok |
 | ops_attn.cu | attn_prefill8pp_kernel<3> | 254 | 0 | 0 | 0 | 99328 | ok |
 | ops_attn.cu | attn_prefill8pp_kernel<40> | 254 | 0 | 0 | 16 | 99328 | ok |
+| ops_attn.cu | attn_prefill8pp_kernel<4184> | 209 | 0 | 0 | 16 | 99328 | ok |
 | ops_attn.cu | attn_prefill8pp_kernel<44> | 254 | 0 | 0 | 16 | 99328 | ok |
+| ops_attn.cu | attn_prefill8pp_kernel<456> | 254 | 0 | 0 | 16 | 99328 | ok |
+| ops_attn.cu | attn_prefill8pp_kernel<460> | 254 | 0 | 0 | 16 | 99328 | ok |
 | ops_attn.cu | attn_prefill8pp_kernel<4> | 254 | 0 | 0 | 0 | 99328 | ok |
+| ops_attn.cu | attn_prefill8pp_kernel<600> | 255 | 0 | 0 | 16 | 99328 | ok |
+| ops_attn.cu | attn_prefill8pp_kernel<604> | 254 | 0 | 0 | 16 | 99328 | ok |
+| ops_attn.cu | attn_prefill8pp_kernel<88> | 254 | 0 | 0 | 16 | 99328 | ok |
 | ops_attn.cu | attn_prefill8pp_kernel<8> | 254 | 0 | 0 | 16 | 99328 | ok |
+| ops_attn.cu | attn_prefill8pp_kernel<92> | 254 | 0 | 0 | 16 | 99328 | ok |
 | ops_attn.cu | attn_prefill8x_kernel<false> | 254 | 0 | 0 | 0 | 99328 | ok |
 | ops_attn.cu | attn_prefill8x_kernel<true> | 255 | 0 | 0 | 0 | 99328 | ok |
 | ops_attn.cu | attn_prefill_kernel<0, false, false, false> | 241 | 0 | 0 | 0 | 99328 | ok |
@@ -32,10 +47,13 @@
 | ops_attn.cu | attn_prefill_kernel<1, false, false, false> | 255 | 0 | 0 | 0 | 99328 | ok |
 | ops_attn.cu | attn_prefill_kernel<1, false, true, false> | 252 | 0 | 0 | 0 | 99328 | ok |
 | ops_attn.cu | attn_prefill_kernel<1, false, true, true> | 253 | 0 | 0 | 0 | 99328 | ok |
-| ops_attn.cu | kv8_fill_kernel<false, 0> | 37 | 0 | 0 | 0 | 0 | ok |
-| ops_attn.cu | kv8_fill_kernel<true, 0> | 38 | 0 | 0 | 0 | 0 | ok |
-| ops_attn.cu | kv8_fill_kernel<true, 1> | 38 | 0 | 0 | 0 | 0 | ok |
-| ops_attn.cu | kv8_fill_kernel<true, 2> | 42 | 0 | 0 | 0 | 0 | ok |
+| ops_attn.cu | kv8_fill_kernel<false, 0, false> | 37 | 0 | 0 | 0 | 0 | ok |
+| ops_attn.cu | kv8_fill_kernel<true, 0, false> | 38 | 0 | 0 | 0 | 0 | ok |
+| ops_attn.cu | kv8_fill_kernel<true, 0, true> | 40 | 0 | 0 | 8192 | 0 | ok |
+| ops_attn.cu | kv8_fill_kernel<true, 1, false> | 38 | 0 | 0 | 0 | 0 | ok |
+| ops_attn.cu | kv8_fill_kernel<true, 1, true> | 40 | 0 | 0 | 8192 | 0 | ok |
+| ops_attn.cu | kv8_fill_kernel<true, 2, false> | 42 | 0 | 0 | 0 | 0 | ok |
+| ops_attn.cu | kv8_ring_fill_kernel | 48 | 0 | 0 | 8192 | 0 | ok |
 | ops_drafter.cu | codebook_scores_kernel | 40 | 0 | 0 | 0 | 0 | ok |
 | ops_drafter.cu | cub::_V_300200_SM_1200::detail::EmptyKernel<void> | 4 | 0 | 0 | 0 | 0 | ok |
 | ops_drafter.cu | drafter_conv_kernel | 40 | 0 | 0 | 0 | 0 | ok |
@@ -43,6 +61,7 @@
 | ops_drafter.cu | head_norm_rope_kernel | 48 | 0 | 0 | 0 | 0 | ok |
 | ops_drafter.cu | swiglu_bf16_kernel | 40 | 0 | 0 | 0 | 0 | ok |
 | ops_drafter.cu | topk_rows_kernel | 44 | 0 | 0 | 1556 | 0 | ok |
+| ops_gemm.cu | act_quant8_kernel | 38 | 0 | 0 | 32 | 0 | ok |
 | ops_gemm.cu | repack_kernel<0> | 32 | 0 | 0 | 0 | 0 | ok |
 | ops_gemm.cu | repack_kernel<1> | 34 | 0 | 0 | 0 | 0 | ok |
 | ops_gemm.cu | repack_kernel<2> | 32 | 0 | 0 | 0 | 0 | ok |
@@ -79,6 +98,11 @@
 | ops_gemm.cu | w4a16_decode<1, 8, 4, 0, 8> | 235 | 0 | 0 | 0 | 0 | ok |
 | ops_gemm.cu | w4a16_decode<1, 8, 4, 2, 4> | 215 | 0 | 0 | 0 | 0 | ok |
 | ops_gemm.cu | w4a16_decode<1, 8, 4, 2, 8> | 235 | 0 | 0 | 0 | 0 | ok |
+| ops_gemm.cu | w4a16_decode_ws<1, 0> | 72 | 0 | 0 | 0 | 24576 | ok |
+| ops_gemm.cu | w4a16_decode_ws<1, 2> | 72 | 0 | 0 | 0 | 24576 | ok |
+| ops_gemm.cu | w4a16_decode_ws<2, 0> | 96 | 0 | 0 | 0 | 32768 | ok |
+| ops_gemm.cu | w4a16_decode_ws<2, 2> | 96 | 0 | 0 | 0 | 32768 | ok |
+| ops_gemm.cu | w4a16_prefill8<8, 4, 1> | 166 | 0 | 0 | 0 | 57344 | ok |
 | ops_gemm.cu | w4a16_prefill<1, 4, 0, 3> | 106 | 0 | 0 | 0 | 36864 | ok |
 | ops_gemm.cu | w4a16_prefill<1, 4, 2, 3> | 104 | 0 | 0 | 0 | 36864 | ok |
 | ops_gemm.cu | w4a16_prefill<1, 4, 3, 3> | 116 | 0 | 0 | 0 | 36864 | ok |
@@ -109,10 +133,16 @@
 | ops_gemm.cu | w4a4_decode<1, 8, 4, 0, 8> | 254 | 0 | 0 | 0 | 0 | ok |
 | ops_gemm.cu | w4a4_decode_cc<16, 1> | 69 | 0 | 0 | 512 | 0 | ok |
 | ops_gemm.cu | w4a4_decode_cc<4, 0> | 64 | 0 | 0 | 0 | 0 | ok |
-| ops_gemm.cu | w4a4_prefill2<4, 2, 4, 0, 4> | 204 | 0 | 0 | 0 | 64000 | ok |
-| ops_gemm.cu | w4a4_prefill2<4, 2, 4, 0, 6> | 211 | 0 | 0 | 0 | 96000 | ok |
-| ops_gemm.cu | w4a4_prefill2<4, 2, 4, 1, 4> | 205 | 0 | 0 | 0 | 64000 | ok |
-| ops_gemm.cu | w4a4_prefill2<4, 2, 4, 1, 6> | 213 | 0 | 0 | 0 | 96000 | ok |
+| ops_gemm.cu | w4a4_prefill2<4, 2, 4, 0, 2, 2> | 209 | 0 | 0 | 0 | 64000 | ok |
+| ops_gemm.cu | w4a4_prefill2<4, 2, 4, 0, 4, 1> | 204 | 0 | 0 | 0 | 64000 | ok |
+| ops_gemm.cu | w4a4_prefill2<4, 2, 4, 0, 6, 1> | 211 | 0 | 0 | 0 | 96000 | ok |
+| ops_gemm.cu | w4a4_prefill2<4, 2, 4, 1, 2, 2> | 211 | 0 | 0 | 0 | 64000 | ok |
+| ops_gemm.cu | w4a4_prefill2<4, 2, 4, 1, 4, 1> | 205 | 0 | 0 | 0 | 64000 | ok |
+| ops_gemm.cu | w4a4_prefill2<4, 2, 4, 1, 6, 1> | 213 | 0 | 0 | 0 | 96000 | ok |
+| ops_gemm.cu | w4a4_prefill2mb<4, 2, 4, 0, 4> | 208 | 0 | 0 | 0 | 66112 | ok |
+| ops_gemm.cu | w4a4_prefill2mb<4, 2, 4, 0, 5> | 206 | 0 | 0 | 0 | 82128 | ok |
+| ops_gemm.cu | w4a4_prefill2mb<4, 2, 4, 1, 4> | 210 | 0 | 0 | 0 | 66112 | ok |
+| ops_gemm.cu | w4a4_prefill2mb<4, 2, 4, 1, 5> | 208 | 0 | 0 | 0 | 82128 | ok |
 | ops_gemm.cu | w4a4_prefill<2, 8, 0, 3, 2> | 128 | 0 | 0 | 0 | 37632 | ok |
 | ops_gemm.cu | w4a4_prefill<2, 8, 0, 4, 1> | 132 | 0 | 0 | 0 | 50176 | ok |
 | ops_gemm.cu | w4a4_prefill<2, 8, 1, 3, 2> | 125 | 0 | 0 | 0 | 37632 | ok |

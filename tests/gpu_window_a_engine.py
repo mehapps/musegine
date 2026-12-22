@@ -452,7 +452,9 @@ def _long_prompts(c):
     return [(n, torch.as_tensor(i)) for n, i in out]
 
 
-LONG_FP8X = tuple(int(x) for x in os.environ.get('MG_KL8LONG_FP8X', '3,7,8').split(',') if x.strip())
+# prefill perf r3: an entry 'Np' scores MG_ATTN_FP8X=N with MG_PROJ_FP8=1 (e4m3 q|k|v|gate / o_proj prefill rows);
+# cold prefill r11: 'Ns' with MG_ATTN_SLIDE8=1 (fp8 sliding prefill attention), 'Nps' both
+LONG_FP8X = tuple(x.strip() for x in os.environ.get('MG_KL8LONG_FP8X', '3,7,8').split(',') if x.strip())
 
 
 def step_kl8long(c):
@@ -470,7 +472,7 @@ def step_kl8long(c):
         t0 = max(0, len(ids) - LONG_TAIL)
         keep = kl_gate.text_positions(ids)[t0:]
         t = time.perf_counter()
-        with _env(MG_ATTN_FP8=0):
+        with _env(MG_ATTN_FP8=0, MG_PROJ_FP8=0, MG_ATTN_SLIDE8=0):
             base = _all_logits(c, ids, keep_from=t0, chunk=ch)
 
         def score(le, ref=base):
@@ -478,12 +480,13 @@ def step_kl8long(c):
             return dict(mean_kl=k[keep].mean().item(), max_kl=k[keep].max().item(), top1=t1[keep].mean().item())
         band = []
         for sd in LONG_SEEDS:
-            with _env(MG_ATTN_FP8=0):
+            with _env(MG_ATTN_FP8=0, MG_PROJ_FP8=0, MG_ATTN_SLIDE8=0):
                 band.append(score(_all_logits(c, ids, keep_from=t0, nudge_seed=sd, chunk=ch)))
         r = dict(tokens=len(ids), scored=int(keep.sum()), noise_mean_kl=max(b['mean_kl'] for b in band),
                  noise_top1=min(b['top1'] for b in band), seeds=band)
         for x in LONG_FP8X:  # window r7b: every fp8 variant against the same band (mean_pct: seeds it beats)
-            with _env(MG_ATTN_FP8=1, MG_ATTN_FP8X=x):
+            with _env(MG_ATTN_FP8=1, MG_ATTN_FP8X=int(x.rstrip('ps')), MG_PROJ_FP8=int('p' in x),
+                      MG_ATTN_SLIDE8=int('s' in x)):
                 m = score(_all_logits(c, ids, keep_from=t0, chunk=ch))
             m['mean_pct'] = 100 * sum(b['mean_kl'] < m['mean_kl'] for b in band) / len(band)
             m['pass'] = (m['mean_kl'] <= kl_gate.MEAN_X * r['noise_mean_kl']
@@ -519,7 +522,7 @@ def step_copy(c):
     out = {}
     for mode in (_fp8_mode(), 0):
         e.pool._evict(len(e.pool.evict))  # (no prefix reuse across the two runs)
-        with _env(MG_ATTN_FP8=mode):
+        with _env(MG_ATTN_FP8=mode, **({} if mode else dict(MG_PROJ_FP8=0, MG_ATTN_SLIDE8=0))):  # (bf16 reference)
             t0 = time.perf_counter()
             r = drive(e, [request(e, ids, 1024 if c.gpu else 4, temperature=0.0)], chunk=e.chunk)[0]
             sync(c)

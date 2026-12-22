@@ -237,6 +237,36 @@ def gemm_w4a16(x, w, ws, ws2, rows=None):
     return out * f32(ws2)
 
 
+def act_quant8(x):
+    """prefill perf r3 (MG_PROJ_FP8, default off): x bf16 [T, K] -> (x8 e4m3 [T, K], gs fp32 [T]) with
+    gs = 448 / max(amax, 1e-12) per row (fp32 IEEE division), x8 = e4m3s(fp32(x) * gs). Bit-exact."""
+    xf = x.float()
+    gs = f32(448.0) / xf.abs().amax(-1).clamp(min=1e-12)
+    return e4m3s(xf * gs[:, None]), gs
+
+
+def w8_shift(ws):
+    """The e4m3 range shift of an NVFP4 weight for gemm_w4a16_x8: the smallest wsh in 0..3 with 6 * max scale *
+    2^-wsh <= 448 (any e4m3 scale <= 448: wsh 3 always fits)."""
+    smax = float(ws.float().max())
+    return next(w for w in range(4) if 6.0 * smax * 2.0 ** -w <= 448.0)
+
+
+def gemm_w4a16_x8(x8, gs, w, ws, ws2, wsh, rows=None):
+    """prefill perf r3 (MG_PROJ_FP8): #7 with e4m3 activations (act_quant8) and the weight rounded to e4m3:
+      W8 = e4m3s(W * 2^-wsh), W = e2m1 * e4m3 scale (exact; the kernel forms it exactly in f16, then one RTNE cvt)
+      out[t, n] = (Σ_k X8[t, k] W8[n, k]) * alpha[t],  alpha[t] = fp32(ws2 * 2^wsh) / gs[t]  (fp32 IEEE division)
+    fp32 accumulation, any order (e4m3 products are exact in fp32). New numerics vs gemm_w4a16 (CPU, real weights:
+    ~2.2-3.3% rel rms on q|k|v|gate), so decode (W4A16) != these prefill rows."""
+    a, b = rows or (0, w.shape[0])
+    xf = x8.float()
+    out = torch.empty(x8.shape[0], b - a)
+    for i in range(a, b, NCHUNK):
+        j = min(b, i + NCHUNK)
+        out[:, i - a:j - a] = mm(xf, e4m3s(nvfp4_dequant(w[i:j], ws[i:j]) * f32(2.0 ** -wsh)).float().T)
+    return out * (f32(float(ws2) * 2.0 ** wsh) / gs)[:, None]
+
+
 def qkvg_epilogue(acc, nh, nkv, hd, qk_scale, eps, cos=None, sin=None):
     """#2a q|k|v|gate epilogue. acc fp32 [T, (nh + 2 nkv) hd + nh hd] = the fused GEMM output (columns q | k | v | gate;
     an N-tile covers whole 128-wide heads). Per head (R256 over 128 = 32 lanes x 4):
@@ -467,8 +497,21 @@ def attn_fp8_mode():
 
 
 def attn_fp8_fast():
-    """MG_ATTN_FP8X=7 with MG_ATTN_FP8=1 (cold prefill r7): the GPU's eager global rows run attn_prefill_fp8 fast."""
-    return attn_fp8_mode() == 1 and os.environ.get('MG_ATTN_FP8X', '3').strip() == '7'
+    """MG_ATTN_FP8X 7 (cold prefill r7) and its exact twins 10 / 12 (r8) / 14 / 15 (r10), or 13 (r9, + fast_pv), with
+    MG_ATTN_FP8=1: the GPU's eager global rows run attn_prefill_fp8 fast."""
+    return attn_fp8_mode() == 1 and os.environ.get('MG_ATTN_FP8X', '3').strip() in ('7', '10', '12', '13', '14', '15')
+
+
+def attn_fp8_fast_pv():
+    """MG_ATTN_FP8X=13 with MG_ATTN_FP8=1 (cold prefill r9): attn_prefill_fp8 fast + fast_pv."""
+    return attn_fp8_mode() == 1 and os.environ.get('MG_ATTN_FP8X', '3').strip() == '13'
+
+
+def attn_slide8():
+    """MG_ATTN_SLIDE8=1 (cold prefill r11, default off): the GPU's eager sliding rows (direct mode with a kvs table)
+    run attn_prefill_fp8 fast with the window and G = 1 (attn_prefill8pp_kernel SL, ops_attn.cu run_slide8),
+    whatever MG_ATTN_FP8 / MG_ATTN_FP8X say. Needs the 8-warp prefill kernel (MG_ATTN_PREFILL_V2 != 0)."""
+    return os.environ.get('MG_ATTN_PREFILL_V2', '1') != '0' and os.environ.get('MG_ATTN_SLIDE8', '0').strip() == '1'
 
 
 def attn_fp8_i8():
@@ -494,6 +537,33 @@ def _qk_f16(Q, K):
     return acc.float()
 
 
+PVH_LIM = 64.0  # fast_pv (MG_ATTN_FP8X=13): a sub-chunk's P sum (256 p units) per row is brought to <= 64 x 2^u
+
+
+def _psum_tree(p):
+    """sum over the 64 keys of a sub-chunk in softmax8f's order: lane t pairs (nt, e = 0 / 1) of keys 8 nt + 2 t + e,
+    a tree over nt ((0 + 1) + (2 + 3)) + ((4 + 5) + (6 + 7)), then lanes (t, t ^ 1), then (t, t ^ 2). [R, 64] -> [R]."""
+    q = p.view(-1, 8, 4, 2)
+    a = q[..., 0] + q[..., 1]                                   # [R, nt, t]
+    s = ((a[:, 0] + a[:, 1]) + (a[:, 2] + a[:, 3])) + ((a[:, 4] + a[:, 5]) + (a[:, 6] + a[:, 7]))  # [R, t]
+    s = s + s[:, [1, 0, 3, 2]]
+    return (s + s[:, [2, 3, 0, 1]])[:, 0]  # (every lane holds the same sum)
+
+
+def pvh_shift(psum):
+    """fast_pv's per-row exponent u = max(0, ceil(log2(psum / 64))) (exact, from the fp32 bits as the kernel)."""
+    m, e = torch.frexp(psum / PVH_LIM)
+    return torch.where(psum > PVH_LIM, e - (m == 0.5).int(), torch.zeros_like(e))
+
+
+def _pv_f16(P, V):
+    """P [R, 64] @ V [64, d] with an f16 running sum from 0, rounded after each 32-key step (mma f16 accumulate)."""
+    acc = torch.zeros(P.shape[0], V.shape[1], dtype=torch.float16)
+    for j in range(0, P.shape[1], 32):
+        acc = (acc.float() + mm(P[:, j:j + 32], V[j:j + 32])).half()
+    return acc.float()
+
+
 def e4m3s(x):
     """fp32 x (any sign) -> e4m3, RTNE, saturating at +-448 (cvt.rn.satfinite)."""
     return x.clamp(-448.0, 448.0).to(F8)
@@ -510,7 +580,8 @@ def _psum_kernel_order(p):
     return (acc[:, 0] + acc[:, 1]) + (acc[:, 2] + acc[:, 3])
 
 
-def attn_prefill_fp8(q, qpos, k, v, kpos, gate=None, scale=None, G=8, qk8=True, fast=False, i8=False):
+def attn_prefill_fp8(q, qpos, k, v, kpos, gate=None, scale=None, G=8, qk8=True, fast=False, i8=False, fast_pv=False,
+                     window=None):
     """#8 global prefill attention, fp8 variant (MG_ATTN_FP8=1: qk8; =2: P V only). Arguments as `attention` (causal,
     no window); k / v are the NVFP4 page values (exact in bf16), kpos contiguous ascending.
       Q8 = e4m3s(q * 8), K8 = e4m3s(k * 32) (qk8; else q, k as bf16), V8 = e4m3s(v) (exact for |v| <= 448 except the
@@ -530,12 +601,21 @@ def attn_prefill_fp8(q, qpos, k, v, kpos, gate=None, scale=None, G=8, qk8=True, 
       out = o / l (l carries the 256). 2^ is MUFU ex2.approx in the kernel (~2 ulp; torch.exp2 here): tolerance.
     i8 (MG_ATTN_FP8X=8, cold prefill r7b): as fast, but per row (token, head) amax = max |q|, Qi = s8(q x fp32(127 /
       amax)), Ki = s8(k x fp32(127 / 12)), raw = Qi . Ki exact (s32), c2 = fp32(fp32(scale) x fp32(log2 e / KI8)) x
-      fp32(amax / 127) per row (amax 0: Q scale 1, c2 = cb)."""
+      fp32(amax / 127) per row (amax 0: Q scale 1, c2 = cb).
+    fast_pv (MG_ATTN_FP8X=13, cold prefill r9; with fast): P V of each sub-chunk at the f16-accumulate rate. psum = sum
+      P in softmax8f's tree order (_psum_tree, also l's), u = max(0, ceil(log2(psum / 64))) per row, P8 = e4m3s(P x
+      2^-u), part = P8 . V8 with an f16 running sum from 0 rounded per 32 keys (_pv_f16), o = o alpha + part x 2^u.
+      |part| <= 64 x 1.0625 x 448 = 30,464 < 65,504 for any V8 (the 1.0625: e4m3 rounding up), so no f16 overflow;
+      2^-u only moves P's e4m3 subnormal edge up by u (the sub-chunk holds keys with p >= 2^(u - 3) of the max then).
+    window (MG_ATTN_SLIDE8, cold prefill r11; sliding layers, G = 1, with fast): key t visible to row p iff 0 <= p - t
+      < window as well; k / v are the bf16 ring / scratch rows (RoPE'd k), rounded to e4m3 as above. The kernel folds
+      each split straight into the row state: the fold into a reset group state is the identity, so G = 1 here."""
     Tq, nh, d = q.shape
     nkv, g = k.shape[1], nh // k.shape[1]
     kp0, kp1 = int(kpos[0]), int(kpos[-1])
     assert kp1 - kp0 + 1 == len(kpos), 'attn_prefill_fp8: contiguous keys'
     sc = f32(d ** -0.5) if scale is None else f32(scale)
+    assert not fast_pv or (fast and not i8), 'attn_prefill_fp8: fast_pv is a fast variant'
     fast = fast or i8
     ex = torch.exp2 if fast else torch.exp
     if i8:
@@ -588,8 +668,12 @@ def attn_prefill_fp8(q, qpos, k, v, kpos, gate=None, scale=None, G=8, qk8=True, 
             Kc, Vc = torch.zeros(ATTN_SUB, d), torch.zeros(ATTN_SUB, d)
             Kc[ok], Vc[ok] = K[kc[ok] - kp0, h], V[kc[ok] - kp0, h]
             sel = (rp >= c).nonzero()[:, 0]  # rows that see a key here (others: state unchanged bit for bit)
+            if window:
+                sel = sel[rp[sel] - (c + ATTN_SUB - 1) < window]
             if len(sel) and fast:
                 vis = ok[None] & (kc[None] <= rp[sel, None])
+                if window:
+                    vis &= rp[sel, None] - kc[None] < window
                 c2s = c2h[sel] if i8 else c2.expand(len(sel))
                 raw = (Qh[sel].double() @ Kc.double().T).float() if i8 else _qk_f16(Qh[sel], Kc)
                 s = torch.where(vis, raw, ninf)
@@ -599,11 +683,20 @@ def attn_prefill_fp8(q, qpos, k, v, kpos, gate=None, scale=None, G=8, qk8=True, 
                 alpha = torch.where(m == mn, 1.0, torch.exp2(m - torch.where(live, mn, 0.0)))
                 nb = torch.where(live, 8.0 - mn, ninf)
                 p = torch.exp2(_fma32(s, c2s[:, None].expand_as(s), nb[:, None].expand_as(s)))
-                l = _fma32(l, alpha, p.sum(-1))  # noqa: E741
-                o = o * alpha[:, None] + mm(e4m3s(p).float(), Vc)
+                if fast_pv:
+                    ps = _psum_tree(p)
+                    u = pvh_shift(ps)
+                    l = _fma32(l, alpha, ps)  # noqa: E741
+                    part = _pv_f16(e4m3s(p * torch.ldexp(torch.ones_like(ps), -u)[:, None]).float(), Vc)
+                    o = o * alpha[:, None] + part * torch.ldexp(torch.ones_like(ps), u)[:, None]
+                else:
+                    l = _fma32(l, alpha, p.sum(-1))  # noqa: E741
+                    o = o * alpha[:, None] + mm(e4m3s(p).float(), Vc)
                 st['spl'][0][sel], st['spl'][1][sel], st['spl'][2][sel] = mn, l, o
             elif len(sel):
                 vis = ok[None] & (kc[None] <= rp[sel, None])
+                if window:
+                    vis &= rp[sel, None] - kc[None] < window
                 s = torch.where(vis, mm(Qh[sel], Kc.T) * sc, ninf)
                 m, l, o = (x[sel] for x in st['spl'])  # noqa: E741
                 mn = torch.maximum(m, s.amax(-1))

@@ -11,7 +11,11 @@ namespace {
 // cold prefill: fp8 prefill attention v2 (MG_ATTN_FP8X 3 = ping-pong warpgroups, attn_prefill8pp_kernel (cold
 // prefill r2, default); 4 = + interleaved turns, 5 = + o rescale skip (r3); 6 = bulk-copy loads (r7, same bits);
 // 7 = bulk loads + f16-accumulate QK^T + exp2 softmax (r7: its own numerics, kref.attn_prefill_fp8 fast); 8 = as 7
-// with QK^T in s8 -> s32 (r7b, kref.attn_prefill_fp8 i8); a fallback, like every variant's, is
+// with QK^T in s8 -> s32 (r7b, kref.attn_prefill_fp8 i8); 9 = 6 + V transposed + lean softmax (r8, == 3 bit for
+// bit), 10 = 7 + V transposed (r8, == 7 bit for bit), 11 / 12 = 9 / 10 with each split's fold deferred behind the
+// next softmax (r8, == 3 / == 7); 13 = 10 + f16-accumulate P V per sub-chunk (r9, kref fast_pv: own numerics);
+// 14 = 10 + the o rescale deferred into the next turn, 15 = 14 + the split fold there too (r10, == 7 bit for bit); a
+// fallback, like every variant's, is
 // attn_prefill8_kernel's numerics;
 // 2 = attn_prefill8x_kernel pipelined, 1 = two stages; 0 = attn_prefill8_kernel). The e4m3 K / V scratch (MG_KV8_MB,
 // default 64) comes from the caching allocator; keys go in pieces of P (a multiple of the 4,096-key group) per sequence, each piece = kv8_fill + one
@@ -20,7 +24,7 @@ namespace {
 // is capturing.
 bool run_prefill8x(AttnArgs p, int ncta, int heads_y) {
   const int v = env_int("MG_ATTN_FP8X", 3);
-  if (v < 1 || v > 8) return false;
+  if (v < 1 || v > 15) return false;
   cudaStreamCaptureStatus cap;
   C10_CUDA_CHECK(cudaStreamIsCapturing(c10::cuda::getCurrentCUDAStream(), &cap));
   if (cap != cudaStreamCaptureStatusNone) return false;
@@ -51,17 +55,47 @@ bool run_prefill8x(AttnArgs p, int ncta, int heads_y) {
   MG_ALLOW_SMEM(attn_prefill8pp_kernel<28>, Pf8xSmem::BYTES);
   MG_ALLOW_SMEM(attn_prefill8pp_kernel<40>, Pf8xSmem::BYTES);
   MG_ALLOW_SMEM(attn_prefill8pp_kernel<44>, Pf8xSmem::BYTES);
-  const bool prof = env_int("MG_ATTN_PROF", 0) != 0;  // (cold prefill r4: the clock()-instrumented ping-pong, v = 3 / 7)
+  MG_ALLOW_SMEM(attn_prefill8pp_kernel<200>, Pf8xSmem::BYTES);
+  MG_ALLOW_SMEM(attn_prefill8pp_kernel<204>, Pf8xSmem::BYTES);
+  MG_ALLOW_SMEM(attn_prefill8pp_kernel<88>, Pf8xSmem::BYTES);
+  MG_ALLOW_SMEM(attn_prefill8pp_kernel<92>, Pf8xSmem::BYTES);
+  MG_ALLOW_SMEM(attn_prefill8pp_kernel<456>, Pf8xSmem::BYTES);
+  MG_ALLOW_SMEM(attn_prefill8pp_kernel<460>, Pf8xSmem::BYTES);
+  MG_ALLOW_SMEM(attn_prefill8pp_kernel<344>, Pf8xSmem::BYTES);
+  MG_ALLOW_SMEM(attn_prefill8pp_kernel<348>, Pf8xSmem::BYTES);
+  MG_ALLOW_SMEM(attn_prefill8pp_kernel<600>, Pf8xSmem::BYTES);
+  MG_ALLOW_SMEM(attn_prefill8pp_kernel<604>, Pf8xSmem::BYTES);
+  MG_ALLOW_SMEM(attn_prefill8pp_kernel<1112>, Pf8xSmem::BYTES);
+  MG_ALLOW_SMEM(attn_prefill8pp_kernel<1116>, Pf8xSmem::BYTES);
+  MG_ALLOW_SMEM(attn_prefill8pp_kernel<3160>, Pf8xSmem::BYTES);
+  MG_ALLOW_SMEM(attn_prefill8pp_kernel<3164>, Pf8xSmem::BYTES);
+  const bool prof = env_int("MG_ATTN_PROF", 0) != 0;  // (cold prefill r4: the clock()-instrumented ping-pong, v = 3 / 7 to 15)
   for (int64_t k0 = 0; k0 < keys; k0 += P) {
     p.kv8_k0 = int(k0);
     const dim3 fg(unsigned((std::min(P, keys - k0) + ATT_KC - 1) / ATT_KC), p.kv8_n, p.nkv);
-    if (v == 8) launch(kv8_fill_kernel<true, 2>, fg, dim3(256), 0, p);
+    if (v == 10 || v >= 12) launch(kv8_fill_kernel<true, 1, true>, fg, dim3(256), 0, p);
+    else if (v == 9 || v == 11) launch(kv8_fill_kernel<true, 0, true>, fg, dim3(256), 0, p);
+    else if (v == 8) launch(kv8_fill_kernel<true, 2>, fg, dim3(256), 0, p);
     else if (v == 7) launch(kv8_fill_kernel<true, 1>, fg, dim3(256), 0, p);
     else if (v == 6) launch(kv8_fill_kernel<true, 0>, fg, dim3(256), 0, p);
     else launch(kv8_fill_kernel<false, 0>, fg, dim3(256), 0, p);
-    if (prof && v == 3) launch(attn_prefill8pp_kernel<4>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+    if (prof && v == 14) launch(attn_prefill8pp_kernel<1116>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+    else if (prof && v == 15) launch(attn_prefill8pp_kernel<3164>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+    else if (v == 14) launch(attn_prefill8pp_kernel<1112>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+    else if (v == 15) launch(attn_prefill8pp_kernel<3160>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+    else if (prof && v == 3) launch(attn_prefill8pp_kernel<4>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
     else if (prof && v == 7) launch(attn_prefill8pp_kernel<28>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
     else if (prof && v == 8) launch(attn_prefill8pp_kernel<44>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+    else if (prof && v == 13) launch(attn_prefill8pp_kernel<604>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+    else if (v == 13) launch(attn_prefill8pp_kernel<600>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+    else if (prof && v == 11) launch(attn_prefill8pp_kernel<460>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+    else if (prof && v == 12) launch(attn_prefill8pp_kernel<348>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+    else if (v == 12) launch(attn_prefill8pp_kernel<344>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+    else if (v == 11) launch(attn_prefill8pp_kernel<456>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+    else if (prof && v == 9) launch(attn_prefill8pp_kernel<204>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+    else if (prof && v == 10) launch(attn_prefill8pp_kernel<92>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+    else if (v == 10) launch(attn_prefill8pp_kernel<88>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+    else if (v == 9) launch(attn_prefill8pp_kernel<200>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
     else if (v == 8) launch(attn_prefill8pp_kernel<40>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
     else if (v == 7) launch(attn_prefill8pp_kernel<24>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
     else if (v == 6) launch(attn_prefill8pp_kernel<8>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
@@ -72,6 +106,41 @@ bool run_prefill8x(AttnArgs p, int ncta, int heads_y) {
     else launch(attn_prefill8x_kernel<false>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
   }
   return true;  // (scr goes back to the caching allocator on the current stream: the launches above are ordered first)
+}
+
+// cold prefill r11 (MG_ATTN_SLIDE8=1, default off: new numerics, kref.attn_prefill_fp8(fast, window, G = 1)): a
+// sliding layer's direct-mode rows on the fp8 ping-pong kernel (prod variant 10 + SL). Per sequence one piece of
+// whole 512-key splits from first_key(pos0, window) down to a split boundary to its last key (eager groups are
+// contiguous rows from 0 with contiguous positions, model.py _fill), filled from the ring / chunk scratch by
+// kv8_ring_fill_kernel. false (the bf16 PF kernel runs) when capturing, or the piece doesn't fit MG_KV8_MB.
+bool run_slide8(AttnArgs p, int ncta, int heads_y, int T) {
+  cudaStreamCaptureStatus cap;
+  C10_CUDA_CHECK(cudaStreamIsCapturing(c10::cuda::getCurrentCUDAStream(), &cap));
+  if (cap != cudaStreamCaptureStatusNone || p.window <= 0 || p.G != 1) return false;
+  int64_t P = 0;
+  for (int j = 0; j < p.kv8_n; ++j) {
+    const int64_t r1 = j + 1 < p.kv8_n ? p.kv8_row[j + 1] : T, rows = r1 - p.kv8_row[j];
+    TORCH_CHECK(rows >= 1 && p.kv8_keys[j] >= rows && (j > 0 || p.kv8_row[0] == 0),
+                "attention sliding fp8: kvs must list contiguous row groups from row 0");
+    const int64_t s0 = first_key(p.kv8_keys[j] - rows, p.window) / SPLIT * SPLIT;
+    p.kv8_s0[j] = int(s0);
+    P = std::max<int64_t>(P, (p.kv8_keys[j] - s0 + SPLIT - 1) / SPLIT * SPLIT);
+  }
+  const int64_t cap_b = int64_t(std::max(env_int("MG_KV8_MB", 64), 0)) << 20;
+  if (P * p.kv8_n * p.nkv * 256 > cap_b) return false;
+  at::Tensor scr;
+  try {  // (the cap, as run_prefill8x: one size for the caching allocator)
+    scr = at::empty({cap_b}, at::TensorOptions().dtype(at::kByte).device(at::kCUDA));
+  } catch (const c10::OutOfMemoryError&) {
+    return false;
+  }
+  p.kv8 = scr.data_ptr<uint8_t>();
+  p.kv8_P = int(P);
+  p.kv8_k0 = 0;
+  launch(kv8_ring_fill_kernel, dim3(unsigned(P / ATT_KC), p.kv8_n, p.nkv), dim3(256), 0, p);
+  MG_ALLOW_SMEM(attn_prefill8pp_kernel<4184>, Pf8xSmem::BYTES);
+  launch(attn_prefill8pp_kernel<4184>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+  return true;
 }
 
 template <int D, int QM, int KS, int HPG>
@@ -101,6 +170,7 @@ void run_attn(AttnArgs p, int ncta, int heads_y, int jz, const int32_t* row_cta,
       }
       // cold prefill r3: sliding layers stream K / V by cp.async (MG_ATTN_RING_PF, default 1; same outputs)
       if constexpr (KS == KS_RING) {
+        if (HPG == 16 && p.kv8_n > 0 && env_int("MG_ATTN_SLIDE8", 0) == 1 && run_slide8(p, ncta, heads_y, T)) return;
         if (p.G == 1 && env_int("MG_ATTN_RING_PF", 1) && env_int("MG_ATTN_PROF", 0)) {  // (cold prefill r4: instrumented)
           MG_ALLOW_SMEM((attn_prefill_kernel<KS, false, true, true>), PfSmem<128>::BYTES);
           launch(attn_prefill_kernel<KS, false, true, true>, dim3(ncta, heads_y), dim3(PF_WARPS * 32),
@@ -167,7 +237,12 @@ void run_attn(AttnArgs p, int ncta, int heads_y, int jz, const int32_t* row_cta,
                  PfSmem<128>::BYTES, p);
         }
       }
-      launch(attn_combine_kernel<D>, dim3(T, nh), dim3(D), 0, p, row_cta);
+      // decode r4: MG_PDL_EARLY_COMB (default 2) releases the o_proj GEMM before the combine's PDL wait, so its CTAs
+      // are resident during the attention (warp-specialized kernel: codes, the first stages' fragments and its L2
+      // prefetch before its own wait); 1 = MG_PDL_EARLY's after-the-wait release. Safe as perf round 2's early == 2.
+      AttnArgs pc = p;
+      if (p.early) pc.early = std::min(std::max(env_int("MG_PDL_EARLY_COMB", 1), 1), 2);
+      launch(attn_combine_kernel<D>, dim3(T, nh), dim3(D), 0, pc, row_cta);
       return;
     }
   }
@@ -224,9 +299,9 @@ void attention(const Tensor& q, const OptT& gate, const Tensor& out, const OptT&
   }
   if (kvs.has_value()) {  // cold prefill (fp8 v2): host table of the call's sequences (row begin, keys)
     TORCH_CHECK(kvs->device().is_cpu() && kvs->scalar_type() == at::kInt && kvs->dim() == 2 && kvs->size(1) == 2 &&
-                    kvs->size(0) >= 1 && kvs->size(0) <= 4 && kvs->is_contiguous() && kind == 0 &&
+                    kvs->size(0) >= 1 && kvs->size(0) <= 4 && kvs->is_contiguous() && (kind == 0 || kind == 1) &&
                     row_ws.has_value() && !part_o.has_value(),
-                "attention: kvs is a CPU int32 [1..4, 2] table of direct-mode global rows");
+                "attention: kvs is a CPU int32 [1..4, 2] table of direct-mode global / sliding rows");
     const int32_t* k = kvs->data_ptr<int32_t>();
     p.kv8_n = int(kvs->size(0));
     for (int j = 0; j < p.kv8_n; ++j) {

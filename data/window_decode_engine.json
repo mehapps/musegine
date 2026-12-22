@@ -1,0 +1,345 @@
+{
+ "load": {
+  "ok": true,
+  "seconds": 9.4,
+  "result": {
+   "seconds": 9.4,
+   "weights_s": 6.3,
+   "pool_tokens": 2097152,
+   "graphs": 12,
+   "failed": {},
+   "capture_s": 0.5,
+   "bytes": {
+    "weights": 15675865344,
+    "drafter": 1870902272,
+    "workspace": 532550720,
+    "tables": 366564
+   },
+   "drafter": "CudaDrafter",
+   "drafter_graphs": 4,
+   "extend_graphs": 12,
+   "free_gib": 3.7,
+   "allocated_gib": 26.74,
+   "reserve": {
+    "rings": 421724160,
+    "workspace": 532550720,
+    "logits": 103448576,
+    "graphs": 268435456,
+    "drafter": 413766400
+   }
+  },
+  "free_gib": 3.7,
+  "peak_gib": null
+ },
+ "kl": {
+  "ok": true,
+  "seconds": 10.9,
+  "result": {
+   "chat": {
+    "mean_kl": 0.08759012818336487,
+    "max_kl": 0.5977294445037842,
+    "top1": 0.8533333539962769,
+    "noise_mean_kl": 0.11741035431623459,
+    "noise_max_kl": 2.9487979412078857,
+    "noise_top1": 0.804444432258606,
+    "pass": true
+   },
+   "tools": {
+    "mean_kl": 0.17177167534828186,
+    "max_kl": 7.34541130065918,
+    "top1": 0.8653366565704346,
+    "noise_mean_kl": 0.1970883011817932,
+    "noise_max_kl": 7.984440803527832,
+    "noise_top1": 0.8241895437240601,
+    "pass": true
+   },
+   "json": {
+    "mean_kl": 0.13198375701904297,
+    "max_kl": 2.8359034061431885,
+    "top1": 0.8360655903816223,
+    "noise_mean_kl": 0.131933331489563,
+    "noise_max_kl": 3.3951988220214844,
+    "noise_top1": 0.811475396156311,
+    "pass": true
+   },
+   "image": {
+    "mean_kl": 0.1072579026222229,
+    "max_kl": 1.7016685009002686,
+    "top1": 0.8608247637748718,
+    "noise_mean_kl": 0.12341803312301636,
+    "noise_max_kl": 1.9911116361618042,
+    "noise_top1": 0.8195876479148865,
+    "pass": true
+   },
+   "video": {
+    "mean_kl": 0.1310751736164093,
+    "max_kl": 1.7016685009002686,
+    "top1": 0.851190447807312,
+    "noise_mean_kl": 0.1715206652879715,
+    "noise_max_kl": 5.982187271118164,
+    "noise_top1": 0.7916666865348816,
+    "pass": true
+   },
+   "license": {
+    "mean_kl": 0.29095348715782166,
+    "max_kl": 10.739825248718262,
+    "top1": 0.8471587300300598,
+    "noise_mean_kl": 0.3083273768424988,
+    "noise_max_kl": 15.627826690673828,
+    "noise_top1": 0.8301763534545898,
+    "pass": true
+   },
+   "reasoning": {
+    "mean_kl": 0.08309826999902725,
+    "max_kl": 2.1048762798309326,
+    "top1": 0.8630136847496033,
+    "noise_mean_kl": 0.09079360961914062,
+    "noise_max_kl": 1.9822684526443481,
+    "noise_top1": 0.8458904027938843,
+    "pass": true
+   }
+  },
+  "free_gib": 3.14,
+  "peak_gib": 0.39
+ },
+ "tokens": {
+  "ok": true,
+  "seconds": 0.2,
+  "result": [
+   {
+    "got": [
+     328,
+     19669,
+     200023,
+     10064,
+     2818,
+     17001,
+     1509,
+     10894
+    ],
+    "want": [
+     328,
+     19669,
+     200023,
+     10064,
+     2818,
+     17001,
+     1509,
+     10894
+    ],
+    "first_diff": null,
+    "gap": null,
+    "ok": true
+   },
+   {
+    "got": [
+     328,
+     19669,
+     200023,
+     3668,
+     373,
+     220,
+     1087,
+     492
+    ],
+    "want": [
+     328,
+     19669,
+     200023,
+     3668,
+     373,
+     220,
+     1087,
+     492
+    ],
+    "first_diff": null,
+    "gap": null,
+    "ok": true
+   }
+  ],
+  "free_gib": 3.14,
+  "peak_gib": 0.0
+ },
+ "batched": {
+  "ok": true,
+  "seconds": 2.1,
+  "result": {
+   "alone_eq_batched": [
+    true,
+    true,
+    true,
+    true
+   ],
+   "spec_eq_plain": true,
+   "replays": 46,
+   "host_sampled": 0
+  },
+  "free_gib": 3.14,
+  "peak_gib": 0.0
+ },
+ "drafter": {
+  "ok": true,
+  "seconds": 3.5,
+  "result": {
+   "draft_tokens_equal": 1.0,
+   "rounds": [
+    {
+     "m": 136,
+     "temp": 0.0,
+     "equal": 15,
+     "first_diff": null,
+     "cpu_conf": null,
+     "ok": true
+    },
+    {
+     "m": 136,
+     "temp": 1.0,
+     "equal": 15,
+     "first_diff": null,
+     "cpu_conf": null,
+     "ok": true
+    },
+    {
+     "m": 142,
+     "temp": 0.0,
+     "equal": 15,
+     "first_diff": null,
+     "cpu_conf": null,
+     "ok": true
+    },
+    {
+     "m": 142,
+     "temp": 1.0,
+     "equal": 15,
+     "first_diff": null,
+     "cpu_conf": null,
+     "ok": true
+    },
+    {
+     "m": 148,
+     "temp": 0.0,
+     "equal": 15,
+     "first_diff": null,
+     "cpu_conf": null,
+     "ok": true
+    },
+    {
+     "m": 148,
+     "temp": 1.0,
+     "equal": 15,
+     "first_diff": null,
+     "cpu_conf": null,
+     "ok": true
+    },
+    {
+     "m": 139,
+     "temp": 0.0,
+     "equal": 15,
+     "first_diff": null,
+     "cpu_conf": null,
+     "ok": true
+    },
+    {
+     "m": 139,
+     "temp": 1.0,
+     "equal": 15,
+     "first_diff": null,
+     "cpu_conf": null,
+     "ok": true
+    },
+    {
+     "m": 145,
+     "temp": 0.0,
+     "equal": 15,
+     "first_diff": null,
+     "cpu_conf": null,
+     "ok": true
+    },
+    {
+     "m": 145,
+     "temp": 1.0,
+     "equal": 15,
+     "first_diff": null,
+     "cpu_conf": null,
+     "ok": true
+    },
+    {
+     "m": 151,
+     "temp": 0.0,
+     "equal": 15,
+     "first_diff": null,
+     "cpu_conf": null,
+     "ok": true
+    },
+    {
+     "m": 151,
+     "temp": 1.0,
+     "equal": 15,
+     "first_diff": null,
+     "cpu_conf": null,
+     "ok": true
+    }
+   ],
+   "spec_tok_s": 413.0,
+   "plain_tok_s": 91.1,
+   "spec_eq_plain": true,
+   "drafter_replays": 44,
+   "drafter_eager": 0
+  },
+  "free_gib": 3.14,
+  "peak_gib": 0.0
+ },
+ "decode": {
+  "ok": true,
+  "seconds": 4.0,
+  "result": {
+   "short B=1": {
+    "ms": 10.969,
+    "tok_s": 91.2,
+    "graph": true
+   },
+   "short B=2": {
+    "ms": 11.097,
+    "tok_s": 180.2,
+    "graph": true
+   },
+   "short B=4": {
+    "ms": 11.248,
+    "tok_s": 355.6,
+    "graph": true
+   },
+   "128k B=1": {
+    "ms": 12.122,
+    "tok_s": 82.5,
+    "graph": true
+   },
+   "128k B=2": {
+    "ms": 12.25,
+    "tok_s": 163.3,
+    "graph": true
+   },
+   "128k B=4": {
+    "ms": 12.989,
+    "tok_s": 308.0,
+    "graph": true
+   },
+   "1M B=1": {
+    "ms": 15.552,
+    "tok_s": 64.3,
+    "graph": true
+   },
+   "1M B=2": {
+    "ms": 18.188,
+    "tok_s": 110.0,
+    "graph": true
+   },
+   "1M B=4": {
+    "ms": 23.44,
+    "tok_s": 170.7,
+    "graph": true
+   }
+  },
+  "free_gib": 3.14,
+  "peak_gib": 0.0
+ }
+}

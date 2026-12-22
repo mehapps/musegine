@@ -248,3 +248,19 @@ def test_injected_rows(ck):
     lc = run(off, [c])[c]
     assert torch.equal(seen[1], lc[0]) and r.out[1] == c.out[0]
     eng.finish(r)
+
+
+def test_tree_size_by_batch():
+    """decode r4: 31 nodes only for a lone request while the 32-row verify costs <= TREE31_GAIN x the 16-row round
+    (verify_cost.json), 15 when batched or past that context; a cap below 31 (MG_TREE=15 / 0) is kept."""
+    import spec
+
+    def rnd(n, ctx):
+        return spec.verify_cost(n, ctx) + spec.DRAFT + spec.ROUND_REST
+
+    for ctx in (0, 512, 4096, 32768, 131072, 1 << 20):
+        want = 31 if rnd(31, ctx) / rnd(15, ctx) <= spec.TREE31_GAIN else 15
+        assert spec.tree_size(1, ctx, 31) == want
+        for B in (2, 3, 4, 8):
+            assert spec.tree_size(B, ctx, 31) == 15
+        assert spec.tree_size(1, ctx, 15) == 15 and spec.tree_size(2, ctx, 0) == 0

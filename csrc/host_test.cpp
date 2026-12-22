@@ -340,6 +340,47 @@ static void test_f8_attn() {
   for (int d = 0; d < 16; ++d) CHECK(seen[d] == 1, "f8_o_col covers %d %d times", d, seen[d]);
 }
 
+// cold prefill r8: V transposed (f8_vt_off, written by kv8_fill_kernel VT) read by non-trans ldmatrix at f8_vt_row
+// gives, for every k-step, 16-d chunk and lane, exactly the B registers of ldmatrix.trans at f8_v_key + f8_vfrag on
+// the swz8 rows (so pv8t's MMAs see pv8's operands: same bits); f8_vt_off is a bijection onto the 8 KB sub-chunk;
+// each 8-lane phase of the ldmatrix hits 8 distinct 16-byte bank groups.
+static void test_f8_vt() {
+  std::vector<uint8_t> sv(64 * 128), vt(64 * 128, 0);
+  std::vector<int> hit(64 * 128, 0);
+  for (int key = 0; key < 64; ++key)
+    for (int d = 0; d < 128; ++d) {
+      const uint8_t b = rnd8();
+      sv[swz8(key, d / 16) + d % 16] = b;
+      const int o = f8_vt_off(key, d);
+      CHECK(o >= 0 && o < 64 * 128, "f8_vt_off range %d %d", key, d);
+      if (o >= 0 && o < 64 * 128) vt[o] = b, hit[o]++;
+    }
+  for (int o = 0; o < 64 * 128; ++o) CHECK(hit[o] == 1, "f8_vt_off byte %d written %d times", o, hit[o]);
+  for (int kk2 = 0; kk2 < 2; ++kk2)
+    for (int c = 0; c < 8; ++c) {
+      int off[32], offt[32];
+      for (int L = 0; L < 32; ++L) off[L] = swz8(f8_v_key(kk2, L), c), offt[L] = f8_vt_row(kk2, c, L);
+      uint32_t r[32][4], rt[32][4];
+      ldmatrix_emu(sv.data(), off, true, r);
+      ldmatrix_emu(vt.data(), offt, false, rt);
+      for (int L = 0; L < 32; ++L) {
+        uint32_t e0, o0, e1, o1;
+        f8_vfrag(r[L][0], r[L][1], e0, o0);
+        f8_vfrag(r[L][2], r[L][3], e1, o1);
+        CHECK(rt[L][0] == e0 && rt[L][1] == e1 && rt[L][2] == o0 && rt[L][3] == o1, "f8 vt frag kk2 %d c %d lane %d",
+              kk2, c, L);
+      }
+      for (int m = 0; m < 4; ++m) {
+        int seen[8] = {};
+        for (int i = 0; i < 8; ++i) {
+          CHECK(offt[8 * m + i] % 16 == 0, "f8_vt_row alignment");
+          seen[(offt[8 * m + i] / 16) % 8]++;
+        }
+        for (int g = 0; g < 8; ++g) CHECK(seen[g] == 1, "f8_vt_row bank group %d kk2 %d c %d m %d", g, kk2, c, m);
+      }
+    }
+}
+
 static void test_slots() {
   int32_t tbl[4] = {7, 2, 9, 0};
   CHECK(page_slot(tbl, 0) == 7 * 256, "page_slot 0");
@@ -384,6 +425,35 @@ static void write_v(const char* path, const std::vector<T>& v) {
   std::fclose(f);
 }
 
+// the fp8 smem state's layout, writer vs readers (cold prefill r11: window s8 read the sliding fp8 row state, which
+// is fold_into_smem<D, true>'s swizzled smem state, with out_row's plain indices: rel rms ~1). The writer (o.x / .y /
+// .z / .w = o[2k][2h], o[2k + 1][2h], o[2k][2h + 1], o[2k + 1][2h + 1] at f8_st_col(r, 16 k + 4 t) + 0..3) puts the
+// accumulator of f8_o_col column c at the position each reader looks up for column c: out_row<D, F8, true> (lane t,
+// columns 2 t + 8 j + e) and fold_smem_smem<D, true> (the same); and the layout really is swizzled for odd rows, so a
+// plain-index reader (the r11 bug) fails this check.
+static void test_f8_state_layout() {
+  const int D = 128;
+  for (int r = 0; r < 16; ++r) {
+    int at[D];  // position -> f8_o_col column written there
+    for (int i = 0; i < D; ++i) at[i] = -1;
+    for (int t = 0; t < 4; ++t)
+      for (int k = 0; k < D / 16; ++k) {
+        const int base = f8_st_col(r, 16 * k + 4 * t);
+        const int src[4][2] = {{2 * k, 0}, {2 * k + 1, 0}, {2 * k, 1}, {2 * k + 1, 1}};  // (nd, e)
+        for (int q = 0; q < 4; ++q) at[base + q] = f8_o_col(src[q][0], t, src[q][1]);
+      }
+    int swz = 0;
+    for (int t = 0; t < 4; ++t)
+      for (int j = 0; j < D / 8; ++j)
+        for (int e = 0; e < 2; ++e) {
+          const int c = 2 * t + 8 * j + e;
+          CHECK(at[f8_st_col(r, c)] == c, "f8 state row %d col %d: reader finds col %d", r, c, at[f8_st_col(r, c)]);
+          swz += at[c] != c;
+        }
+    CHECK((swz != 0) == (r & 1), "f8 state row %d: swizzled %d (odd rows only)", r, swz);
+  }
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) return 2;
   std::string mode = argv[1];
@@ -393,6 +463,8 @@ int main(int argc, char** argv) {
     test_w4a16();
     test_lut();
     for (int i = 0; i < 4; ++i) test_f8_attn();
+    for (int i = 0; i < 4; ++i) test_f8_vt();
+    test_f8_state_layout();
     test_slots();
     std::printf(fails ? "%d failures\n" : "ok\n", fails);
     return fails ? 1 : 0;

@@ -63,6 +63,7 @@ struct AttnArgs {
   uint8_t* kv8;
   int kv8_P, kv8_k0, kv8_n;
   int kv8_row[4], kv8_keys[4];
+  int kv8_s0[4];  // cold prefill r11 (MG_ATTN_SLIDE8): sequence j's scratch rows are keys [kv8_s0[j], + P); global 0
 };
 
 constexpr int ATT_WARPS = 4, ATT_KC = 64;  // warps per CTA, keys per sub-chunk
@@ -246,15 +247,16 @@ struct Prof {
 // one output row (lane t's columns d = 2t + 8j, + 1) from a folded state row: o / l (/ 256 when F8: o carries P's
 // scale), gated, bf16. cold prefill r5: every state value and gate is loaded before the first store (a store to
 // p.out could alias the next load, so load -> store per element serialized 32 L2 round trips). Same arithmetic.
-template <int D, bool F8>
-__device__ __forceinline__ void out_row(const AttnArgs& p, const float* orow, float l, int64_t o0) {
+// SW (cold prefill r11): orow is row r of an fp8 smem state (fold_into_smem<D, true>'s swizzled columns, f8_st_col)
+template <int D, bool F8, bool SW = false>
+__device__ __forceinline__ void out_row(const AttnArgs& p, const float* orow, float l, int64_t o0, int r = 0) {
   const int t = threadIdx.x & 3;
   float v[D / 8][2], gt[D / 8][2];
 #pragma unroll
   for (int j = 0; j < D / 8; ++j)
 #pragma unroll
     for (int e = 0; e < 2; ++e) {
-      v[j][e] = orow[2 * t + 8 * j + e];
+      v[j][e] = orow[SW ? f8_st_col(r, 2 * t + 8 * j + e) : 2 * t + 8 * j + e];
       gt[j][e] = p.gate != nullptr ? __bfloat162float(p.gate[o0 + 2 * t + 8 * j + e]) : 0.f;
     }
 #pragma unroll
@@ -332,7 +334,7 @@ __device__ __forceinline__ void fold_into_smem(float* st, const WarpState<D>& s)
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
           const int r = g + 8 * h;
-          x[j][h] = reinterpret_cast<float4*>(so + r * D + ((16 * (k0 + j) + 4 * t) ^ (16 * (r & 1))));
+          x[j][h] = reinterpret_cast<float4*>(so + r * D + f8_st_col(r, 16 * (k0 + j) + 4 * t));
           v[j][h] = *x[j][h];
         }
 #pragma unroll
@@ -419,7 +421,7 @@ __device__ __forceinline__ void fold_smem_smem(float* dst, float* src) {
     for (int h = 0; h < 2; ++h)
 #pragma unroll
       for (int e = 0; e < 2; ++e)
-        s.o[nd][2 * h + e] = src[(g + 8 * h) * D + ((8 * nd + 2 * t + e) ^ (SW ? 16 * (g & 1) : 0))];
+        s.o[nd][2 * h + e] = src[(g + 8 * h) * D + (SW ? f8_st_col(g + 8 * h, 8 * nd + 2 * t + e) : 8 * nd + 2 * t + e)];
   fold_into_smem<D, false, L2>(dst, s);
 }
 
@@ -1425,10 +1427,20 @@ __device__ __forceinline__ void qk8(float (&sc)[8][4], const uint32_t (&qa)[4][4
 // the rest of attend_chunk8 on the raw scores sc: scale, mask, online softmax, P = e4m3(p * 256) into pa (the A
 // operand of P V's 2 k32 steps, f8_pv_key order), o rescaled; pv8 then runs P V in e4m3
 // SKIP (cold prefill r3): no o rescale when every live row's alpha is 1 (max unchanged: o x 1 == o, exact)
-template <bool FULL, bool SKIP = false>
+// LEAN (cold prefill r8, MG_ATTN_FP8X=9): on a fully visible sub-chunk every score is finite (|raw| <= 128 x 448^2 in
+// fp32), so mnew is finite and every row live: the live selects are identities and go (~100 FSEL a sub-chunk), and
+// s.m - mnew is already -inf for a row with nothing yet. Same values for finite Q / K (NaN inputs: NaN rows either way).
+// FRESH (cold prefill r8, DEFER): the sub-chunk opens a split, so the state is the reset one (o +0, m -inf, l 0): run
+// on m -inf / l 0, leave s untouched (its o / m / l still await the previous split's fold) and return m / l in fml
+// (m 0, 1, l 2, 3); the o rescale of a reset state is +0 x alpha = +0, so the caller's reset o matches it.
+template <bool FULL, bool SKIP = false, bool LEAN = false, bool FRESH = false>
 __device__ __forceinline__ void softmax8(WarpState<128>& s, float (&sc)[8][4], uint32_t (&pa)[2][4],
-                                         const bool (&vis)[8][2][2], float scale) {
+                                         const bool (&vis)[8][2][2], float scale, float* fml = nullptr) {
   constexpr int D = 128;
+  constexpr bool LF = LEAN && FULL;
+  float fm0[2] = {-INFINITY, -INFINITY}, fl0[2] = {0.f, 0.f};
+  float* sm = FRESH ? fm0 : s.m;
+  float* sl = FRESH ? fl0 : s.l;
   float cmax[2] = {-INFINITY, -INFINITY};
 #pragma unroll
   for (int nt = 0; nt < 8; ++nt)
@@ -1444,12 +1456,12 @@ __device__ __forceinline__ void softmax8(WarpState<128>& s, float (&sc)[8][4], u
   for (int h = 0; h < 2; ++h) {
     cmax[h] = fmaxf(cmax[h], __shfl_xor_sync(0xffffffffu, cmax[h], 1));
     cmax[h] = fmaxf(cmax[h], __shfl_xor_sync(0xffffffffu, cmax[h], 2));
-    mnew[h] = fmaxf(s.m[h], cmax[h]);
-    live[h] = mnew[h] != -INFINITY;
+    mnew[h] = fmaxf(sm[h], cmax[h]);
+    live[h] = LF || mnew[h] != -INFINITY;
     // branch-free: expf(-inf) == +0 exactly (the select keeps -inf - -inf = NaN out), so these equal the guarded
     // forms "s.m == -inf ? 0 : expf(s.m - mnew)" / "live && sc != -inf ? expf(sc - mnew) : 0" bit for bit, but
     // ptxas no longer wraps every expf in its own branch (cold prefill r2: 34 serialized expf chains a sub-chunk)
-    alpha[h] = expf(s.m[h] == -INFINITY ? -INFINITY : s.m[h] - mnew[h]);
+    alpha[h] = expf(LF ? sm[h] - mnew[h] : sm[h] == -INFINITY ? -INFINITY : sm[h] - mnew[h]);
   }
   float psum[2] = {0.f, 0.f};
 #pragma unroll
@@ -1472,9 +1484,13 @@ __device__ __forceinline__ void softmax8(WarpState<128>& s, float (&sc)[8][4], u
     psum[h] = __fadd_rn(psum[h], __shfl_xor_sync(0xffffffffu, psum[h], 1));
     psum[h] = __fadd_rn(psum[h], __shfl_xor_sync(0xffffffffu, psum[h], 2));
     if (live[h]) {
-      s.l[h] = __fadd_rn(__fmul_rn(s.l[h], alpha[h]), psum[h]);
-      s.m[h] = mnew[h];
+      sl[h] = __fadd_rn(__fmul_rn(sl[h], alpha[h]), psum[h]);
+      sm[h] = mnew[h];
     }
+  }
+  if constexpr (FRESH) {
+    fml[0] = sm[0], fml[1] = sm[1], fml[2] = sl[0], fml[3] = sl[1];
+    return;
   }
   if (SKIP && __all_sync(0xffffffffu, (!live[0] || alpha[0] == 1.f) && (!live[1] || alpha[1] == 1.f))) return;
 #pragma unroll
@@ -1482,6 +1498,52 @@ __device__ __forceinline__ void softmax8(WarpState<128>& s, float (&sc)[8][4], u
 #pragma unroll
     for (int i = 0; i < 4; ++i)
       if (live[i >> 1]) s.o[nd][i] = __fmul_rn(s.o[nd][i], alpha[i >> 1]);
+}
+
+// cold prefill r8 (FP8X 9 / 10): P V on a V sub-chunk stored transposed (kv8_fill_kernel VT, index.h f8_vt_off): one
+// non-trans ldmatrix gives the registers pv8 builds with ldmatrix.trans + 4 byte permutes (host_test test_f8_vt), the
+// same MMAs on the same accumulators in the same order: same bits, 64 fewer PRMT a turn
+__device__ __forceinline__ void pv8t(WarpState<128>& s, const uint32_t (&pa)[2][4], const uint8_t* sv) {
+  const int lane = threadIdx.x & 31;
+#pragma unroll
+  for (int kk2 = 0; kk2 < 2; ++kk2)
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+      uint32_t r[4];
+      ldmatrix_x4(r, sv + f8_vt_row(kk2, c, lane));
+      mma_e4m3(s.o[2 * c], pa[kk2][0], pa[kk2][1], pa[kk2][2], pa[kk2][3], r[0], r[1]);
+      mma_e4m3(s.o[2 * c + 1], pa[kk2][0], pa[kk2][1], pa[kk2][2], pa[kk2][3], r[2], r[3]);
+    }
+}
+
+// cold prefill r9 (FP8X=13, kref fast_pv): pv8t's MMAs with f16 accumulators from 0 (GeForce's full rate: the fp32
+// accumulate P V ran at half), one sub-chunk's partial; add_part folds it into the fp32 o x 2^u (softmax8f PVH's u
+// keeps |part| <= 30,464 for any V8)
+__device__ __forceinline__ void pv8th(uint32_t (&part)[16][2], const uint32_t (&pa)[2][4], const uint8_t* sv) {
+  const int lane = threadIdx.x & 31;
+#pragma unroll
+  for (int nd = 0; nd < 16; ++nd) part[nd][0] = part[nd][1] = 0u;
+#pragma unroll
+  for (int kk2 = 0; kk2 < 2; ++kk2)
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+      uint32_t r[4];
+      ldmatrix_x4(r, sv + f8_vt_row(kk2, c, lane));
+      mma_e4m3_f16(part[2 * c], pa[kk2][0], pa[kk2][1], pa[kk2][2], pa[kk2][3], r[0], r[1]);
+      mma_e4m3_f16(part[2 * c + 1], pa[kk2][0], pa[kk2][1], pa[kk2][2], pa[kk2][3], r[2], r[3]);
+    }
+}
+// o += f32(part) x back (f16 C layout: reg h = row g + 8 h, cols 2t, 2t + 1, as o[nd][2 h], [2 h + 1]); the product
+// is exact (a power of two), so the fma is the one rounding of the add
+__device__ __forceinline__ void add_part(WarpState<128>& s, const uint32_t (&part)[16][2], const float (&back)[2]) {
+#pragma unroll
+  for (int nd = 0; nd < 16; ++nd)
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&part[nd][h]));
+      s.o[nd][2 * h] = fmaf(f.x, back[h], s.o[nd][2 * h]);
+      s.o[nd][2 * h + 1] = fmaf(f.y, back[h], s.o[nd][2 * h + 1]);
+    }
 }
 
 __device__ __forceinline__ void pv8(WarpState<128>& s, const uint32_t (&pa)[2][4], const uint8_t* sv) {
@@ -1558,17 +1620,48 @@ __device__ __forceinline__ void qk8h(uint32_t (&sc)[8][2], const uint32_t (&qa)[
 // output is o / l), psum by a tree. 231 SASS instructions a sub-chunk (+64 FMUL when a max moved) vs softmax8's 663.
 // (cold prefill r7b: the raw scores come in as fp32 sc, from f16 (FP8X=7) or s32 (FP8X=8, exact), with a c2 per row
 // half: FP8X=8 folds each row's Q scale into it)
-template <bool FULL>
+// (FRESH: as softmax8's, cold prefill r8 DEFER)
+// PVH (cold prefill r9, FP8X=13, kref fast_pv): first the previous sub-chunk's f16 P V partial goes into o (addp;
+// part / back from the turn and the last softmax), then psum (the same tree) sets u = max(0, ceil(log2(psum / 64)))
+// per row, P = e4m3(ps x 2^-u) (the multiply skipped when the whole warp has u = 0) and back = 2^u for the next add.
+// DR (cold prefill r10, FP8X 14 / 15): the o rescale is not done here but handed back (dra = alpha per row half,
+// *need = some alpha != 1 in the warp) for the next turn to apply right before P V of this sub-chunk; when sh is
+// given (FULL only) each row half's max is taken on the raw f16 pairs (HMNMX2 tree, then one fmaxf with -inf):
+// f32(max_f16) == max of the f32 conversions (exact, monotonic), and NaN is skipped as fmaxf skips it.
+template <bool FULL, bool FRESH = false, bool PVH = false, bool DR = false>
 __device__ __forceinline__ void softmax8f(WarpState<128>& s, float (&sc)[8][4], uint32_t (&pa)[2][4],
-                                          const bool (&vis)[8][2][2], const float (&c2v)[2]) {
+                                          const bool (&vis)[8][2][2], const float (&c2v)[2], float* fml = nullptr,
+                                          const uint32_t (*part)[2] = nullptr, float* back = nullptr,
+                                          bool addp = false, float* dra = nullptr, bool* need = nullptr,
+                                          const uint32_t (*sh)[2] = nullptr) {
+  static_assert(!(PVH && FRESH), "PVH: no DEFER");
+  static_assert(!(PVH && DR), "DR: f32 P V only");
   constexpr int D = 128;
+  float fm0[2] = {-INFINITY, -INFINITY}, fl0[2] = {0.f, 0.f};
+  float* sm = FRESH ? fm0 : s.m;
+  float* sl = FRESH ? fl0 : s.l;
   float cmax[2] = {-INFINITY, -INFINITY};
+  if (FULL && sh) {
 #pragma unroll
-  for (int nt = 0; nt < 8; ++nt) {
+    for (int h = 0; h < 2; ++h) {
+      __half2 x[8];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      if (!FULL && !vis[nt][i & 1][i >> 1]) sc[nt][i] = -INFINITY;
-      cmax[i >> 1] = fmaxf(cmax[i >> 1], sc[nt][i]);
+      for (int nt = 0; nt < 8; ++nt) x[nt] = *reinterpret_cast<const __half2*>(&sh[nt][h]);
+#pragma unroll
+      for (int w = 4; w > 0; w >>= 1)
+#pragma unroll
+        for (int nt = 0; nt < w; ++nt) x[nt] = __hmax2(x[nt], x[nt + w]);
+      const float2 f = __half22float2(x[0]);
+      cmax[h] = fmaxf(-INFINITY, fmaxf(f.x, f.y));
+    }
+  } else {
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        if (!FULL && !vis[nt][i & 1][i >> 1]) sc[nt][i] = -INFINITY;
+        cmax[i >> 1] = fmaxf(cmax[i >> 1], sc[nt][i]);
+      }
     }
   }
   float alpha[2], nb[2];
@@ -1576,18 +1669,51 @@ __device__ __forceinline__ void softmax8f(WarpState<128>& s, float (&sc)[8][4], 
   for (int h = 0; h < 2; ++h) {
     cmax[h] = fmaxf(cmax[h], __shfl_xor_sync(0xffffffffu, cmax[h], 1));
     cmax[h] = fmaxf(cmax[h], __shfl_xor_sync(0xffffffffu, cmax[h], 2));
-    const float mnew = fmaxf(s.m[h], cmax[h] * c2v[h]);  // (c2 > 0: max(raw) c2 == max(raw c2))
+    const float mnew = fmaxf(sm[h], cmax[h] * c2v[h]);  // (c2 > 0: max(raw) c2 == max(raw c2))
     const bool live = mnew != -INFINITY;
-    alpha[h] = s.m[h] == mnew ? 1.f : ex2a(s.m[h] - mnew);  // (max held or no row yet: exactly 1, so a sub-chunk
+    alpha[h] = sm[h] == mnew ? 1.f : ex2a(sm[h] - mnew);  // (max held or no row yet: exactly 1, so a sub-chunk
                                                             // a row can't see is a no-op; m_old = -inf: 2^-inf = 0)
     nb[h] = live ? 8.f - mnew : -INFINITY;        // (-inf: every p of a dead row is 2^-inf = 0)
-    s.m[h] = mnew;
+    sm[h] = mnew;
   }
   float ps[8][4];
 #pragma unroll
   for (int nt = 0; nt < 8; ++nt)
 #pragma unroll
     for (int i = 0; i < 4; ++i) ps[nt][i] = ex2a(fmaf(sc[nt][i], c2v[i >> 1], nb[i >> 1]));
+  float psum[2];
+  auto sum_p = [&] {
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      float a[8];
+#pragma unroll
+      for (int nt = 0; nt < 8; ++nt) a[nt] = ps[nt][2 * h] + ps[nt][2 * h + 1];
+      psum[h] = ((a[0] + a[1]) + (a[2] + a[3])) + ((a[4] + a[5]) + (a[6] + a[7]));
+      psum[h] += __shfl_xor_sync(0xffffffffu, psum[h], 1);
+      psum[h] += __shfl_xor_sync(0xffffffffu, psum[h], 2);
+      sl[h] = fmaf(sl[h], alpha[h], psum[h]);
+    }
+  };
+  if constexpr (PVH) {
+    if (addp) add_part(s, *reinterpret_cast<const uint32_t(*)[16][2]>(part), *reinterpret_cast<float(*)[2]>(back));
+    sum_p();
+    float inv[2];
+    int any = 0;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const float x = psum[h] * (1.f / 64.f);  // (exact: kref.PVH_LIM)
+      const uint32_t b = __float_as_uint(x);
+      const int u = x > 1.f ? int(b >> 23) - 127 + ((b & 0x7fffffu) != 0) : 0;  // ceil(log2 x)
+      inv[h] = __uint_as_float(uint32_t(127 - u) << 23);
+      back[h] = __uint_as_float(uint32_t(127 + u) << 23);
+      any |= u;
+    }
+    if (__any_sync(0xffffffffu, any != 0))
+#pragma unroll
+      for (int nt = 0; nt < 8; ++nt)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) ps[nt][i] *= inv[i >> 1];
+  }
 #pragma unroll
   for (int k = 0; k < 2; ++k)
 #pragma unroll
@@ -1596,19 +1722,18 @@ __device__ __forceinline__ void softmax8f(WarpState<128>& s, float (&sc)[8][4], 
       pa[k][j] = f32x2_to_e4m3x2(ps[nt][2 * r], ps[nt][2 * r + 1]) |
                  f32x2_to_e4m3x2(ps[nt + 1][2 * r], ps[nt + 1][2 * r + 1]) << 16;
     }
-  float psum[2];
-#pragma unroll
-  for (int h = 0; h < 2; ++h) {
-    float a[8];
-#pragma unroll
-    for (int nt = 0; nt < 8; ++nt) a[nt] = ps[nt][2 * h] + ps[nt][2 * h + 1];
-    psum[h] = ((a[0] + a[1]) + (a[2] + a[3])) + ((a[4] + a[5]) + (a[6] + a[7]));
-    psum[h] += __shfl_xor_sync(0xffffffffu, psum[h], 1);
-    psum[h] += __shfl_xor_sync(0xffffffffu, psum[h], 2);
-    s.l[h] = fmaf(s.l[h], alpha[h], psum[h]);
-  }
+  if constexpr (!PVH) sum_p();  // (after the packing as before PVH: same values either way)
   // no o rescale when every row's max held (alpha 1: o x 1 == o; at long context almost every sub-chunk), which also
   // keeps the softmax from waiting on this warp's P V MMAs still in the pipe
+  if constexpr (FRESH) {
+    fml[0] = sm[0], fml[1] = sm[1], fml[2] = sl[0], fml[3] = sl[1];
+    return;
+  }
+  if constexpr (DR) {
+    dra[0] = alpha[0], dra[1] = alpha[1];
+    *need = !__all_sync(0xffffffffu, alpha[0] == 1.f && alpha[1] == 1.f);
+    return;
+  }
   if (__all_sync(0xffffffffu, alpha[0] == 1.f && alpha[1] == 1.f)) return;
 #pragma unroll
   for (int nd = 0; nd < D / 8; ++nd)
@@ -1816,8 +1941,11 @@ static_assert(Pf8xSmem::BYTES == attn_prefill8x_smem(), "smem.h attn_prefill8x_s
 // one head is 8 KB in exactly the bytes kv8_issue puts in smem: one bulk copy. Rows of a covered sub-chunk past the
 // sequence's keys are written as zeros (the bulk copy reads them; masked keys need finite V). KQ: K as e4m3 x 32 (0),
 // e4m3 x 4 (1, FP8X=7) or s8 round(k x KI8) (2, FP8X=8).
-template <bool HM = false, int KQ = 0>
+// VT (cold prefill r8, FP8X 9 / 10): V sub-chunks transposed (index.h f8_vt_off; a block = one 64-key sub-chunk of
+// one head, so it transposes through 8 KB of smem and writes the sub-chunk with 16-byte stores); K unchanged.
+template <bool HM = false, int KQ = 0, bool VT = false>
 __global__ void __launch_bounds__(256) kv8_fill_kernel(AttnArgs p) {
+  static_assert(!VT || HM, "VT: head-major scratch only");
   const int j = blockIdx.y, h = blockIdx.z, key = threadIdx.x >> 2, qt = threadIdx.x & 3;
   const int kr = blockIdx.x * ATT_KC + key;  // key index inside the piece
   int row = p.kv8_row[0], nk = p.kv8_keys[0];
@@ -1848,8 +1976,19 @@ __global__ void __launch_bounds__(256) kv8_fill_kernel(AttnArgs p) {
       }
       *reinterpret_cast<uint4*>(dk + c0) = k0;
       *reinterpret_cast<uint4*>(dk + c1) = k1;
-      *reinterpret_cast<uint4*>(dv + c0) = v0;
-      *reinterpret_cast<uint4*>(dv + c1) = v1;
+      if constexpr (VT) {  // (kr < kv8_P is block-uniform: P is a multiple of 64, so the barrier is safe)
+        __shared__ __align__(16) uint8_t vt[KV8_KB];
+        const uint32_t w[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};  // (byte i = d 32 qt + i)
+#pragma unroll
+        for (int i = 0; i < 32; ++i) vt[f8_vt_off(key, 32 * qt + i)] = uint8_t(w[i >> 2] >> (8 * (i & 3)));
+        __syncthreads();
+        uint4* dst = reinterpret_cast<uint4*>(dv - key * 128);  // (the sub-chunk's first row: key = kr % 64)
+        dst[threadIdx.x] = reinterpret_cast<const uint4*>(vt)[threadIdx.x];
+        dst[threadIdx.x + 256] = reinterpret_cast<const uint4*>(vt)[threadIdx.x + 256];
+      } else {
+        *reinterpret_cast<uint4*>(dv + c0) = v0;
+        *reinterpret_cast<uint4*>(dv + c1) = v1;
+      }
     }
   } else if (kr < p.kv8_P && p.kv8_k0 + kr < nk) {
     PageFragQ f;
@@ -1862,6 +2001,59 @@ __global__ void __launch_bounds__(256) kv8_fill_kernel(AttnArgs p) {
     dv[0] = blk8(&f.vc.x, (f.sc >> 16) & 255, 1.f);
     dv[1] = blk8(&f.vc.z, f.sc >> 24, 1.f);
   }
+  pdl_launch();
+}
+
+// cold prefill r11 (MG_ATTN_SLIDE8): kv8_fill_kernel<true, 1, true>'s scratch (head-major, K chunks at swz8, V
+// sub-chunks transposed) for a sliding layer, from the bf16 rows kv_src reads (keys >= the sequence's first row
+// position from the chunk scratch k_scr / v_scr, older ones from the ring): K8 = e4m3(k x F8_KF), V8 = e4m3(v)
+// (kref.attn_prefill_fp8 fast on bf16 K / V). Sequence j's rows are keys [kv8_s0[j], + kv8_P); keys outside
+// [first_key(pos0, window), kv8_keys[j]) are written as zeros (the bulk copies read them; masked, so finite is
+// enough). grid (kv8_P / 64, kv8_n, nkv), 256 threads: key tid / 4, d 32 (tid % 4) .. + 31.
+__global__ void __launch_bounds__(256) kv8_ring_fill_kernel(AttnArgs p) {
+  const int j = blockIdx.y, h = blockIdx.z, key = threadIdx.x >> 2, qt = threadIdx.x & 3;
+  const int kr = blockIdx.x * ATT_KC + key;  // key index inside the piece (grid x * 64 == kv8_P)
+  int row = p.kv8_row[0], nk = p.kv8_keys[0], s0 = p.kv8_s0[0];
+#pragma unroll
+  for (int i = 1; i < 4; ++i)
+    if (i == j) row = p.kv8_row[i], nk = p.kv8_keys[i], s0 = p.kv8_s0[i];
+  pdl_wait();  // (k_scr / v_scr from qkvg_post; the scratch may still be read by the previous layer's attention)
+  const int pos0 = p.pos[row], kp = s0 + kr;
+  const int64_t base = ((int64_t(j) * p.nkv + h) * p.kv8_P + kr) * 128;
+  uint8_t* dk = p.kv8 + base;
+  uint8_t* dv = p.kv8 + int64_t(p.kv8_n) * p.nkv * p.kv8_P * 128 + base;
+  uint32_t kw[8] = {}, vw[8] = {};  // e4m3 bytes of d 32 qt .. + 31, 4 a word (low byte first)
+  if (kp >= first_key(pos0, p.window) && kp < nk) {
+    const __nv_bfloat16 *ks, *vs;
+    if (kp >= pos0) {
+      ks = p.k_scr + ((int64_t(row) + (kp - pos0)) * p.nkv + h) * 128;
+      vs = p.v_scr + ((int64_t(row) + (kp - pos0)) * p.nkv + h) * 128;
+    } else {
+      ks = p.ring + ((((int64_t(p.row_slot[row]) * p.R + ring_slot(kp, p.R)) * p.SW + p.layer) * 2) * p.nkv + h) * 128;
+      vs = ks + p.nkv * 128;  // (kv 1)
+    }
+    auto e2 = [](uint32_t w, float mul) {
+      const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w));
+      return f32x2_to_e4m3x2(__fmul_rn(f.x, mul), __fmul_rn(f.y, mul));
+    };
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      const uint4 a = reinterpret_cast<const uint4*>(ks + 32 * qt)[u], b = reinterpret_cast<const uint4*>(vs + 32 * qt)[u];
+      kw[2 * u] = e2(a.x, F8_KF) | e2(a.y, F8_KF) << 16;
+      kw[2 * u + 1] = e2(a.z, F8_KF) | e2(a.w, F8_KF) << 16;
+      vw[2 * u] = e2(b.x, 1.f) | e2(b.y, 1.f) << 16;
+      vw[2 * u + 1] = e2(b.z, 1.f) | e2(b.w, 1.f) << 16;
+    }
+  }
+  *reinterpret_cast<uint4*>(dk + swz8(kr, 2 * qt) - kr * 128) = make_uint4(kw[0], kw[1], kw[2], kw[3]);
+  *reinterpret_cast<uint4*>(dk + swz8(kr, 2 * qt + 1) - kr * 128) = make_uint4(kw[4], kw[5], kw[6], kw[7]);
+  __shared__ __align__(16) uint8_t vt[KV8_KB];  // (kv8_fill_kernel VT's transpose)
+#pragma unroll
+  for (int i = 0; i < 32; ++i) vt[f8_vt_off(key, 32 * qt + i)] = uint8_t(vw[i >> 2] >> (8 * (i & 3)));
+  __syncthreads();
+  uint4* dst = reinterpret_cast<uint4*>(dv - key * 128);  // (the sub-chunk's first row)
+  dst[threadIdx.x] = reinterpret_cast<const uint4*>(vt)[threadIdx.x];
+  dst[threadIdx.x + 256] = reinterpret_cast<const uint4*>(vt)[threadIdx.x + 256];
   pdl_launch();
 }
 
@@ -1934,7 +2126,7 @@ __device__ __forceinline__ void load_qi8(const AttnArgs& p, int4 c, int tk, int 
 }
 
 // the row's output from its folded state in row_ws (attn_prefill8_kernel's epilogue)
-template <bool F8 = true>  // (false: FP8X=7, l carries the P scale)
+template <bool F8 = true, bool SW = false>  // (F8 false: FP8X=7, l carries the P scale; SW: my_glob is an fp8 smem state)
 __device__ __forceinline__ void write_out8(const AttnArgs& p, int4 c, int tk, int h, const float* my_glob) {
   constexpr int D = 128, HPG = 16;
   const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
@@ -1943,7 +2135,7 @@ __device__ __forceinline__ void write_out8(const AttnArgs& p, int4 c, int tk, in
     const int r = g + 8 * hh;
     const int64_t tok = int64_t(c.x) + tk, head = attn_row_head(r, HPG, h);
     const float l = my_glob[16 * D + 16 + r];
-    out_row<D, F8>(p, my_glob + r * D, l, (tok * p.nh + head) * D);
+    out_row<D, F8, SW>(p, my_glob + r * D, l, (tok * p.nh + head) * D, r);
   }
 }
 
@@ -2084,11 +2276,41 @@ __device__ __forceinline__ void nbar_arrive(int id) { asm volatile("bar.arrive %
 // bit. bit 4 FAST (7, its own numerics: kref.attn_prefill_fp8 fast): QK^T in e4m3 with f16 accumulate (qk8h, 2x
 // the pipe rate), softmax8f, folds in log2 units, out = o / l. bit 5 I8 (8, cold prefill r7b): as 7 but QK^T in s8
 // x s8 -> s32 (qki8 / load_qi8: exact sums, same 2x rate) with a c2 per row.
+// cold prefill r8 (exact): bit 6 VT, V transposed in the scratch (kv8_fill_kernel VT) and P V by pv8t (no byte
+// permutes; == pv8 bit for bit); bit 7 LEAN, softmax8's live selects dropped on fully visible sub-chunks (identities
+// there); bit 8 DEFER, a split's fold moves behind the next sub-chunk's softmax (which runs FRESH on the reset
+// state), so it no longer waits right after the turn for this warp's P V MMAs to drain; same folds in the same order
+// on the same values. MG_ATTN_FP8X 9 = 6 + VT + LEAN (== 3), 10 = 7 + VT (== 7), 11 = 9 + DEFER, 12 = 10 + DEFER.
+// cold prefill r9: bit 9 PVH, P V with f16 accumulators per sub-chunk (pv8th), added into o x 2^u by the next
+// softmax (or before a fold); its own numerics (kref fast_pv). MG_ATTN_FP8X 13 = 10 + PVH (VAR 600).
+// cold prefill r10 (exact, == 10 == 7): bit 10 DR. The first reader of o after a turn waits for that turn's P V MMAs
+// to drain; in 10 that is the softmax's o rescale, which runs on almost every sub-chunk (the max restarts every
+// 512-key split and any of the warp's 16 rows moving it triggers it), so each warp's softmax phase carried the drain.
+// DR hands alpha back (softmax8f DR) and the next turn applies o x alpha between its QK^T and its P V, a period
+// later, when o is long settled: the same FMULs on the same values, still before P V of that sub-chunk. DR also
+// takes each row half's max on the raw f16 pairs and counts key groups instead of a runtime modulo. bit 11 DRF (needs
+// DR): the split fold moves into the next turn too (sub-chunk i opening a split runs its softmax FRESH, the next
+// turn folds split i - 1 into the group state, resets o and takes the fresh m / l before P V i; the group fold and
+// its reset follow after that turn): DEFER's operations and order, with the fold's o read off the drain.
+// MG_ATTN_FP8X 14 = 10 + DR (VAR 1112), 15 = 14 + DRF (3160); --attn-prof 1116 / 3164.
+// cold prefill r11: bit 12 SL (MG_ATTN_SLIDE8, VAR 4184 = 10 + SL): a sliding layer (G = 1, window) from
+// kv8_ring_fill_kernel's scratch: one piece per sequence based at kv8_s0[j], the window in the masks, and the row
+// state in the warp's smem state (my_grp), each split folded straight into it (the fold into a reset group state is
+// the identity; as attn_prefill_kernel PF, no row_ws traffic every 512 keys). Numerics kref.attn_prefill_fp8(fast,
+// window, G = 1).
 template <int VAR>
 __global__ void __launch_bounds__(PF_WARPS * 32, 1) attn_prefill8pp_kernel(AttnArgs p) {
   constexpr bool ILV = VAR & 1, SKIP = (VAR & 2) != 0, PROF = (VAR & 4) != 0, BULK = (VAR & 8) != 0;
   constexpr bool F16 = (VAR & 16) != 0, I8 = (VAR & 32) != 0, FAST = F16 || I8;
+  constexpr bool VT = (VAR & 64) != 0, LEAN = (VAR & 128) != 0, DEFER = (VAR & 256) != 0, PVH = (VAR & 512) != 0;
+  constexpr bool DR = (VAR & 1024) != 0, DRF = (VAR & 2048) != 0, SL = (VAR & 4096) != 0;
+  static_assert(!SL || (F16 && VT && !DEFER && !PVH && !DR), "SL (MG_ATTN_SLIDE8) = 10 on a sliding layer");
+  static_assert(!DR || (F16 && VT && !DEFER && !PVH), "DR (FP8X 14 / 15) = 10 + deferred rescale");
+  static_assert(!DRF || DR, "DRF: with DR");
+  static_assert(!PVH || (F16 && VT && !DEFER), "PVH (FP8X=13) = 10 + f16-accumulate P V");
   static_assert(!FAST || (BULK && !ILV && !SKIP && !(F16 && I8)), "FP8X 7 / 8 = BULK + F16 / I8 only");
+  static_assert(!VT || (BULK && !ILV), "VT: bulk loads from kv8_fill_kernel VT's scratch, no interleaved turns");
+  static_assert(!LEAN || !FAST, "LEAN: softmax8 only");
   __shared__ __align__(8) uint64_t mbar[2];  // (BULK: batch b completes on mbar[b & 1], phase parity (b >> 1) & 1)
   Prof<PROF> pr;
   pr.start();
@@ -2105,17 +2327,24 @@ __global__ void __launch_bounds__(PF_WARPS * 32, 1) attn_prefill8pp_kernel(AttnA
   const float cb = __fmul_rn(p.scale, __fdiv_rn(1.44269504088896341f, KI8));  // (I8: kref cb)
   pdl_wait();
   const int4 c = p.cta[blockIdx.x];
-  const KeyRange kr = cta_keys<D, QM_GQA, KS_PAGES>(p, c);
-  const int first = int(kr.first), last = int(kr.last), GK = p.G * SPLIT, k0 = p.kv8_k0;
+  const KeyRange kr = cta_keys<D, QM_GQA, KS_PAGES>(p, c);  // (first: first_key with p.window, so SL's too)
+  int j = 0;
+#pragma unroll
+  for (int i = 1; i < 4; ++i)
+    if (i < p.kv8_n && p.kv8_row[i] == c.z) j = i;
+  int s0 = 0;  // (SL: sequence j's piece base)
+  if constexpr (SL) {
+    s0 = p.kv8_s0[0];
+#pragma unroll
+    for (int i = 1; i < 4; ++i)
+      if (i == j) s0 = p.kv8_s0[i];
+  }
+  const int first = int(kr.first), last = int(kr.last), GK = p.G * SPLIT, k0 = p.kv8_k0 + s0, win = p.window;
   int jg0 = int(group_of(first, p.G)), jg1 = int(group_of(last, p.G));
   const bool init = jg0 * GK >= k0, fin = (jg1 + 1) * GK <= k0 + p.kv8_P;  // the row's first / last key group here
   jg0 = max(jg0, k0 / GK);
   jg1 = min(jg1, (k0 + p.kv8_P) / GK - 1);
   if (jg0 > jg1) return;
-  int j = 0;
-#pragma unroll
-  for (int i = 1; i < 4; ++i)
-    if (i < p.kv8_n && p.kv8_row[i] == c.z) j = i;
   const int stride = p.nkv * 128;
   const uint8_t* kb = BULK ? p.kv8 + (int64_t(j) * p.nkv + h) * p.kv8_P * 128  // (BULK: row kp - k0 at x 128)
                            : p.kv8 + (int64_t(j) * p.kv8_P * p.nkv + h) * 128;
@@ -2149,8 +2378,8 @@ __global__ void __launch_bounds__(PF_WARPS * 32, 1) attn_prefill8pp_kernel(AttnA
     float c2v[2] = {c2, c2};
     if constexpr (I8) load_qi8(p, c, tk, h, cb, qa, c2v);
     else load_q8(p, c, tk, h, qa);
-    float* my_glob = p.row_ws + ((int64_t(c.x) + tk) * p.nkv + h) * (16 * (D + 2));
-    if (has && init) reset_smem_state<D>(my_glob);
+    float* my_glob = SL ? my_grp : p.row_ws + ((int64_t(c.x) + tk) * p.nkv + h) * (16 * (D + 2));
+    if (!SL && has && init) reset_smem_state<D>(my_glob);  // (SL: my_grp is reset at kp0 == cs below)
     WarpState<D> st;
     const int cs = max(jg0 * GK, first & ~(ATT_KC - 1));
     const int ce = min(last, (jg1 + 1) * GK - 1);
@@ -2170,10 +2399,18 @@ __global__ void __launch_bounds__(PF_WARPS * 32, 1) attn_prefill8pp_kernel(AttnA
     uint32_t sh[8][2];  // (F16: raw f16 scores)
     int si[8][4];       // (I8: raw s32 scores)
     uint32_t pa[2][4];
+    uint32_t part[PVH ? 16 : 1][2];  // (PVH: sub-chunk i - 1's f16 P V partial, from turn i to its add)
+    float back[2] = {1.f, 1.f};      // (PVH: its 2^u per row half)
+    float dra[2] = {1.f, 1.f};       // (DR: softmax i - 1's alpha, applied in turn i; resc: some alpha != 1)
+    bool resc = false, pfold = false, pgrp = false;  // (DRF: split / group fold of the split before i - 1 pending)
+    float dfml[4];                   // (DRF: the FRESH softmax's m / l, taken in the turn after the fold)
+    int kg = cs % GK;                // (DR: kp0 % GK, counted)
     nsub += n;
     pr.lap(5);
     for (int i = 0; i <= n; ++i) {
       const int kp0 = cs + i * ATT_KC;
+      const bool gk0 = DR ? kg == 0 : kp0 % GK == 0;
+      if constexpr (DR) kg = kg + ATT_KC == GK ? 0 : kg + ATT_KC;
       if (wg == 0) {
         if constexpr (BULK) {
           mbar_wait(&mbar[nw & 1], (nw >> 1) & 1);  // batch nw = K i and V i - 1 (issued in turn i - 1) landed
@@ -2214,51 +2451,116 @@ __global__ void __launch_bounds__(PF_WARPS * 32, 1) attn_prefill8pp_kernel(AttnA
             else if constexpr (I8) qki8(si, qa, sk(i & 1));
             else qk8(sc, qa, sk(i & 1));
           }
-          if (i > 0) pv8(st, pa, sv((i - 1) & 1));
+          if (i > 0) {
+            if constexpr (DR) {  // (sub-chunk i - 1's pending state ops, then its P V: o settled a period ago)
+              if (DRF && pfold) {  // (CTA-uniform) fold of the split ending at i - 2, then the fresh split state
+                fold_into_smem<D, true, true>(my_grp, st);
+                reset_state<D>(st);  // (o +0: what the rescale of a reset o gives)
+                st.m[0] = dfml[0], st.m[1] = dfml[1], st.l[0] = dfml[2], st.l[1] = dfml[3];
+              } else if (resc) {  // (warp-uniform) softmax8f's o rescale, unchanged
+#pragma unroll
+                for (int nd = 0; nd < D / 8; ++nd)
+#pragma unroll
+                  for (int e = 0; e < 4; ++e) st.o[nd][e] *= dra[e >> 1];
+              }
+            }
+            if constexpr (PVH) pv8th(*reinterpret_cast<uint32_t(*)[16][2]>(&part), pa, sv((i - 1) & 1));
+            else if constexpr (VT) pv8t(st, pa, sv((i - 1) & 1));
+            else pv8(st, pa, sv((i - 1) & 1));
+          }
         }
       }
       pr.lap(2);
       if (wg == 0) nbar_arrive(2);
       else if (i < n) nbar_arrive(1);
-      if (has && i > 0) {  // sub-chunk i - 1 ends: split / group folds (v2's order: after its P V)
+      if (DRF && pgrp) {  // (the group fold of the split folded in this turn, and its reset, as after a fold)
+        if (has) fold_smem_smem<D, true, FAST>(my_glob, my_grp);
+        reset_smem_state<D>(my_grp);
+      }
+      // DEFER: sub-chunk i opens a split (i > 0, so i - 1 closed one): its softmax runs first, FRESH, and the fold of
+      // i - 1 follows it (the CTA-uniform condition, so every warp takes the same branch). DRF: the same FRESH
+      // softmax, the fold in the next turn.
+      const bool defer = (DEFER || DRF) && i > 0 && i < n && kp0 % SPLIT == 0;
+      if (has && i > 0 && !defer) {  // sub-chunk i - 1 ends: split / group folds (v2's order: after its P V)
         const bool more = i < n;
+        if constexpr (PVH) {  // (a fold reads o: the partial goes in first; else the softmax below adds it)
+          if ((kp0 % SPLIT) == 0 || !more)
+            add_part(st, *reinterpret_cast<const uint32_t(*)[16][2]>(&part), back);
+        }
         if ((kp0 % SPLIT) == 0 || !more) fold_into_smem<D, true, FAST>(my_grp, st);
-        if ((kp0 % GK) == 0 || !more) fold_smem_smem<D, true, FAST>(my_glob, my_grp);
+        if (!SL && (gk0 || !more)) fold_smem_smem<D, true, FAST>(my_glob, my_grp);
       }
       pr.lap(3);
+      if constexpr (DRF) {
+        pfold = defer;
+        pgrp = defer && gk0;
+      }
       if (i < n) {
-        if (kp0 == cs || kp0 % GK == 0) reset_smem_state<D>(my_grp);
-        if (kp0 == cs || kp0 % SPLIT == 0) reset_state<D>(st);
+        if (!defer) {
+          if (kp0 == cs || (!SL && gk0)) reset_smem_state<D>(my_grp);
+          if (kp0 == cs || kp0 % SPLIT == 0) reset_state<D>(st);
+        }
+        float fml[4];  // (defer: the fresh split state's m / l)
+        const bool addp = PVH && i > 0 && kp0 % SPLIT != 0;  // (PVH: the partial not added before a fold)
         if (has) {
           bool vis[8][2][2];
           const int kl = kp0 + ATT_KC - 1;
-          if (kp0 >= first && kl <= last && kl <= qpos) {  // (global: no window)
+          if (kp0 >= first && kl <= last && kl <= qpos && (!SL || qpos - kp0 < win)) {  // (global: no window)
             if constexpr (FAST) {
               if constexpr (F16) scores_f16(sc, sh);
               else scores_s32(sc, si);
-              softmax8f<true>(st, sc, pa, vis, c2v);
+              if constexpr (DR) {
+                if (defer) softmax8f<true, true>(st, sc, pa, vis, c2v, dfml), resc = false;
+                else softmax8f<true, false, false, true>(st, sc, pa, vis, c2v, nullptr, nullptr, nullptr, false, dra,
+                                                         &resc, sh);
+              } else if (defer) {
+                softmax8f<true, DEFER>(st, sc, pa, vis, c2v, fml);
+              } else {
+                softmax8f<true, false, PVH>(st, sc, pa, vis, c2v, nullptr, part, back, addp);
+              }
+            } else {
+              if (defer) softmax8<true, SKIP, LEAN, DEFER>(st, sc, pa, vis, scale, fml);
+              else softmax8<true, SKIP, LEAN>(st, sc, pa, vis, scale);
             }
-            else softmax8<true, SKIP>(st, sc, pa, vis, scale);
           } else {
 #pragma unroll
             for (int nt = 0; nt < 8; ++nt)
 #pragma unroll
               for (int e = 0; e < 2; ++e) {
                 const int kp = kp0 + 8 * nt + 2 * t + e;
-                vis[nt][e][0] = vis[nt][e][1] = kp >= first && kp <= last && kp <= qpos;
+                vis[nt][e][0] = vis[nt][e][1] = kp >= first && kp <= last && kp <= qpos && (!SL || qpos - kp < win);
               }
             if constexpr (FAST) {
               if constexpr (F16) scores_f16(sc, sh);
               else scores_s32(sc, si);
-              softmax8f<false>(st, sc, pa, vis, c2v);
+              if constexpr (DR) {
+                if (defer) softmax8f<false, true>(st, sc, pa, vis, c2v, dfml), resc = false;
+                else softmax8f<false, false, false, true>(st, sc, pa, vis, c2v, nullptr, nullptr, nullptr, false, dra,
+                                                          &resc);
+              } else if (defer) {
+                softmax8f<false, DEFER>(st, sc, pa, vis, c2v, fml);
+              } else {
+                softmax8f<false, false, PVH>(st, sc, pa, vis, c2v, nullptr, part, back, addp);
+              }
+            } else {
+              if (defer) softmax8<false, SKIP, false, DEFER>(st, sc, pa, vis, scale, fml);
+              else softmax8<false, SKIP>(st, sc, pa, vis, scale);
             }
-            else softmax8<false, SKIP>(st, sc, pa, vis, scale);
           }
+        }
+        if (DEFER && defer) {  // the fold of i - 1 and the resets, in the non-deferred order, then the fresh m / l
+          if (has) {
+            fold_into_smem<D, true, FAST>(my_grp, st);
+            if (kp0 % GK == 0) fold_smem_smem<D, true, FAST>(my_glob, my_grp);
+          }
+          if (kp0 % GK == 0) reset_smem_state<D>(my_grp);
+          reset_state<D>(st);  // (o +0: what the softmax's rescale of the reset o gives)
+          if (has) st.m[0] = fml[0], st.m[1] = fml[1], st.l[0] = fml[2], st.l[1] = fml[3];
         }
       }
       pr.lap(4);
     }
-    if (has && fin) write_out8<!FAST>(p, c, tk, h, my_glob);
+    if (has && fin) write_out8<!FAST, SL>(p, c, tk, h, my_glob);  // (SL: my_glob = my_grp, swizzled columns)
   }
   pr.lap(5);
   pr.flush(0, nsub);

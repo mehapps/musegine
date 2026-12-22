@@ -168,7 +168,12 @@ T_PREFILL = (65, 100, 257)
 # prefill perf (csrc/ops_gemm.cu): old row-major grid, two CTAs per SM (both W4A4 epilogues), and both at once
 PF_SWITCHES = (dict(MG_GEMM_RASTER=0), dict(MG_GEMM_OCC2=3), dict(MG_GEMM_RASTER=0, MG_GEMM_OCC2=3),
                # prefill perf r2: w4a4_prefill2 (256 x 128 CTA tiles), 4 / 6 stages, both grid orders
-               dict(MG_GEMM_V2=1), dict(MG_GEMM_V2=2), dict(MG_GEMM_RASTER=0, MG_GEMM_V2=1))
+               dict(MG_GEMM_V2=1), dict(MG_GEMM_V2=2), dict(MG_GEMM_RASTER=0, MG_GEMM_V2=1),
+               # prefill perf r3: two k-steps per stage, mbarrier pipeline 4 / 5 stages
+               dict(MG_GEMM_V2=3), dict(MG_GEMM_V2=4), dict(MG_GEMM_V2=5), dict(MG_GEMM_RASTER=0, MG_GEMM_V2=4))
+# (prefill perf r3: v2 forms run only from MG_GEMM_V2_FROM_* rows; the matrix forces them at every T)
+V2_ALL_T = dict(MG_GEMM_V2_FROM_GU=0, MG_GEMM_V2_FROM_DOWN=0)
+PF_SWITCHES = tuple(dict(kv, **V2_ALL_T) if kv.get('MG_GEMM_V2') else kv for kv in PF_SWITCHES)
 
 
 # ======================================================================================================= #1 / #6
@@ -327,11 +332,14 @@ def _w4a16_case(N, K, epi, ts, seed):
                 ('decode', me.GEMM_DECODE),
                 ('decode-2w', me.GEMM_DECODE | 16),
                 ('decode-pf4', me.GEMM_DECODE | 64),
+                ('decode-ws', me.GEMM_DECODE | me.GEMM_WS),  # decode r4 (T <= 16; above: the decode config)
+                ('decode-ws-deep', me.GEMM_DECODE | me.GEMM_WS | me.GEMM_PF_DEEP),
                 ('prefill', me.GEMM_PREFILL),
             ]
         )
         alone = {}
         for T in ts:
+            dec = None
             for vname, var in variants:
                 if vname.startswith('decode') and T > 64:
                     continue
@@ -339,6 +347,15 @@ def _w4a16_case(N, K, epi, ts, seed):
                 ops.gemm_w4a16(pc, ps, X[:T], c, 20.0, code, bias, out, var)
                 tag = f'T={T} {vname}'
                 res.append(close(f'{tag} vs kref', out, r['out'][:T]))
+                if vname == 'decode':
+                    dec = out
+                elif vname.startswith('decode-ws') and dec is not None:  # decode r4: same MMA chain, same bits
+                    res.append(exact(f'{tag} == decode', out, dec))
+                    if vname == 'decode-ws' and T in (1, 9):
+                        o0 = torch.empty_like(out)
+                        with env(MG_GEMM_WS=0):
+                            ops.gemm_w4a16(pc, ps, X[:T], c, 20.0, code, bias, o0, var)
+                        res.append(exact(f'{tag} MG_GEMM_WS=0 == default', o0, out))
                 if vname == 'prefill':  # prefill perf: grid order changes no bits
                     o0 = torch.empty_like(out)
                     with env(MG_GEMM_RASTER=0):
@@ -358,6 +375,61 @@ def _w4a16_case(N, K, epi, ts, seed):
         return res
 
     return make, ref, gpu
+
+
+# prefill perf r3 (MG_PROJ_FP8): e4m3 activations x the NVFP4 weight rounded to e4m3 (kref.gemm_w4a16_x8)
+def _w4a16x8_case(N, K, ts, seed, scale_hi):
+    def make():
+        g = gen(seed)
+        w, ws = rand_nvfp4(g, N, K, scale_hi)
+        return dict(w=w, ws=ws, ws2=0.0123, x=acts(g, max(ts), K).to(BF))
+
+    def ref(i):
+        x8, gs = kref.act_quant8(i['x'])
+        wsh = kref.w8_shift(i['ws'])
+        return {'x8': x8, 'gs': gs, 'wsh': torch.tensor(wsh),
+                'out': kref.gemm_w4a16_x8(x8, gs, i['w'], i['ws'], i['ws2'], wsh),
+                'w4a16': kref.gemm_w4a16(i['x'], i['w'], i['ws'], i['ws2'])}
+
+    def gpu(i, r, dev, ops):
+        res, wsh = [], int(r['wsh'])
+        pc, ps = repack_w4a16(ops, i['w'], i['ws'], dev)
+        X = dev_t(i['x'], dev)
+        alone = None
+        for T in ts:
+            tag = f'T={T} x8 wsh={wsh}'
+            x8, g8 = torch.empty(T, K, dtype=U8, device=dev), torch.empty(T, device=dev)
+            ops.act_quant8(X[:T], x8, g8)
+            res.append(exact(f'{tag} act_quant8 codes == kref', x8, r['x8'][:T]))
+            res.append(exact(f'{tag} act_quant8 gs == kref', g8, r['gs'][:T]))
+            out = torch.empty(T, N, device=dev)
+            ops.gemm_w4a16_x8(pc, ps, x8, g8, i['ws2'], wsh, out)
+            res.append(close(f'{tag} vs kref', out, r['out'][:T]))
+            o0 = torch.empty_like(out)
+            with env(MG_GEMM_RASTER=0):
+                ops.gemm_w4a16_x8(pc, ps, x8, g8, i['ws2'], wsh, o0)
+            res.append(exact(f'{tag} old raster == default', o0, out))
+            if alone is None:
+                alone = out[:1].clone()
+            else:
+                res.append(exact(f'{tag} row 0 == alone', out[:1], alone))
+            # (informational bound: the new numerics vs exact W4A16; CPU on real weights ~0.022-0.033)
+            w16 = r['w4a16'][:T]
+            e = float((out.cpu() - w16).norm() / w16.norm())
+            res.append((f'{tag} rel rms vs W4A16 {e:.4f} (< 0.06)', e < 0.06, f'{e:.4f}'))
+        return res
+
+    return make, ref, gpu
+
+
+@case('w4a16x8 q|k|v|gate 8704x6656')
+def _c5x8():
+    return _w4a16x8_case(8704, 6656, (1, 17, 100, 257), 51, 0x50)
+
+
+@case('w4a16x8 o_proj 6656x4096 full-range scales')
+def _c6x8():
+    return _w4a16x8_case(6656, 4096, (1, 65, 257), 61, 0x7f)
 
 
 @case('w4a16 q|k|v|gate 8704x6656')
@@ -383,6 +455,11 @@ def _c8():
 @case('w4a16 small 128x256', small=True)
 def _c9():
     return _w4a16_case(128, 256, 'plain', (1, 5, 16, 64, 66), 9)
+
+
+@case('w4a16 small 128x1536 (ws ring reuse)', small=True)  # decode r4: 6 stage uses, the EMPTY barriers run
+def _c9b():
+    return _w4a16_case(128, 1536, 'plain', (1, 9, 16, 17), 19)
 
 
 # ============================================================================================================ #5
@@ -1292,6 +1369,8 @@ def _attn_fp8_case(scen, seed):
         if real:  # (fp8x 7's f16 QK^T sums / 8's fixed K scale are sized for the model's normed k, not full-range pages)
             r['f8f'] = kref.attn_prefill_fp8(i['q'], qp, k, v, kp, gate=i['gate'], G=me.G_GLOBAL, fast=True)
             r['f8i'] = kref.attn_prefill_fp8(i['q'], qp, k, v, kp, gate=i['gate'], G=me.G_GLOBAL, i8=True)
+            r['f8fp'] = kref.attn_prefill_fp8(i['q'], qp, k, v, kp, gate=i['gate'], G=me.G_GLOBAL, fast=True,
+                                              fast_pv=True)  # (cold prefill r9: fp8x 13)
         return r
 
     def gpu(i, r, dev, ops):
@@ -1359,7 +1438,7 @@ def _attn_fp8_case(scen, seed):
                 dec0 = run(0, min(nq, 24), decode=True)
             res.append(exact(f'fp8 mode {mode}: decode rows unchanged (bf16)', dec, dec0))
             if mode == 1:  # cold prefill: the v2 kernel (e4m3 K / V scratch) == the first fp8 kernel, bit for bit
-                for x in (1, 2, 3, 4, 5, 6):  # (3-5: cold prefill r2 / r3, ping-pong warpgroups; 6: r7 bulk loads)
+                for x in (1, 2, 3, 4, 5, 6, 9, 11):  # (3-5: r2 / r3 ping-pong; 6: r7 bulk; 9 / 11: r8 V transposed ..)
                     with env(MG_ATTN_FP8=1, MG_ATTN_FP8X=x):
                         res += [exact(f'fp8x {x} == fp8 (whole)', run(0, nq, kv=True), whole),
                                 exact(f'fp8x {x} chunked == whole', chunked(kv=True), whole),
@@ -1368,7 +1447,7 @@ def _attn_fp8_case(scen, seed):
                     with env(MG_ATTN_FP8=1, MG_ATTN_FP8X=x, MG_KV8_MB=2):  # 4,096-key pieces (row state carried)
                         res.append(exact(f'fp8x {x} in {math.ceil(n / 4096)} key pieces == whole',
                                          run(0, nq, kv=True), whole))
-                for x, key in ((7, 'f8f'), (8, 'f8i')) if real else ():  # cold prefill r7 / r7b: own contracts
+                for x, key in ((7, 'f8f'), (8, 'f8i'), (13, 'f8fp')) if real else ():  # r7 / r7b / r9: own contracts
                     with env(MG_ATTN_FP8=1, MG_ATTN_FP8X=x):
                         wx = run(0, nq, kv=True)
                         res += [close_p8(f'fp8x {x} vs kref.attn_prefill_fp8 {key}', wx, r[key].view(nq, -1), vmax,
@@ -1379,6 +1458,15 @@ def _attn_fp8_case(scen, seed):
                     with env(MG_ATTN_FP8=1, MG_ATTN_FP8X=x, MG_KV8_MB=2):
                         res.append(exact(f'fp8x {x} in {math.ceil(n / 4096)} key pieces == whole', run(0, nq, kv=True),
                                          wx))
+                    for y in (10, 12, 14, 15) if x == 7 else ():  # r8: 7 + V transposed (+ deferred folds); r10 DR
+                        with env(MG_ATTN_FP8=1, MG_ATTN_FP8X=y):
+                            res += [exact(f'fp8x {y} == fp8x 7 (whole)', run(0, nq, kv=True), wx),
+                                    exact(f'fp8x {y} chunked == fp8x 7', chunked(kv=True), wx),
+                                    exact(f'fp8x {y} two sequences in one call == fp8x 7',
+                                          run(0, nq, kv=True, split=cuts[1]), wx)]
+                        with env(MG_ATTN_FP8=1, MG_ATTN_FP8X=y, MG_KV8_MB=2):
+                            res.append(exact(f'fp8x {y} in {math.ceil(n / 4096)} key pieces == fp8x 7',
+                                             run(0, nq, kv=True), wx))
                     b16 = r['bf16'].view(nq, -1).float()
                     ex_ = float((wx.cpu().float() - b16).pow(2).mean().sqrt() / b16.pow(2).mean().sqrt())
                     e1 = float((whole.cpu().float() - b16).pow(2).mean().sqrt() / b16.pow(2).mean().sqrt())
@@ -1407,6 +1495,105 @@ def _c29():
 @case('attn global prefill fp8: random pages (full e2m1 / scale range), 600 rows at 4,000')
 def _c30():
     return _attn_fp8_case((4600, 600, (64, 65, 400), False), 30)
+
+
+def _attn_slide8_case(seqs, cuts, seed):
+    """cold prefill r11 (MG_ATTN_SLIDE8=1): sliding prefill rows on the fp8 ping-pong kernel (variant 10 + SL) vs
+    kref.attn_prefill_fp8(fast, window, G = 1) (tolerance as fp8x 7's); several sequences in one call == each alone
+    and chunked == whole bit for bit; the flag off and the fallback (MG_KV8_MB=0) == the bf16 PF kernel; the error vs
+    the bf16 contract no worse than kref's. seqs: (pos0, n) with model-shaped rows (rms-normed k in rotated
+    coordinates, q = rms(q) x 3.87 near keys, v with outlier rows); cuts: row cuts of sequence 0, each piece one chunk
+    (its window from the ring, its rows from the scratch, as the engine runs it)."""
+    R, SW, li, W = 2112, 3, 1, 2048
+
+    def make():
+        g = gen(seed)
+        out = []
+        for p0, n in seqs:
+            lo = max(0, p0 - (W - 1))
+            kf = torch.randn(p0 + n - lo, NKV, HD, generator=g) * torch.linspace(0.2, 2.0, HD)
+            kf = (kf / (kf.pow(2).mean(-1, keepdim=True) + 1e-5).sqrt())[..., torch.randperm(HD, generator=g)]
+            vf = torch.randn(p0 + n - lo, NKV, HD, generator=g) * 0.8
+            vf[::97] *= 20.0
+            out.append(dict(kv=torch.stack([kf, vf], 1).to(BF), lo=lo, p0=p0, q=_q_like(g, n, kf[-n:]),
+                            gate=torch.randn(n, NH * HD, generator=g).to(BF)))
+        return out
+
+    def ref(i):
+        r = {}
+        for j, s in enumerate(i):
+            n = len(s['q'])
+            qp, kp = torch.arange(s['p0'], s['p0'] + n), torch.arange(s['lo'], s['p0'] + n)
+            k, v = s['kv'][:, 0], s['kv'][:, 1]
+            r[f'f8{j}'] = kref.attn_prefill_fp8(s['q'], qp, k, v, kp, gate=s['gate'], G=1, fast=True, window=W)
+            r[f'bf{j}'] = kref.attention(s['q'], qp, k, v, kp, window=W, gate=s['gate'])
+        return r
+
+    def gpu(i, r, dev, ops):
+        def call(parts):
+            """parts: (seq j, rows [a, b)) as the sequences of one prefill call (8-row CTAs, row_ws, kvs)"""
+            ring = torch.zeros(len(parts), R, SW, 2, NKV, HD, dtype=BF)
+            q, gate, pos, rs, scr, cta, kvs, o = [], [], [], [], [], [], [], 0
+            for e, (j, a, b) in enumerate(parts):
+                s = i[j]
+                pa, pb = s['p0'] + a, s['p0'] + b
+                old = torch.arange(max(0, pa - (W - 1)), pa)
+                ring[e, old % R, li] = s['kv'][old - s['lo']]
+                scr.append(s['kv'][pa - s['lo']:pb - s['lo']])
+                q.append(s['q'][a:b])
+                gate.append(s['gate'][a:b])
+                pos.append(torch.arange(pa, pb, dtype=torch.int32))
+                rs.append(torch.full((b - a,), e, dtype=torch.int32))
+                cta += [[t, min(t + 8, o + b - a), o, o + b - a] for t in range(o, o + b - a, 8)]
+                kvs.append([o, pb])
+                o += b - a
+            sc = torch.cat(scr)
+            out = torch.zeros(o, NH * HD, dtype=BF, device=dev)
+            ops.attention(dev_t(torch.cat(q), dev), dev_t(torch.cat(gate), dev), out, dev_t(torch.cat(pos), dev),
+                          dev_t(torch.cat(rs), dev), dev_t(torch.tensor(cta, dtype=torch.int32), dev), NKV, SCALE, W,
+                          me.G_SLIDING, me.ATTN_SLIDING, None, None, None, None, None, 0, dev_t(ring, dev), li,
+                          dev_t(sc[:, 0], dev), dev_t(sc[:, 1], dev), None, None, None, None, None, None,
+                          torch.full((o * NH * (HD + 2),), float('nan'), device=dev), 0, None,
+                          torch.tensor(kvs, dtype=torch.int32))
+            return out
+
+        ns = [len(s['q']) for s in i]
+        allp = [(j, 0, n) for j, n in enumerate(ns)]
+        want = torch.cat([r[f'f8{j}'] for j in range(len(i))]).view(sum(ns), -1)
+        b16 = torch.cat([r[f'bf{j}'] for j in range(len(i))]).view(sum(ns), -1).float()
+        vmax = float(max(kref.e4m3s(s['kv'][:, 1].float()).float().abs().max() for s in i))
+        res = []
+        bf_default = call(allp)
+        with env(MG_ATTN_SLIDE8=0):
+            res.append(exact('MG_ATTN_SLIDE8=0 == default (bf16 PF)', call(allp), bf_default))
+        with env(MG_ATTN_SLIDE8=1, MG_KV8_MB=0):  # (the piece can't fit: run_slide8 declines)
+            res.append(exact('slide8 fallback (MG_KV8_MB=0) == bf16 PF', call(allp), bf_default))
+        with env(MG_ATTN_SLIDE8=1):
+            whole = call(allp)
+            res += [close_p8('slide8 vs kref.attn_prefill_fp8 fast window', whole, want, vmax, 2.0**-4, 2.0**-6,
+                             rms=2.0**-6, frac=0.05),
+                    _res('slide8 output finite', bool(torch.isfinite(whole.float()).all()), 'finite?', whole, want)]
+            o = 0
+            for j, n in enumerate(ns):
+                res.append(exact(f'slide8 sequence {j} alone == in the {len(ns)}-sequence call', call([(j, 0, n)]),
+                                 whole[o:o + n]))
+                o += n
+            b = [0] + list(cuts) + [ns[0]]
+            res.append(exact('slide8 chunked == whole (sequence 0)',
+                             torch.cat([call([(0, x, y)]) for x, y in zip(b, b[1:])]), whole[:ns[0]]))
+        w = whole.cpu().float()
+        rel = float((w - b16).pow(2).mean().sqrt() / b16.pow(2).mean().sqrt())
+        krel = float((want.float() - b16).pow(2).mean().sqrt() / b16.pow(2).mean().sqrt())
+        res.append(_res('slide8 vs bf16 contract within 1.1x of kref fast window', rel <= 1.1 * krel + 1e-4,
+                        f'rel rms {rel:.4f} (kref {krel:.4f})', whole, want))
+        return res
+
+    return make, ref, gpu
+
+
+@case('attn sliding prefill fp8 (MG_ATTN_SLIDE8): ctx 0 / window-full / ring wrap, chunks')
+def _c31():
+    return _attn_slide8_case([(3000, 1100), (0, 700), (2112 * 3 + 7, 130)], (5, 333, 512, 900), 31)
 
 
 @case('attn ViT bidirectional (window + full sets)', small=True)
@@ -2124,12 +2311,14 @@ def sanitizer():
 
 
 # ============================================================================================ perf round 1 bench
-R2_OFF = dict(MG_ATTN_PREFILL_V2=0, MG_L2_PF_DEEP_MB=0)  # perf round 2's switches off
+R4_OFF = dict(MG_GEMM_WS=0, MG_PDL_EARLY_COMB=1)  # decode r4's switches off (the older rounds' rows run without)
+R2_OFF = dict(MG_ATTN_PREFILL_V2=0, MG_L2_PF_DEEP_MB=0, **R4_OFF)  # perf round 2's switches off
 OLD = dict(MG_GLUE_V1=1, MG_ATTN_COOP=0, MG_L2_PF_MB=0, MG_PDL_EARLY=0, **R2_OFF)  # every perf round 1 switch off
 NEW = dict(MG_GLUE_V1=0, MG_ATTN_COOP=1, MG_L2_PF_MB=8, MG_PDL_EARLY=1, **R2_OFF)  # = round 1
-R2 = dict(MG_GLUE_V1=0, MG_ATTN_COOP=2, MG_L2_PF_MB=8, MG_PDL_EARLY=2, MG_ATTN_PREFILL_V2=1, MG_L2_PF_DEEP_MB=16)
+R2 = dict(MG_GLUE_V1=0, MG_ATTN_COOP=2, MG_L2_PF_MB=8, MG_PDL_EARLY=2, MG_ATTN_PREFILL_V2=1, MG_L2_PF_DEEP_MB=16, **R4_OFF)
 # perf round 3 defaults: PDL early / deep prefetch back to round 1, coop / coop2 per row by context
-R3 = dict(MG_GLUE_V1=0, MG_ATTN_COOP=3, MG_L2_PF_MB=8, MG_PDL_EARLY=1, MG_ATTN_PREFILL_V2=1, MG_L2_PF_DEEP_MB=0)
+R3 = dict(MG_GLUE_V1=0, MG_ATTN_COOP=3, MG_L2_PF_MB=8, MG_PDL_EARLY=1, MG_ATTN_PREFILL_V2=1, MG_L2_PF_DEEP_MB=0, **R4_OFF)
+R4 = dict(R3, MG_GEMM_WS=1, MG_PDL_EARLY_COMB=2)  # decode r4 defaults
 BENCH_OUT = os.path.join(ROOT, 'data', 'gpu_bench.json')
 ATTN_OUT = os.path.join(ROOT, 'data', 'attn_variants.json')
 SWEEP_CTX = (32768, 65536, 131072, 262144, 524288, (1 << 20) - 64)
@@ -2275,10 +2464,11 @@ class Layer:
         import musegine_ext as me
 
         b, (w, s), o = self.b, self.w[name], self.ops
-        if name == 'qkvg':
-            o.gemm_w4a16(w, s, b['h'], 0.01, 0.0, me.EPI_PLAIN, None, b['acc'], me.GEMM_DECODE)
+        if name == 'qkvg':  # (decode r4: model.Cuda._var adds GEMM_WS to q|k|v|gate / o; MG_GEMM_WS=0 = before)
+            o.gemm_w4a16(w, s, b['h'], 0.01, 0.0, me.EPI_PLAIN, None, b['acc'], me.GEMM_DECODE | me.GEMM_WS)
         elif name == 'o':  # (model.Cuda._var: o / gu carry the round 2 deep-prefetch bit; MG_L2_PF_DEEP_MB=0 = round 1)
-            o.gemm_w4a16(w, s, b['att'], 0.01, 0.0, me.EPI_PLAIN, None, b['y'], me.GEMM_DECODE | me.GEMM_PF_DEEP)
+            o.gemm_w4a16(w, s, b['att'], 0.01, 0.0, me.EPI_PLAIN, None, b['y'],
+                         me.GEMM_DECODE | me.GEMM_PF_DEEP | me.GEMM_WS)
         elif name == 'gu':
             o.gemm_w4a4(w, s, b['a'], b['as_'], b['gs'], 0.01, me.EPI_SWIGLU, b['m'], b['amax'],
                         me.GEMM_DECODE | me.GEMM_PF_DEEP)
@@ -2357,9 +2547,10 @@ class Prefill:
                         pk, pks, pv, pvs, self.tbl, 0, None, 0, None, None, None, None, None, None, None, None, ws, 0,
                         None, kvs)
         else:
+            kvs = torch.tensor([[0, self.ctx + self.rows]], dtype=torch.int32) if v2 else None  # (MG_ATTN_SLIDE8)
             o.attention(self.q, self.gate, self.out, self.pos, self.rs, cta, NKV, SCALE, 2048, me.G_SLIDING,
                         me.ATTN_SLIDING, None, None, None, None, None, 0, self.ring, 0, self.ks, self.vs, None, None,
-                        None, None, None, None, ws, coop2_from=0)
+                        None, None, None, None, ws, 0, None, kvs)
 
 
 def bench2(bn, ab, dev, ops, checks):
@@ -2470,6 +2661,75 @@ def bench3(bn, ab, dev, ops, checks, attn_path=ATTN_OUT):
            pairs=((dict(R3, MG_L2_PF_DEEP_MB=16), R3),))
     del S1, G1
     torch.cuda.empty_cache()
+
+
+BENCH_DECODE_OUT = os.path.join(ROOT, 'data', 'gpu_bench_decode.json')
+
+
+def bench_decode(dev, out_path=BENCH_DECODE_OUT):
+    """--bench-decode (decode r4): round 3 vs the r4 defaults (warp-specialized q|k|v|gate / o GEMMs, combine early
+    release) per GEMM alone, per edge, per whole layer; r4 with the deep o prefetch / combine release 1 / the WS
+    kernel off; plus 3 layers r4 graph == every switch off eager, bit for bit. -> data/gpu_bench_decode.json"""
+    import json
+
+    import musegine_ext as me
+
+    ops, bn, rows, checks = me.ops, Bench(dev), [], []
+
+    def ab(name, fn, flush=True, pairs=((R3, R4),)):
+        for old, new in pairs:
+            with env(**old):
+                t0 = bn.us(fn, flush)
+            with env(**new):
+                t1 = bn.us(fn, flush)
+            rows.append(dict(name=name, old_us=round(t0, 2), new_us=round(t1, 2)))
+            print(f'  {name:56s} old {t0:8.2f} us   new {t1:8.2f} us   x{t0 / max(t1, 1e-9):.2f}', flush=True)
+
+    torch.manual_seed(0)
+    with torch.no_grad():
+        S1, S4 = Layer(dev, ops, 1, False, 5000), Layer(dev, ops, 4, False, 5000)
+        G1 = Layer(dev, ops, 1, True, 131072)
+        for nm in ('qkvg', 'o'):
+            ab(f'r4: gemm {nm} T=1 (alone)', lambda nm=nm: S1.gemm(nm))
+            ab(f'r4: gemm {nm} T=4 (alone)', lambda nm=nm: S4.gemm(nm))
+        edges = (('pair post_mlp -> gemm qkvg', lambda: (S1.post('mlp'), S1.gemm('qkvg'))),
+                 ('pair attention -> gemm o', lambda: (S1.attention(), S1.gemm('o'))),
+                 ('qkvg_post -> attention -> gemm o', lambda: (S1.qkvg_post(), S1.attention(), S1.gemm('o'))))
+        for nm, fn in edges:
+            ab(f'r4: {nm}', fn)
+        for nm, fn in (('layer sliding B=1', S1.run), ('layer sliding B=4', S4.run),
+                       ('layer global ctx 131072 B=1', G1.run)):
+            ab(f'r4: {nm}', fn, flush=False)
+        for nm, fn in edges[1:] + (('layer sliding B=1', S1.run),):
+            fl = not nm.startswith('layer')
+            ab(f'r4: {nm}, deep 16 MB vs 8', fn, flush=fl, pairs=((R4, dict(R4, MG_L2_PF_DEEP_MB=16)),))
+            ab(f'r4: {nm}, comb release 1 vs 2', fn, flush=fl, pairs=((dict(R4, MG_PDL_EARLY_COMB=1), R4),))
+            ab(f'r4: {nm}, ws off vs on', fn, flush=fl, pairs=((dict(R4, MG_GEMM_WS=0), R4),))
+        for nm, glob, ctx in (('sliding', False, 5000), ('global 128k', True, 131072)):
+            L = Layer(dev, ops, 1, glob, ctx)
+            with env(**OLD):
+                L.reset()
+                for _ in range(3):
+                    L.run()
+                want = L.b['x'].clone()
+            with env(**R4):
+                L.reset()
+                L.run()  # warm
+                gr = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(gr, capture_error_mode='thread_local'):
+                    L.run()
+                L.reset()
+                for _ in range(3):
+                    gr.replay()
+                torch.cuda.synchronize()
+            checks.append(exact(f'r4: layer {nm} x3: r4 graph == old eager', L.b['x'], want))
+            del L, gr
+            torch.cuda.empty_cache()
+    with open(out_path, 'w') as f:
+        json.dump(dict(rows=rows, checks=[dict(label=a, ok=b, detail=c) for a, b, c in checks]), f, indent=1)
+    bad = sum(not ok for _, ok, _ in checks)
+    print(f'{"ALL PASS" if not bad else f"{bad} FAILED"} -> {out_path}')
+    return 1 if bad else 0
 
 
 def bench(dev, out_path=BENCH_OUT):
@@ -2620,9 +2880,12 @@ def _eager_us(fn, reps):
     return a.elapsed_time(b) * 1e3 / reps
 
 
-XS, XN = (0, 1, 2, 3, 4, 5, 6, 7, 8), {1: 'v2', 2: 'v2 pipe', 3: 'pingpong', 4: 'pp ilv', 5: 'pp ilv skip', 6: 'pp bulk',
-                                     7: 'pp bulk f16qk', 8: 'pp bulk s8qk'}  # MG_ATTN_FP8X values --bench-cold times
-NUMX = (7, 8)  # variants with their own numerics (cold prefill r7): compared to v1 by rel rms, never auto-picked
+XS = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)  # MG_ATTN_FP8X values --bench-cold times
+XN = {1: 'v2', 2: 'v2 pipe', 3: 'pingpong', 4: 'pp ilv', 5: 'pp ilv skip', 6: 'pp bulk', 7: 'pp bulk f16qk',
+      8: 'pp bulk s8qk', 9: 'pp vt lean', 10: 'pp f16qk vt', 11: 'pp vt lean defer', 12: 'pp f16qk vt defer',
+      13: 'pp f16qk f16pv vt', 14: 'pp f16qk vt dr', 15: 'pp f16qk vt dr+fold'}
+NUMX = (7, 8, 10, 12, 13, 14, 15)  # variants with their own numerics (cold prefill r7): compared to v1 by rel rms, never auto-picked
+SAMEAS = {10: 7, 12: 7, 14: 7, 15: 7}  # (cold prefill r8 / r10: these must equal 7 bit for bit)
 
 
 def bench_cold(dev, out_path=BENCH_COLD_OUT):
@@ -2678,7 +2941,9 @@ def bench_cold(dev, out_path=BENCH_COLD_OUT):
             print(f"  {r['name']:48s} fp8 {t[0]:9.1f} us ({r['fp8_tflops']} TF)" + ''.join(
                 f"  {XN[x]} {t[x]:9.1f} ({r[f'x{x}_tflops']} TF, x{r[f'x{x}_x']})" for x in XS[1:]), flush=True)
             for x in XS[1:]:
-                if x in NUMX:
+                if x in SAMEAS and SAMEAS[x] in outs:
+                    checks.append(exact(f'ctx {ctx}: fp8x {x} == fp8x {SAMEAS[x]}', outs[x], outs[SAMEAS[x]]))
+                elif x in NUMX:
                     a, b = outs[x].float(), outs[0].float()
                     rr = float((a - b).pow(2).mean().sqrt() / b.pow(2).mean().sqrt().clamp_min(1e-30))
                     checks.append((f'ctx {ctx}: fp8x {x} ~ fp8 (rel rms <= 2^-5, finite)',
@@ -2688,23 +2953,30 @@ def bench_cold(dev, out_path=BENCH_COLD_OUT):
                 print(f'  [{"PASS" if checks[-1][1] else "FAIL"}] {checks[-1][0]}: {checks[-1][2]}', flush=True)
             del P
             torch.cuda.empty_cache()
-        for ctx in (0, 32768):  # cold prefill r3: sliding (bf16 ring) prefill attention, plain loads vs cp.async
-            P = Prefill(dev, ops, ctx, 2040, False)
+        for ctx in (0, 32768, 131072):  # cold prefill r3: sliding (bf16 ring) prefill attention, plain loads vs
+            P = Prefill(dev, ops, ctx, 2040, False)  # cp.async; r11: fp8 (MG_ATTN_SLIDE8, fill + attention)
             t, outs = {}, {}
-            for pf in (0, 1):
-                with env(**R3, MG_ATTN_RING_PF=pf):
-                    t[pf] = _eager_us(P.run, 10)
+            for pf, s8 in ((0, 0), (1, 0), (1, 1)):
+                with env(**R3, MG_ATTN_RING_PF=pf, MG_ATTN_SLIDE8=s8):
+                    t[pf + s8] = _eager_us(P.run, 10)
                     P.out.zero_()
                     P.run()
-                    outs[pf] = P.out.clone()
+                    outs[pf + s8] = P.out.clone()
             tf = P.tflop()
             r = dict(name=f'cold: sliding prefill attn 2040 rows at {ctx}', plain_us=round(t[0], 1),
                      pf_us=round(t[1], 1), plain_tflops=round(tf / (t[0] * 1e-6)), pf_tflops=round(tf / (t[1] * 1e-6)),
-                     pf_x=round(t[0] / t[1], 3))
+                     pf_x=round(t[0] / t[1], 3), slide8_us=round(t[2], 1), slide8_tflops=round(tf / (t[2] * 1e-6)),
+                     slide8_x=round(t[1] / t[2], 3))
             srows.append(r)
             print(f"  {r['name']:48s} plain {t[0]:8.1f} us ({r['plain_tflops']} TF)  cp.async {t[1]:8.1f} "
-                  f"({r['pf_tflops']} TF, x{r['pf_x']})", flush=True)
+                  f"({r['pf_tflops']} TF, x{r['pf_x']})  fp8 slide8 {t[2]:8.1f} ({r['slide8_tflops']} TF, "
+                  f"x{r['slide8_x']} vs cp.async)", flush=True)
             checks.append(exact(f'sliding ctx {ctx}: ring pf == plain', outs[1], outs[0]))
+            print(f'  [{"PASS" if checks[-1][1] else "FAIL"}] {checks[-1][0]}: {checks[-1][2]}', flush=True)
+            a, b = outs[2].float(), outs[1].float()
+            rr = float((a - b).pow(2).mean().sqrt() / b.pow(2).mean().sqrt().clamp_min(1e-30))
+            checks.append((f'sliding ctx {ctx}: slide8 ~ bf16 (rel rms <= 2^-4, finite)',
+                           bool(torch.isfinite(a).all()) and rr <= 2.0**-4, f'rel rms {rr:.2e}'))
             print(f'  [{"PASS" if checks[-1][1] else "FAIL"}] {checks[-1][0]}: {checks[-1][2]}', flush=True)
             del P
             torch.cuda.empty_cache()
@@ -2713,8 +2985,11 @@ def bench_cold(dev, out_path=BENCH_COLD_OUT):
     tot = {x: sum(r[f'x{x}_us' if x else 'fp8_us'] for r in long) for x in XS}
     best = min((x for x in XS if x == 0 or (ok[x] and x not in NUMX)), key=lambda x: tot[x])
     print(f'  suggested MG_ATTN_FP8X={best}', flush=True)
+    ok7 = {x: all(c[1] for c in checks if c[0].endswith(f'fp8x {x} == fp8x 7')) for x in SAMEAS if x in XS}
+    best7 = min([7] * (7 in XS) + [x for x in ok7 if ok7[x]], key=lambda x: tot[x], default=7)
+    print(f'  suggested with prod numerics (== fp8x 7): MG_ATTN_FP8X={best7}', flush=True)
     with open(out_path, 'w') as f:
-        json.dump(dict(peaks=peaks, rows=rows, sliding=srows, suggested_fp8x=best,
+        json.dump(dict(peaks=peaks, rows=rows, sliding=srows, suggested_fp8x=best, suggested_fp8x_prod=best7,
                        checks=[dict(label=a, ok=b, detail=c) for a, b, c in checks]), f, indent=1)
     bad = sum(not ok for _, ok, _ in checks)
     print(f'{"ALL PASS" if not bad else f"{bad} FAILED"} -> {os.path.relpath(out_path, ROOT)}')
@@ -2788,7 +3063,10 @@ def attn_prof(dev, out_path=ATTN_PROF_OUT):
     nsm = torch.cuda.get_device_properties(dev).multi_processor_count
     buf = torch.zeros(2, 8, dtype=torch.int64, device=dev)
     with torch.no_grad():
-        for row, name, x in ((0, 'pp128k', 3), (0, 'pp128k_x7', 7), (0, 'pp128k_x8', 8), (1, 'slide32k', 3)):
+        for row, name, x in ((0, 'pp128k', 3), (0, 'pp128k_x9', 9), (0, 'pp128k_x11', 11), (0, 'pp128k_x7', 7),
+                             (0, 'pp128k_x10', 10), (0, 'pp128k_x12', 12), (0, 'pp128k_x13', 13), (0, 'pp128k_x8', 8),
+                             (0, 'pp128k_x14', 14), (0, 'pp128k_x15', 15),
+                             (1, 'slide32k', 3)):
             with env(**R3, MG_ATTN_FP8=1, MG_ATTN_FP8X=x, MG_ATTN_PROF=1, MG_KV8_MB=128):  # (one key piece)
                 fn, keep = _ncu_fn(dev, name.split('_')[0])
                 fn()
@@ -2807,8 +3085,10 @@ def attn_prof(dev, out_path=ATTN_PROF_OUT):
             # clock: every SM runs 8 warps for the whole launch, so the warp-cycle sum ~ 8 x nsm x clock x time
             ghz = tot / (8 * nsm * us * 1e-6) / 1e9
             kind, flop = ('e4m3', 64 * 8192) if row == 0 else ('bf16', 128 * 4096)
-            if x in (7, 8):  # (their 32 QK^T MMAs run at twice the fp32-accumulate pipe rate)
+            if x in (7, 8, 10, 12, 14, 15):  # (their 32 QK^T MMAs run at twice the fp32-accumulate pipe rate)
                 flop = 48 * 8192
+            elif x == 13:  # (cold prefill r9: all 64 at twice the rate)
+                flop = 32 * 8192
             mma = flop / (peaks[kind] * 1e12 / (nsm * 4 * ghz * 1e9)) if ghz > 0 else 0  # per warp at peak
             ph = {PROF_NAMES[row][i]: dict(cycles_per_subchunk=round(v[i] / nsub), share=round(v[i] / max(tot, 1), 3))
                   for i in range(7) if PROF_NAMES[row][i] != '-'}
@@ -2835,7 +3115,14 @@ GEMM_CFGS = (('old', dict(MG_GEMM_RASTER=0, MG_GEMM_OCC2=0, MG_GEMM_V2=0)),
              ('new', dict(MG_GEMM_RASTER=1, MG_GEMM_OCC2=0, MG_GEMM_V2=0)),
              ('occ2', dict(MG_GEMM_RASTER=1, MG_GEMM_OCC2=3, MG_GEMM_V2=0)),
              # prefill perf r2: w4a4_prefill2, 4 / 6 stages (W4A4 only, like occ2)
-             ('v2', dict(MG_GEMM_RASTER=1, MG_GEMM_V2=1)), ('v2s6', dict(MG_GEMM_RASTER=1, MG_GEMM_V2=2)))
+             ('v2', dict(MG_GEMM_RASTER=1, MG_GEMM_V2=1)), ('v2s6', dict(MG_GEMM_RASTER=1, MG_GEMM_V2=2)),
+             # prefill perf r3: two k-steps per stage x 2 stages, mbarrier pipeline 4 / 5 stages (all == v2)
+             ('v2k2', dict(MG_GEMM_RASTER=1, MG_GEMM_V2=3)), ('v2mb4', dict(MG_GEMM_RASTER=1, MG_GEMM_V2=4)),
+             ('v2mb5', dict(MG_GEMM_RASTER=1, MG_GEMM_V2=5)))
+GEMM_CFGS = tuple((n, dict(kv, **V2_ALL_T) if kv.get('MG_GEMM_V2') else kv) for n, kv in GEMM_CFGS)
+A4_ONLY = ('occ2', 'v2', 'v2s6', 'v2k2', 'v2mb4', 'v2mb5')
+V2_SWEEP_T = (64, 128, 256, 512, 1024, 2040)  # prefill perf r3: occ2 vs v2 by rows -> MG_GEMM_V2_FROM_GU / _DOWN
+V2_OF = {'occ2': 0, 'v2': 1, 'v2s6': 2, 'v2k2': 3, 'v2mb4': 4, 'v2mb5': 5}
 
 
 def bench_gemm(dev, out_path=BENCH_GEMM_OUT, T=2040):
@@ -2870,7 +3157,7 @@ def bench_gemm(dev, out_path=BENCH_GEMM_OUT, T=2040):
             tf = 2.0 * N * K * T / 1e12
             r, want = dict(name=f'{name} {N}x{K} T={T}', tflop=round(tf, 4)), None
             for cfg, kv in GEMM_CFGS:
-                if cfg in ('occ2', 'v2', 'v2s6') and not a4:
+                if cfg in A4_ONLY and not a4:
                     continue
                 with env(**kv):
                     us = bn.us(fn, True, reps=10)
@@ -2890,6 +3177,19 @@ def bench_gemm(dev, out_path=BENCH_GEMM_OUT, T=2040):
             for c in ('v2', 'v2s6'):  # prefill perf r2: speedup over occ2 (today's default)
                 if c + '_us' in r:
                     r['x_' + c + '_vs_occ2'] = round(r['occ2_us'] / r[c + '_us'], 3)
+            for c in ('v2k2', 'v2mb4', 'v2mb5'):  # prefill perf r3: speedup over v2 (r2's default)
+                if c + '_us' in r:
+                    r['x_' + c + '_vs_v2'] = round(r['v2_us'] / r[c + '_us'], 3)
+            if not a4:  # prefill perf r3: MG_PROJ_FP8 (act_quant8 + gemm_w4a16_x8; new numerics, not compared)
+                x8, g8 = torch.empty(T, K, dtype=U8, device=dev), torch.empty(T, device=dev)
+                fq = lambda: ops.act_quant8(X, x8, g8)  # noqa: E731
+                f8 = lambda: ops.gemm_w4a16_x8(pc, ps, x8, g8, 0.01, 3, out)  # noqa: E731
+                fq()
+                r['x8_quant_us'], r['x8_gemm_us'] = round(bn.us(fq, True, reps=10), 1), round(bn.us(f8, True, reps=10), 1)
+                r['x8_us'] = round(r['x8_quant_us'] + r['x8_gemm_us'], 1)
+                r['x8_tflops'] = round(tf / (r['x8_gemm_us'] * 1e-6))
+                r['x_x8'] = round(r['new_us'] / r['x8_us'], 3)
+                del x8, g8
             rows.append(r)
             print('  ' + '  '.join(f'{k} {v}' for k, v in r.items()), flush=True)
             del pc, ps, out
@@ -2898,16 +3198,51 @@ def bench_gemm(dev, out_path=BENCH_GEMM_OUT, T=2040):
     occ = (1 if best['gu'] == 'occ2' else 0) | (2 if best['down'] == 'occ2' else 0)
     print(f'  layer GEMMs old {sum(r["old_us"] for r in rows):.0f} us, new {sum(r["new_us"] for r in rows):.0f} us; '
           f'suggested MG_GEMM_OCC2={occ} (occ2 only where >= 2% faster)', flush=True)
-    v2best = min(('occ2', 'v2', 'v2s6'), key=lambda c: sum(r[c + '_us'] for r in rows[:2]))
-    v2 = {'occ2': 0, 'v2': 1, 'v2s6': 2}[v2best]
-    print(f'  prefill perf r2: gu+down occ2 {sum(r["occ2_us"] for r in rows[:2]):.0f} us, v2 '
-          f'{sum(r["v2_us"] for r in rows[:2]):.0f}, v2s6 {sum(r["v2s6_us"] for r in rows[:2]):.0f}; '
-          f'suggested MG_GEMM_V2={v2}', flush=True)
+    # prefill perf r3: the fastest gu + down config among v1-occ2 and every v2 form (a config that failed its
+    # bit check is never suggested)
+    bad_cfg = {lab.split(': ')[1].split(' ==')[0] for lab, ok, _ in checks if not ok}
+    v2best = min((c for c in V2_OF if c not in bad_cfg), key=lambda c: sum(r[c + '_us'] for r in rows[:2]))
+    v2 = V2_OF[v2best]
+    print('  prefill perf r3: gu+down ' + ', '.join(f'{c} {sum(r[c + "_us"] for r in rows[:2]):.0f} us' for c in V2_OF)
+          + f'; suggested MG_GEMM_V2={v2}', flush=True)
+    for r in rows[2:]:
+        print(f'  {r["name"].split()[0]}: W4A16 {r["new_us"]} us, MG_PROJ_FP8 {r["x8_us"]} us (quant '
+              f'{r["x8_quant_us"]} + gemm {r["x8_gemm_us"]} = {r["x8_tflops"]} TF): x{r["x_x8"]}', flush=True)
+    # prefill perf r3: v1 + OCC2 vs the suggested v2 form by rows (decode buckets <= 256 rows, mixed 512, chunks 2040)
+    sweep, v2_from, kv2 = [], {}, dict(GEMM_CFGS)[[c for c, n in V2_OF.items() if n == max(v2, 1)][0]]
+    with torch.no_grad():
+        for name, N, K, epi in (('gu', 2 * F, H, me.EPI_SWIGLU), ('down', H, F, me.EPI_PLAIN)):
+            pc, ps = _rand_w(dev, N, K, True, epi == me.EPI_SWIGLU, ops=ops)
+            for t in V2_SWEEP_T:
+                A = torch.randint(0, 256, (t, K // 2), dtype=U8, device=dev)
+                AS = torch.randint(0x30, 0x40, (t, K // 16), dtype=U8, device=dev)
+                GS = torch.ones(t, device=dev)
+                out = torch.empty(t, N // 2, dtype=BF, device=dev) if epi == me.EPI_SWIGLU else torch.empty(t, N, device=dev)
+                amax = torch.empty(t, N // 256, device=dev) if epi == me.EPI_SWIGLU else None
+                fn = lambda: ops.gemm_w4a4(pc, ps, A, AS, GS, 0.01, epi, out, amax, me.GEMM_PREFILL)  # noqa: E731
+                r, got = dict(name=name, T=t), {}
+                for cfg, kv in (('occ2', dict(GEMM_CFGS)['occ2']), ('v2', kv2)):
+                    with env(**kv):
+                        r[cfg + '_us'] = round(bn.us(fn, True, reps=10), 1)
+                        out.zero_()
+                        fn()
+                        got[cfg] = out.clone()
+                checks.append(exact(f'{name} T={t}: v2 == occ2', got['v2'], got['occ2']))
+                sweep.append(r)
+                print(f'  {name} T={t}: occ2 {r["occ2_us"]} us, v2 (MG_GEMM_V2={max(v2, 1)}) {r["v2_us"]} us', flush=True)
+            rs = [r for r in sweep if r['name'] == name]
+            v2_from[name] = next((r['T'] for i, r in enumerate(rs) if all(q['v2_us'] < q['occ2_us'] for q in rs[i:])),
+                                 1 << 30)
+            del pc, ps
+            torch.cuda.empty_cache()
+    print(f'  suggested MG_GEMM_V2_FROM_GU={v2_from["gu"]} MG_GEMM_V2_FROM_DOWN={v2_from["down"]} (v2 faster at every '
+          f'swept T from there)', flush=True)
     for c in checks:
         print(f'  [{"PASS" if c[1] else "FAIL"}] {c[0]}: {c[2]}', flush=True)
     with open(out_path, 'w') as f:
-        json.dump(dict(rows=rows, suggested_occ2=occ, suggested_v2=v2, checks=[dict(label=a, ok=b, detail=c) for a, b, c in checks]),
-                  f, indent=1)
+        json.dump(dict(rows=rows, suggested_occ2=occ, suggested_v2=v2, v2_sweep=sweep,
+                       suggested_v2_from_gu=v2_from['gu'], suggested_v2_from_down=v2_from['down'],
+                       checks=[dict(label=a, ok=b, detail=c) for a, b, c in checks]), f, indent=1)
     bad = sum(not ok for _, ok, _ in checks)
     print(f'{"ALL PASS" if not bad else f"{bad} FAILED"} -> {os.path.relpath(out_path, ROOT)}')
     return 1 if bad else 0
@@ -2930,6 +3265,8 @@ def main():
     ap.add_argument('--attn-prof', action='store_true',
                     help='clock()-instrumented attention kernels, per-phase cycles -> data/gpu_attn_prof.json')
     ap.add_argument('--bench-gemm', action='store_true', help='prefill GEMMs old vs new -> data/gpu_bench_gemm.json')
+    ap.add_argument('--bench-decode', action='store_true',
+                    help='decode r4: round 3 vs r4 decode GEMMs / edges / layers -> data/gpu_bench_decode.json')
     args = ap.parse_args()
     cases = selected(args)
     if args.list and args.bench:
@@ -2964,6 +3301,8 @@ def main():
         return bench_cold(torch.device('cuda'))
     if args.bench_gemm:
         return bench_gemm(torch.device('cuda'))
+    if args.bench_decode:
+        return bench_decode(torch.device('cuda'))
     if args.ncu_target:
         return ncu_target(torch.device('cuda'), args.ncu_target)
     if args.attn_prof:

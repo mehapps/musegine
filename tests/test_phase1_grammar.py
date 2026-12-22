@@ -344,3 +344,36 @@ def test_raw_utf8(tok):
     r = Request(Prompt([1]), tok, max_tokens=50, raw=True, emit=lambda k, v: evs.append(v))
     feed(r, tok, 'é 🚀 日本語<|eot|>')
     assert ''.join(e[2] for e in evs if e[0] == 'text') == 'é 🚀 日本語' and r.stats['finish_reason'] == 'stop'
+
+
+def test_draft_states(tok):
+    """Host + tools spec: grammar.Drafts forks never move the request's Turn; jump() = the forced continuation (one-token
+    masks, then xgrammar's forced string); spec.tree over grammar states never holds a refused node, follows a node
+    with its one-token-mask run, and gram.states[i] is row i's state (the anchor, then each node after its path)."""
+    import spec
+    c = G.Turn(G.compile_turn(tok, {'get_weather': W}, 'get_weather', max_tokens=200))
+    drive(tok, c, ' to=self<|message|>ok<|eom|>')
+    g = G.Drafts(c)
+    assert G.single(g.mask(g.root)) == START  # (strict: the next message must open)
+    j = g.jump(g.root, 12)
+    assert j[0] == START and c.state == 'gap' and len(j) >= 2
+    want = tok.encode('<|start|>assistant to=get_weather<|message|>')
+    assert j[:2] == want[:2], (tok.decode(j), tok.decode(want))
+    assert g.jump(g.root, 12, exact=True) == [START]
+    assert g.child(g.root, EOT) is None and g.child(g.root, START) is not None
+    # a tree from a lattice whose row 0 holds refused candidates and START
+    k = 6
+    cand = torch.randint(1000, 90000, (k, 16), generator=torch.Generator().manual_seed(0))
+    cand[0, 5] = START
+    S = torch.randn(k, 16, 16, generator=torch.Generator().manual_seed(1))
+    ids, par, dep = spec.tree(cand, S, 15, gram=g)
+    assert len(g.states) == len(ids) + 1 and g.states[0] is g.root
+    assert ids[0] == START and par[0] == -1
+    for i, (t, p) in enumerate(zip(ids, par)):  # every node: allowed after its parent's state, states chain
+        ps = g.states[p + 1]
+        assert G.allowed(g.mask(ps), t) and g.child(ps, t) is g.states[i + 1]
+        assert dep[i] == (0 if p < 0 else dep[p] + 1)
+    assert c.state == 'gap' and c.m is None  # (the request's own Turn never moved)
+    # unconstrained: the same lattice tree as without gram
+    assert spec.tree(cand, S, 15) == spec.tree(cand, S, 15, gram=G.Drafts(G.Turn(G.compile_turn(tok, None,
+                                                                                        think_budget=10 ** 6))))

@@ -14,6 +14,8 @@
     python spec_eval.py trees              tree speculation (ARCHITECTURE §8 "tree spec") from lattice.pt: tokens per
                                            round of linear vs best-first trees of 16 / 32 rows (+ prompt-lookup chains)
                                            and the expected B=1 tok/s from data/verify_cost.json and window spec #3
+    python spec_eval.py gtrees             host + tools spec: the constrained recordings (tool calls, json) under their
+                                           grammar: linear vs jump-forward vs trees with / without grammar states
 
 Target is ref.py's layer math with a KV cache (run_layer_cached mirrors ref.run_layer; tests check it equals
 ref.forward), so verify rows and their taps come out of the same fp32 reference. Files go to $MG_SPEC_DIR
@@ -663,6 +665,73 @@ def trees_cmd():
             print(f"{name:24s} " + " ".join(row))
 
 
+def gtrees_cmd():
+    """Host + tools spec (ARCHITECTURE §8): the constrained recordings (tool calls: the header + call grammar of their
+    tools; json_extract: its response_format), teacher-forced at every anchor from lattice.pt, tokens per round of:
+    linear 15 (what a grammar request verified before), the jump-forward run alone (no drafter), a 15-node tree
+    without the grammar, and a 15-node tree over grammar states (refused candidates pruned, forced runs inserted)."""
+    import grammar
+    from chat.tok import Tok
+    tok = Tok(dflash2.TARGET)
+    lat = torch.load(os.path.join(OUT, "lattice.pt"), weights_only=False)
+    jobs = {(j["name"], j["T"]): j for j in torch.load(os.path.join(OUT, "gen.pt"), weights_only=False)}
+    P = prompts()
+    shapes = ("linear 15", "jump only", "tree 15", "tree 15 + grammar", "tree 31 + grammar")
+    res, forced, ms = {}, [0, 0], []
+    for key, L in lat.items():
+        name, T = key
+        if T != 0.0 or name not in ("tool_call", "tool_result", "json_extract"):
+            continue
+        _, _, tools, kw = P[name]
+        ts = grammar.compile_turn(tok, tools={t["function"]["name"]: t["function"]["parameters"] for t in tools or ()},
+                                  response_format=kw.get("response_format"))
+        j = jobs[key]
+        ids = _turn(j)
+        chk = grammar.Turn(ts)  # (recorded without the grammar: the text ends where it leaves it)
+        for e, t in enumerate(ids[j["P"]:]):
+            try:
+                chk.accept(t)
+            except RuntimeError:
+                print(f"{name}: leaves the grammar at output token {e}")
+                ids = ids[:j["P"] + e]
+                break
+        turn = grammar.Turn(ts)
+        for p in range(j["P"], L["anchors"][0] + 1):  # the state after the first anchor
+            turn.accept(ids[p])
+        for i, p in enumerate(L["anchors"]):
+            if p + 1 >= len(ids):
+                break
+            if i:
+                turn.accept(ids[p])
+            truth = ids[p + 1:]
+            cand, S = L["cand"][i], L["S"][i]
+            g = grammar.Drafts(turn)
+            forced[0] += grammar.single(g.mask(g.root)) is not None
+            forced[1] += 1
+            for sh in shapes:
+                if sh == "linear 15":
+                    k = kept_list(truth, Drafter_walk(cand, S)[:15])
+                elif sh == "jump only":
+                    k = kept_list(truth, g.jump(g.root, 15))
+                else:
+                    t0 = time.perf_counter()
+                    n = 31 if "31" in sh else 15
+                    t_ids, par, dep = spec.tree(cand, S, n, gram=g if "grammar" in sh else None)
+                    if sh == "tree 15 + grammar":
+                        ms.append((time.perf_counter() - t0) * 1e3)
+                    k = len(spec.tree_accept(par, t_ids, lambda node: truth[0] if node < 0 else
+                                             (truth[dep[node] + 1] if dep[node] + 1 < len(truth) else -1)))
+                res.setdefault((name, sh), []).append(1 + k)
+    print(f"anchors whose next token is grammar-forced (one-token mask): {forced[0]} / {forced[1]}")
+    print(f"tree 15 + grammar build: {sum(ms) / len(ms):.2f} ms mean, {max(ms):.2f} max (host, CPU)")
+    names = sorted({n for n, _ in res})
+    print(f"{'shape':20s} " + " ".join(f"{n:>14s}" for n in names) + f" {'all':>8s}")
+    for sh in shapes:
+        allv = [x for n in names for x in res[(n, sh)]]
+        print(f"{sh:20s} " + " ".join(f"{sum(res[(n, sh)]) / len(res[(n, sh)]):14.2f}" for n in names) +
+              f" {sum(allv) / len(allv):8.2f}")
+
+
 def kept_list(truth, d):
     n = 0
     while n < len(d) and n < len(truth) and d[n] == truth[n]:
@@ -689,3 +758,5 @@ if __name__ == "__main__":
         lattice_cmd()
     elif cmd == "trees":
         trees_cmd()
+    elif cmd == "gtrees":
+        gtrees_cmd()

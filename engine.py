@@ -41,7 +41,6 @@ selection and the context extend are graphed per bucket.
     eng = Engine()   # env: MG_MODEL, MG_EDIT, MG_DRAFTER, MG_SPEC, MG_CACHE_DIR, MG_POOL_TOKENS, MG_SLOTS, MG_THREADS,
                      #      MG_CHUNK, MG_DEVICE, MG_GRAPHS, MG_VRAM_MARGIN_GB, MG_GEMM_CC, MG_PDL
 """
-import copy
 import ctypes
 import os
 import tempfile
@@ -51,10 +50,12 @@ import warnings
 import weakref
 from types import SimpleNamespace
 
+import numpy as np
 import torch
 
 import dflash2
 import engine_api as ea
+import grammar
 import kvpool
 import media
 import ref
@@ -272,6 +273,7 @@ class DecodeBuf:
         self.di, self.df = torch.zeros_like(self.hi, device=dev), torch.zeros_like(self.hf, device=dev)
         self.tbl = torch.zeros(slots, pages, dtype=torch.long, device=dev) if tbl is None else tbl
         self.logits = torch.empty(rows or slots * self.W, V, device=dev)
+        self.held = [None] * slots  # (kvpool Table, pages) each page-table row holds (Engine._prep)
 
     def tensors(self):
         return {'hi': self.hi, 'hf': self.hf, 'di': self.di, 'df': self.df, 'tbl': self.tbl, 'logits': self.logits}
@@ -313,11 +315,12 @@ class DevSampler:
         if hasattr(self.ops, 'register'):  # (emulated ops resolve the pointer arrays through these)
             self.ops.register(self.bias)
             self.ops.register(self.dm)
-        self.scratch_bits = None
         self.host = self.rows = 0  # (counters: requests sampled on the host / device rows)
 
     def masks(self, r, d):
-        """Grammar bitmask per row of anchor + drafts d (None = unconstrained), or False (not computable)."""
+        """Grammar bitmask per row of anchor + drafts d (None = unconstrained), or False (not computable): the state
+        after each row's own path (tree spec: the tree's node states, spec.tree with grammar; linear: d[:j]), on forks
+        of the request's constraint (grammar.Drafts; this round's from Engine._propose when it made one)."""
         c0 = r.cons
         if c0 is None:
             return [None] * (len(d) + 1)
@@ -325,23 +328,19 @@ class DevSampler:
             if not d:
                 m = c0.mask()
                 return [None if m is None else m.clone()]
-            c = copy.copy(c0)
-            c.head = bytearray(c0.head)
-            if c0.m is not None:
-                c.m = c0.m.fork()
-            if self.scratch_bits is None:
-                self.scratch_bits = c0._bits.clone()
-            c._bits = self.scratch_bits
-            out = []
-            for t in d:
-                m = c.mask()
-                out.append(None if m is None else m.clone())
-                if m is not None and not ((int(m[t >> 5]) >> (t & 31)) & 1):
-                    break  # row j can't sample d[j]: the rows after it are never used
-                c.accept(t)
+            sp = r._sp
+            g = sp.gram if sp is not None and sp.gram is not None else grammar.Drafts(c0)
+            if sp is not None and sp.tree is not None:
+                states = g.states
+                assert len(states) == len(d) + 1
             else:
-                m = c.mask()
-                out.append(None if m is None else m.clone())
+                states, st = [g.root], g.root
+                for t in d:
+                    st = g.child(st, t)
+                    if st is None:
+                        break  # row j can't sample d[j]: the rows after it are never used
+                    states.append(st)
+            out = [g.mask(st) for st in states]
             return out + [out[-1]] * (len(d) + 1 - len(out))
         except Exception:
             return False
@@ -382,17 +381,19 @@ class DevSampler:
                     self.bias[r.slot].copy_(row)
                     self.owner[r.slot] = r
                 bp = self.bias[r.slot].data_ptr()
-            base = g.brow * W + len(ids) - len(d) - 1
-            dep = g.tree[0] if g.tree is not None else range(len(d) + 1)  # tree spec: a row samples step out + depth
-            for j in range(len(d) + 1):
-                i = base + j
-                nf[0, i], nf[1, i], nf[2, i] = sp.temperature, sp.top_p, sp.min_p
-                nk[0, i], nk[1, i] = sp.top_k, -1 if lp is None else lp
-                nl[0, i], nl[1, i], nl[2, i] = sp.seed & ((1 << 63) - 1), len(r.out) + dep[j], bp
-                if len(r.out) + dep[j] < sp.min_tokens:
-                    nb[i, :len(ban)] = ban
-                if ms[j] is not None:
-                    self.nm[i] = ms[j].numpy()
+            k = len(d) + 1
+            base = g.brow * W + len(ids) - k
+            rs = slice(base, base + k)  # (host + tools spec: one slice write per field, not per row)
+            step = len(r.out) + (np.asarray(g.tree[0]) if g.tree is not None else np.arange(k))  # tree: out + depth
+            nf[0, rs], nf[1, rs], nf[2, rs] = sp.temperature, sp.top_p, sp.min_p
+            nk[0, rs], nk[1, rs] = sp.top_k, -1 if lp is None else lp
+            nl[0, rs], nl[1, rs], nl[2, rs] = sp.seed & ((1 << 63) - 1), step, bp
+            if len(r.out) < sp.min_tokens:
+                nb[base + np.flatnonzero(step < sp.min_tokens), :len(ban)] = ban
+            for j, m in enumerate(ms):
+                if m is not None:
+                    i = base + j
+                    self.nm[i] = m.numpy()
                     nl[3, i] = self.dm.data_ptr() + i * self.words * 4
                     any_m = True
             any_lp |= lp is not None
@@ -415,13 +416,15 @@ class DevSampler:
         if any_lp:
             for h, dv in zip(self.hlp, (self.lpt, self.lpi, self.lpv)):
                 h[:n].copy_(dv[:n], non_blocking=True)
+        self.eng._mark('stage')
         if nb_ is not None:
             nb_.synchronize()
+        self.eng._mark('wait')
         tok = self.htok.numpy()
         out = [None] * len(rows)
         for gi, base, k, lp in plan:
             if lp is None:
-                res = [(int(t), None) for t in tok[base:base + k]]
+                res = [(t, None) for t in tok[base:base + k].tolist()]
             else:  # (one tolist per block, not two per row: spec perf, host time)
                 lt, li, lv = (self.hlp[0][base:base + k].tolist(), self.hlp[1][base:base + k, :lp].tolist(),
                               self.hlp[2][base:base + k, :lp].tolist())
@@ -433,11 +436,11 @@ class DevSampler:
 
 def spec_summary(entries, gap_max=0.05):
     """Per-round accounting of Engine.sstats (decode steps without a prefill riding along), by step kind: 'draft'
-    (a drafter round ran), 'copy' (copied drafts only), 'plain'. Per kind: steps, emitted tokens per step, drafts
-    verified per request round (m) and kept, verify bucket W, and ms per step: drafter round (d), verify forward (v),
-    sampler (s), drafter extend (e) as GPU spans (CUDA events; host wall on the CPU paths), wall = Engine.step,
-    gap = scheduler time to the next step (<= gap_max s), host = wall + gap - (d + v + s + e) (the GPU idles or
-    the host waits on it). tok_s = emitted tokens / (wall + gap) over all steps."""
+    (a drafter round ran), 'copy' (copied drafts only), 'jump' (grammar-forced drafts only), 'plain'. Per kind:
+    steps, emitted tokens per step, drafts verified per request round (m) and kept, verify bucket W, and ms per step:
+    drafter round (d), verify forward (v), sampler (s), drafter extend (e) as GPU spans (CUDA events; host wall on
+    the CPU paths), wall = Engine.step, gap = scheduler time to the next step (<= gap_max s), host = wall + gap -
+    (d + v + s + e) (the GPU idles or the host waits on it). tok_s = emitted tokens / (wall + gap) over all steps."""
     def span(marks, a, b):
         t = dict(marks)
         if a not in t or b not in t:
@@ -451,7 +454,8 @@ def spec_summary(entries, gap_max=0.05):
         gap = rows[i + 1]['t0'] - e['t1'] if i + 1 < len(rows) else 0.0
         gap = gap if 0 <= gap <= gap_max else 0.0
         kind = 'draft' if any(t == 'd0' for t, _ in e['marks']) else \
-            'copy' if any(k == 'copy' for k, _, _ in e['reqs']) else 'plain'
+            'copy' if any(k == 'copy' for k, _, _ in e['reqs']) else \
+            'jump' if any(k == 'jump' for k, _, _ in e['reqs']) else 'plain'
         k = kinds.setdefault(kind, dict(steps=0, tok=0, req=0, m=0, kept=0, W=0, d=0.0, v=0.0, s=0.0, e=0.0,
                                         wall=0.0, gap=0.0))
         ms = {x: span(e['marks'], x + '0', x + '1') for x in 'dvse'}
@@ -482,13 +486,59 @@ def spec_summary(entries, gap_max=0.05):
 def fmt_spec(s):
     """One log line per step kind of a spec_summary."""
     lines = [f"{s['steps']} steps, {s['tokens']} tokens, {s['tok_s']} tok/s (wall + gap)"]
-    for kind in ('draft', 'copy', 'plain'):
+    for kind in ('draft', 'copy', 'jump', 'plain'):
         if kind in s:
             r = s[kind]
             lines.append(f"{kind}: {r['steps']} steps, {r['tok_per_step']} tok/step, m {r['m']} kept {r['kept']} "
                          f"W {r['W']}; ms/step d {r['d_ms']} v {r['v_ms']} s {r['s_ms']} e {r['e_ms']} "
                          f"host {r['host_ms']} (wall {r['wall_ms']} + gap {r['gap_ms']})")
     return lines
+
+
+STEP_PHASES = ('propose', 'prep', 'launch', 'stage', 'wait', 'feed', 'extend', 'poll')
+
+
+def step_summary(entries, gap_max=0.05):
+    """Per-step host accounting of Engine.tstats (MG_STEP_STATS; host + tools spec, ARCHITECTURE §8), by (prefill
+    riding along or not, decoding requests B). Engine.step's phases, in order, as host wall ms (perf_counter marks):
+    propose (drafter round incl. its readback, copies, trees), prep (decode buffers), launch (model forward: meta fill
+    + graph replay / eager launches; CPU paths: the whole forward), stage (sampler staging + launch), wait (the
+    sampler's synchronize: the GPU still running the step), feed (Request.feed per token, acceptance, tree moves),
+    extend (drafter extend launch), poll (kvpool / host I/O); gap = scheduler time to the next step (<= gap_max s).
+    host = wall + gap - wait: the time the GPU sits idle on the host (on the CUDA path the forward is async, so
+    everything but wait). tok_s = emitted tokens / (wall + gap)."""
+    out = {}
+    for i, e in enumerate(entries):
+        nx = entries[i + 1] if i + 1 < len(entries) else None
+        gap = nx['t0'] - e['t1'] if nx is not None else 0.0
+        gap = gap if 0 <= gap <= gap_max else 0.0
+        k = out.setdefault(('pf' if e['pf'] else 'dec', e['B']), dict(steps=0, tok=0, wall=0.0, gap=0.0, W=0,
+                                                                        **{p: 0.0 for p in STEP_PHASES}))
+        k['steps'] += 1
+        k['tok'] += e['tok']
+        k['W'] += e['W']
+        k['wall'] += (e['t1'] - e['t0']) * 1e3
+        k['gap'] += gap * 1e3
+        t = e['t0']
+        for tag, x in e['ph']:
+            k[tag] += (x - t) * 1e3
+            t = x
+    res = {}
+    for (kind, B), k in sorted(out.items()):
+        n = k['steps']
+        r = dict(steps=n, tok_per_step=round(k['tok'] / n, 2), W=round(k['W'] / n, 1),
+                 tok_s=round(k['tok'] / (k['wall'] + k['gap']) * 1e3, 1) if k['wall'] + k['gap'] else 0.0)
+        r.update({p: round(k[p] / n, 3) for p in STEP_PHASES + ('wall', 'gap')})
+        r['host'] = round((k['wall'] + k['gap'] - k['wait']) / n, 3)
+        res[f'{kind} B={B}'] = r
+    return res
+
+
+def fmt_steps(s):
+    """One log line per (kind, B) of a step_summary."""
+    return [f"{key}: {r['steps']} steps, {r['tok_per_step']} tok/step, W {r['W']}, {r['tok_s']} tok/s; ms/step "
+            + ' '.join(f"{p} {r[p]}" for p in STEP_PHASES) + f" | wall {r['wall']} + gap {r['gap']}, host {r['host']}"
+            for key, r in s.items()]
 
 
 class Engine(ea.Engine):
@@ -510,6 +560,8 @@ class Engine(ea.Engine):
         self.slots = slots or int(os.environ.get('MG_SLOTS', 4))
         self.spec = SPEC if spec is None else spec
         self.sstats = [] if os.environ.get('MG_SPEC_STATS', '0') != '0' else None  # spec perf: per-step records
+        self.tstats = [] if os.environ.get('MG_STEP_STATS', '0') != '0' else None  # host phases per step
+        self._ph = None
         dpath = os.environ.get('MG_DRAFTER', model_dir + '-assistant') if drafter is None else drafter
         dpath = dpath if self.spec and dpath and os.path.isdir(dpath) else None
         if cuda and self.device != 'emu':  # weights + the smallest pool must fit before anything is loaded
@@ -565,7 +617,7 @@ class Engine(ea.Engine):
                 self.dr.attach(drings)
                 self.drings = drings[:self.slots]
             self.samp = DevSampler(self, dev, bmax * W)
-            self.graph_s = c.capture_all()
+            self.graph_s = c.capture_all()  # (decode buckets <= 256 rows get v1 + OCC2 by T in ops_gemm.cu: prefill perf r3)
             if dev.type == 'cuda':  # (bytes parks may hold: what is free now, less MG_PARK_FREE_GB)
                 torch.cuda.synchronize(dev)
                 self.park_cap = max(0, torch.cuda.mem_get_info(dev)[0] - int(PARK_FREE))
@@ -591,6 +643,10 @@ class Engine(ea.Engine):
     @property
     def parked(self):
         return self.pool.parks
+
+    def close(self):
+        """Shutdown (scheduler thread stopped): kept parks and their pages to SSD, every queued write lands."""
+        self.pool.close()
 
     # ------------------------------------------------------------------------------------------------ admission
     def can_start(self, r):
@@ -650,7 +706,15 @@ class Engine(ea.Engine):
         self.drop_parked(r)  # (a resumed preemption: its park did its job; qwengine's rule)
 
     # ------------------------------------------------------------------------------------------------ steps
+    def _mark(self, tag):
+        """MG_STEP_STATS: the end of a host phase of this step (step_summary)."""
+        if self._ph is not None:
+            self._ph.append((tag, time.perf_counter()))
+
     def step(self, prefill, n, decode):
+        if self.tstats is not None:
+            t_in, self._ph = time.perf_counter(), []
+            n_out = sum(len(r.out) for r in decode) + (len(prefill.out) if prefill is not None else 0)
         if decode and self.on_launch is not None:
             self.on_launch()
         pf = None
@@ -673,8 +737,12 @@ class Engine(ea.Engine):
             t0 = time.perf_counter()
             if cu is not None:
                 cu.prof = []
-        rows = self._prep(dec, self._propose(dec))
+        drafts = self._propose(dec)
+        self._mark('propose')
+        rows = self._prep(dec, drafts)
+        self._mark('prep')
         pf = self._forward(prefill, pf, [g for *_, g in rows])
+        self._mark('launch')
         # decode / verify rows: sample in order, keep drafts while the sample equals the draft
         dev = self.samp.run(rows) if self.samp is not None and rows else None
         ext, o = [], 0
@@ -711,13 +779,15 @@ class Engine(ea.Engine):
                 ext.append((r._s, n0, g.taps[:k]))
             if rec is not None:
                 last = r._sp.last if r._sp is not None else None
-                rec.append(('copy' if d and last and last[0] == 'copy' else 'draft' if d else 'plain', len(d),
-                            len(r.out) - k0))
+                kind = last[0] if d and last and last[0] in ('copy', 'jump') else 'draft' if d else 'plain'
+                rec.append((kind, len(d), len(r.out) - k0))
             if r._sp is not None and len(r.out) > k0:
                 r._sp.commit(None, d, r.out[k0:])
+        self._mark('feed')
         if pf is not None and pf.taps is not None:
             ext.append((prefill._s, pf.pos0, pf.taps))
         self._extend(ext)
+        self._mark('extend')
         if rec is not None:
             self.sstats.append(dict(t0=t0, t1=time.perf_counter(), pf=pf is not None, reqs=rec,
                                     W=cu.last[1] if cu is not None else 0, marks=cu.prof if cu is not None else []))
@@ -738,6 +808,22 @@ class Engine(ea.Engine):
         self.pool.poll()
         if isinstance(self.pool.io, CudaHostIO):
             self.pool.io.poll()
+        if self._ph is not None:
+            self._mark('poll')
+            n_out = sum(len(r.out) for r in decode) + (len(prefill.out) if prefill is not None else 0) - n_out
+            self.tstats.append(dict(t0=t_in, t1=self._ph[-1][1], pf=prefill is not None, B=len(dec), tok=n_out,
+                                    W=self.m.cuda.last[1] if self.m.cuda is not None and dec else 0, ph=self._ph))
+            self._ph = None
+            del self.tstats[:-100000]
+
+    def step_report(self, reset=True):
+        """MG_STEP_STATS: step_summary of the steps recorded since the last reset (None when stats are off)."""
+        if self.tstats is None:
+            return None
+        out = step_summary(self.tstats)
+        if reset:
+            self.tstats = []
+        return out
 
     def _forward(self, prefill, pf, dg):
         """The step's forward; CUDA OOM recovery (module doc). -> pf, or None if the prefill was restarted."""
@@ -814,14 +900,17 @@ class Engine(ea.Engine):
             if sp is not None and len(r.pending) == 1:
                 left = min(r.max_tokens - len(r.out), len(r._s.tbl.pages) * kvpool.PAGE - r._n)
                 sp.ctx = r._n  # (verify costs grow with context: spec.verify_cost)
-                sp.tree_n = self.m.cuda.tree if self._tree_ok(r) else 0
+                # decode r4: 31 nodes at B = 1 while the 32-row verify is cheap enough, else 15 (spec.tree_size)
+                sp.tree_n = spec.tree_size(len(dec), r._n, self.m.cuda.tree) if self._tree_ok(r) else 0
+                # host + tools spec: grammar states of this round's draft rows (tree pruning, forced runs, row masks)
+                sp.gram = grammar.Drafts(r.cons) if hasattr(r.cons, 'fork') else None
                 go, plan = sp.prep(r.pending[0], left)
                 s = r._s
                 if go and s.dring is not None and s.dn == r._n:
                     want.append((len(plans), (s, r.pending[0], r.sp.temperature, r.sp.seed, len(r.out))))
             elif sp is not None:  # (an injected tool-search output runs first: no drafts this step)
                 sp.look.extend(r.pending)
-                sp.last = None
+                sp.last = sp.tree = sp.gram = None
             plans.append(plan)
         drafts = [None] * len(dec)
         if want:
@@ -837,12 +926,13 @@ class Engine(ea.Engine):
     def _tree_ok(self, r):
         """Tree spec: this request's drafts may form a tree (ARCHITECTURE §8 "tree spec"): the CUDA decode block with
         per-row ancestor masks, a decode-buffer slot, and rows the device samples with no state carried between them
-        (no grammar, no penalties; DevSampler.run). Others verify linear drafts."""
+        but the grammar's (no penalties; DevSampler.run). A grammar request's tree is built over its grammar states,
+        each row masked by its own path's state (host + tools spec). Others verify linear drafts."""
         c, sp = self.m.cuda, r.sp
         return (c is not None and c.tree and self.samp is not None and r.slot is not None and r.slot < self.slots
                 and r._n < spec.TREE_CTX
-                and r.cons is None and sp.repetition == 1.0 and not sp.frequency and not sp.presence
-                and len(r.stop_ids) + 2 <= NBAN and (sp.logprobs or 0) <= LP_MAX)
+                and (r.cons is None or hasattr(r.cons, 'fork')) and sp.repetition == 1.0 and not sp.frequency
+                and not sp.presence and len(r.stop_ids) + 2 <= NBAN and (sp.logprobs or 0) <= LP_MAX)
 
     def _take_tree(self, r, d, par, sample):
         """Acceptance over a tree (anchor = row 0, drafts d[i] = row i + 1 with parents par): from the anchor, sample
@@ -912,14 +1002,16 @@ class Engine(ea.Engine):
             b.nf[j] = (sp.temperature, sp.top_p, sp.min_p)
             out.append((r, d, ids, j))
             j += 1
-        if j:
+        if j and self.samp is None:  # (the CUDA path reads host ids / positions: model.Cuda._fill)
             b.di[:j].copy_(b.hi[:j], non_blocking=True)
             b.df[:j].copy_(b.hf[:j], non_blocking=True)
         for i, (r, d, ids, g) in enumerate(out):
             if isinstance(g, Rows):
                 continue
             np_ = len(r._s.tbl.pages)
-            b.tbl[g, :np_].copy_(r._s.tbl.t[:np_])
+            if b.held[g] != (r._s.tbl, np_):  # (a table only grows: rows unchanged since the last step stay)
+                b.tbl[g, :np_].copy_(r._s.tbl.t[:np_])
+                b.held[g] = (r._s.tbl, np_)
             n, slot, p0 = int(b.ni[g, b.ROWS]), int(b.ni[g, b.SLOT]), int(b.ni[g, b.POS])  # (host staging: no sync)
             seq = SimpleNamespace(pool=self.pool, tbl=SimpleNamespace(t=b.tbl[g]), ring=self.rings[slot])
             rows = Rows(seq, p0, b.di[g, b.IDS:b.IDS + n], logits='all' if d else 'last', tap=r._s.dring is not None)

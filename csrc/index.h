@@ -197,6 +197,25 @@ MG_HD void f8_vfrag(uint32_t lo, uint32_t hi, uint32_t& even, uint32_t& odd) {
 }
 // head-dim column of P V accumulator o[nd][2 h + e] of lane t: n-tiles 2c / 2c + 1 = even / odd d of 16-d chunk c
 MG_HD int f8_o_col(int nd, int t, int e) { return 16 * (nd >> 1) + 4 * t + 2 * e + (nd & 1); }
+// cold prefill r5: where an fp8 smem state (fold_into_smem<D, true>) keeps column c of row r (c ^ 16 (r & 1): a lane's
+// 4 columns one float4, conflict-free). Every reader of such a state goes through it: fold_smem_smem<D, true> and
+// (cold prefill r11, sliding fp8, whose row state is that smem state) out_row<D, F8, true>.
+MG_HD int f8_st_col(int r, int c) { return c ^ (16 * (r & 1)); }
+// cold prefill r8 (MG_ATTN_FP8X 9 / 10): a V sub-chunk stored transposed, so P V's B fragments come from plain
+// ldmatrix with no byte permutes. 128 rows of 64 B: row (d & 1) 64 + d / 2 (even d first, so the 8 rows a lane group
+// reads are adjacent), 16-byte segment s = key / 16 xor'd with (d / 4) & 3 (8 distinct bank groups a phase), and
+// inside a segment the P V MMA-k order (f8_pv_key: byte 4t + j <-> key 2t + (j & 1) + 8 (j >> 1)).
+MG_HD int f8_vt_off(int key, int d) {
+  const int k = key & 15;
+  return ((d & 1) * 64 + (d >> 1)) * 64 + (((key >> 4) ^ ((d >> 2) & 3)) << 4) + 4 * ((k >> 1) & 3) + 2 * (k >> 3) +
+         (k & 1);
+}
+// lane's row address for the non-trans ldmatrix x4 of k-step kk2, 16-d chunk c: regs 0 / 1 = b0 / b1 of the even-d
+// n-tile 2c, 2 / 3 of the odd 2c + 1 (the registers f8_vfrag builds from ldmatrix.trans at f8_v_key)
+MG_HD int f8_vt_row(int kk2, int c, int lane) {
+  const int m = lane >> 3, r = lane & 7;
+  return (m >> 1) * 4096 + c * 512 + r * 64 + (((2 * kk2 + (m & 1)) ^ (r >> 1)) << 4);
+}
 
 // sin / cos of an fp32 angle for RoPE (kref.rope_tables: angles up to ~1e6 rad). CUDA's cosf / sinf keep a
 // Payne-Hanek slow path in local memory, which the build gate forbids, so: fdlibm-style reduction by pi/2 in double

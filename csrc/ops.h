@@ -30,9 +30,11 @@ inline bool pdl_enabled() {
 // combine release their dependents before their PDL wait instead of after it (1). perf round 3: MG_PDL_EARLY and
 // MG_L2_PF_DEEP_MB defaults back to round 1 (1, 0: measured no gain); MG_ATTN_COOP=3 (default) coop / coop2 per row
 // by the op's coop2_from, 2 coop2 only, 1 coop only.
+// decode r4: MG_GEMM_WS=0 the old W4A16 decode kernel for the GEMM_WS variant bit, MG_PDL_EARLY_COMB=1 the decode
+// combine releases o_proj after its PDL wait (default 2: before it).
 // fp8 prefill attention (default off, KL-gated): MG_ATTN_FP8=1 the global prefill rows' QK^T and P V in e4m3, 2 P V only.
-// cold prefill: MG_ATTN_FP8X (mode 1 with a kvs table; same bits) 2 pipelined v2 kernel (default), 1 two-stage v2, 0 the
-// first fp8 kernel; MG_KV8_MB its e4m3 K / V scratch (default 64).
+// cold prefill: MG_ATTN_FP8X (mode 1 with a kvs table) 3 ping-pong (default), 0-12 the variants listed in
+// ops_attn.cu run_prefill8x (7 / 8 / 10 / 12 their own numerics); MG_KV8_MB its e4m3 K / V scratch (default 64).
 inline int env_int(const char* name, int def) {
   const char* e = std::getenv(name);
   return e && *e ? std::atoi(e) : def;
@@ -94,6 +96,9 @@ void gemm_w4a4(const Tensor& w, const Tensor& ws, const Tensor& a, const Tensor&
                int64_t epi, const Tensor& out, const OptT& amax, int64_t variant);
 void gemm_w4a16(const Tensor& w, const Tensor& ws, const Tensor& x, double ws2, double softcap, int64_t epi,
                 const OptT& bias, const Tensor& out, int64_t variant);
+void act_quant8(const Tensor& x, const Tensor& x8, const Tensor& gs);
+void gemm_w4a16_x8(const Tensor& w, const Tensor& ws, const Tensor& x8, const Tensor& gs, double ws2, int64_t wsh,
+                   const Tensor& out);
 
 void embed_rows(const Tensor& ids, const Tensor& codes, const Tensor& scales, double ws2, double eps, const Tensor& x);
 void prenorm(const Tensor& x, const Tensor& gain, double eps, int64_t mode, const OptT& h, const OptT& codes,

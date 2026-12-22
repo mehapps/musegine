@@ -1,6 +1,7 @@
 """musegine CUDA extension (ARCHITECTURE §3.1): `python setup.py build_ext --inplace` builds musegine_ext/_C*.so
 offline (sm_120a only; no GPU needed). csrc/build_gate.py checks registers / spills / shared memory per kernel."""
 
+import glob
 import os
 import sys
 
@@ -25,6 +26,7 @@ setup(
             library_dirs=[lib] if lib else [],
             extra_compile_args={'cxx': toolchain.CXX_FLAGS, 'nvcc': toolchain.NVCC_FLAGS},
             extra_link_args=link,
+            depends=sorted(glob.glob(os.path.join('csrc', '*.h')) + glob.glob(os.path.join('csrc', '*.cuh'))),  # header edits rebuild
         )
     ],
     cmdclass={'build_ext': BuildExtension.with_options(use_ninja=False)},

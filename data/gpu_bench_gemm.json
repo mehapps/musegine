@@ -3,60 +3,164 @@
   {
    "name": "gu 39936x6656 T=2040",
    "tflop": 1.0845,
-   "old_us": 2827.8,
-   "old_tflops": 384,
-   "new_us": 1530.9,
-   "new_tflops": 708,
-   "occ2_us": 1211.9,
-   "occ2_tflops": 895,
-   "v2_us": 985.3,
-   "v2_tflops": 1101,
-   "v2s6_us": 1027.4,
-   "v2s6_tflops": 1056,
-   "x_new": 1.847,
-   "x_occ2": 2.333,
-   "x_v2_vs_occ2": 1.23,
-   "x_v2s6_vs_occ2": 1.18
+   "old_us": 2829.3,
+   "old_tflops": 383,
+   "new_us": 1524.4,
+   "new_tflops": 711,
+   "occ2_us": 1209.5,
+   "occ2_tflops": 897,
+   "v2_us": 982.9,
+   "v2_tflops": 1103,
+   "v2s6_us": 1028.0,
+   "v2s6_tflops": 1055,
+   "v2k2_us": 960.4,
+   "v2k2_tflops": 1129,
+   "v2mb4_us": 893.7,
+   "v2mb4_tflops": 1213,
+   "v2mb5_us": 878.1,
+   "v2mb5_tflops": 1235,
+   "x_new": 1.856,
+   "x_occ2": 2.339,
+   "x_v2_vs_occ2": 1.231,
+   "x_v2s6_vs_occ2": 1.177,
+   "x_v2k2_vs_v2": 1.023,
+   "x_v2mb4_vs_v2": 1.1,
+   "x_v2mb5_vs_v2": 1.119
   },
   {
    "name": "down 6656x19968 T=2040",
    "tflop": 0.5423,
-   "old_us": 727.7,
-   "old_tflops": 745,
-   "new_us": 727.2,
+   "old_us": 726.7,
+   "old_tflops": 746,
+   "new_us": 726.6,
    "new_tflops": 746,
    "occ2_us": 610.2,
    "occ2_tflops": 889,
-   "v2_us": 544.0,
-   "v2_tflops": 997,
-   "v2s6_us": 561.3,
-   "v2s6_tflops": 966,
-   "x_new": 1.001,
-   "x_occ2": 1.193,
-   "x_v2_vs_occ2": 1.122,
-   "x_v2s6_vs_occ2": 1.087
+   "v2_us": 541.5,
+   "v2_tflops": 1001,
+   "v2s6_us": 560.8,
+   "v2s6_tflops": 967,
+   "v2k2_us": 528.6,
+   "v2k2_tflops": 1026,
+   "v2mb4_us": 476.2,
+   "v2mb4_tflops": 1139,
+   "v2mb5_us": 469.5,
+   "v2mb5_tflops": 1155,
+   "x_new": 1.0,
+   "x_occ2": 1.191,
+   "x_v2_vs_occ2": 1.127,
+   "x_v2s6_vs_occ2": 1.088,
+   "x_v2k2_vs_v2": 1.024,
+   "x_v2mb4_vs_v2": 1.137,
+   "x_v2mb5_vs_v2": 1.153
   },
   {
    "name": "qkvg 8704x6656 T=2040",
    "tflop": 0.2364,
-   "old_us": 1105.2,
+   "old_us": 1104.2,
    "old_tflops": 214,
-   "new_us": 1107.5,
-   "new_tflops": 213,
-   "x_new": 0.998
+   "new_us": 1106.9,
+   "new_tflops": 214,
+   "x_new": 0.998,
+   "x8_quant_us": 27.1,
+   "x8_gemm_us": 757.1,
+   "x8_us": 784.2,
+   "x8_tflops": 312,
+   "x_x8": 1.412
   },
   {
    "name": "o 6656x4096 T=2040",
    "tflop": 0.1112,
-   "old_us": 525.6,
-   "old_tflops": 212,
-   "new_us": 526.1,
-   "new_tflops": 211,
-   "x_new": 0.999
+   "old_us": 525.9,
+   "old_tflops": 211,
+   "new_us": 525.1,
+   "new_tflops": 212,
+   "x_new": 1.002,
+   "x8_quant_us": 16.0,
+   "x8_gemm_us": 345.1,
+   "x8_us": 361.1,
+   "x8_tflops": 322,
+   "x_x8": 1.454
   }
  ],
  "suggested_occ2": 3,
- "suggested_v2": 1,
+ "suggested_v2": 5,
+ "v2_sweep": [
+  {
+   "name": "gu",
+   "T": 64,
+   "occ2_us": 105.1,
+   "v2_us": 338.7
+  },
+  {
+   "name": "gu",
+   "T": 128,
+   "occ2_us": 105.5,
+   "v2_us": 104.5
+  },
+  {
+   "name": "gu",
+   "T": 256,
+   "occ2_us": 170.1,
+   "v2_us": 130.5
+  },
+  {
+   "name": "gu",
+   "T": 512,
+   "occ2_us": 322.1,
+   "v2_us": 239.5
+  },
+  {
+   "name": "gu",
+   "T": 1024,
+   "occ2_us": 607.4,
+   "v2_us": 463.6
+  },
+  {
+   "name": "gu",
+   "T": 2040,
+   "occ2_us": 1215.0,
+   "v2_us": 884.7
+  },
+  {
+   "name": "down",
+   "T": 64,
+   "occ2_us": 130.5,
+   "v2_us": 156.5
+  },
+  {
+   "name": "down",
+   "T": 128,
+   "occ2_us": 135.9,
+   "v2_us": 115.1
+  },
+  {
+   "name": "down",
+   "T": 256,
+   "occ2_us": 143.1,
+   "v2_us": 115.7
+  },
+  {
+   "name": "down",
+   "T": 512,
+   "occ2_us": 223.8,
+   "v2_us": 129.4
+  },
+  {
+   "name": "down",
+   "T": 1024,
+   "occ2_us": 367.3,
+   "v2_us": 288.5
+  },
+  {
+   "name": "down",
+   "T": 2040,
+   "occ2_us": 610.0,
+   "v2_us": 471.9
+  }
+ ],
+ "suggested_v2_from_gu": 128,
+ "suggested_v2_from_down": 128,
  "checks": [
   {
    "label": "gu: new == old",
@@ -99,6 +203,36 @@
    "detail": "bit-exact"
   },
   {
+   "label": "gu: v2k2 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "gu: v2k2 == old (amax)",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "gu: v2mb4 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "gu: v2mb4 == old (amax)",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "gu: v2mb5 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "gu: v2mb5 == old (amax)",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
    "label": "down: new == old",
    "ok": true,
    "detail": "bit-exact"
@@ -119,12 +253,87 @@
    "detail": "bit-exact"
   },
   {
+   "label": "down: v2k2 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "down: v2mb4 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "down: v2mb5 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
    "label": "qkvg: new == old",
    "ok": true,
    "detail": "bit-exact"
   },
   {
    "label": "o: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "gu T=64: v2 == occ2",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "gu T=128: v2 == occ2",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "gu T=256: v2 == occ2",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "gu T=512: v2 == occ2",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "gu T=1024: v2 == occ2",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "gu T=2040: v2 == occ2",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "down T=64: v2 == occ2",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "down T=128: v2 == occ2",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "down T=256: v2 == occ2",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "down T=512: v2 == occ2",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "down T=1024: v2 == occ2",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "down T=2040: v2 == occ2",
    "ok": true,
    "detail": "bit-exact"
   }

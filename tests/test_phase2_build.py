@@ -338,3 +338,101 @@ def test_w4a4_prefill2_sb_and_ldmatrix_conflict_free():
         bsw = 8 * wn + 4
         assert sorted((g * bsw + w) % 32 for g in range(8) for w in range(4)) == list(range(32))
     assert sorted((r * 12 + w) % 32 for r in range(8) for w in range(4)) == list(range(32))
+
+
+def test_w4a16_x8_weight_rounding_is_one_rtne():
+    """prefill perf r3: w4a16_prefill8 forms each weight as f16(e2m1) x f16(scale x 2^-wsh) (__hmul2) and rounds it
+    once to e4m3 (cvt.rn.satfinite.e4m3x2.f16x2). For every e2m1 code, every finite e4m3 scale and wsh 0..3 the f16
+    product is exact (<= 5 significant bits, normal range) and its e4m3 rounding == kref's e4m3s of the fp32 product."""
+    from tests import kref
+    codes = torch.arange(16, dtype=torch.uint8)
+    q = kref.nvfp4_dequant(kref.pack(codes[None]), torch.ones(1, 1).to(kref.F8))[0]  # the 16 e2m1 values
+    sc = torch.arange(0, 0x7f, dtype=torch.uint8).view(kref.F8).float()
+    for wsh in range(4):
+        s = sc * 2.0 ** -wsh
+        assert torch.equal(s.half().float(), s)  # (the kernel's f16x2_bcast of fp32 scale x 2^-wsh)
+        prod32 = q[:, None] * s[None, :]
+        prod16 = q.half()[:, None] * s.half()[None, :]
+        assert torch.equal(prod16.float(), prod32)
+        if wsh == 3:  # (any scale fits the e4m3 range)
+            assert prod32.abs().max() <= 448
+        assert torch.equal(prod16.float().clamp(-448, 448).to(kref.F8).view(torch.uint8),
+                           kref.e4m3s(prod32).view(torch.uint8))
+
+
+def test_w4a16_x8_contract():
+    """prefill perf r3: act_quant8 puts each row's amax on +-448 and is per-row (rows alone == batched);
+    gemm_w4a16_x8 stays within a few % of exact W4A16 (the CPU estimate the gates check on the GPU)."""
+    from tests import kref
+    g = torch.Generator().manual_seed(3)
+    N, K, T = 64, 512, 9
+    codes = torch.randint(0, 256, (N, K // 2), generator=g, dtype=torch.uint8)
+    ws = torch.randint(0x20, 0x7f, (N, K // 16), generator=g, dtype=torch.uint8).view(kref.F8)
+    x = (torch.randn(T, K, generator=g) * torch.logspace(-2, 2, T)[:, None]).to(kref.BF)
+    x8, gs = kref.act_quant8(x)
+    assert torch.equal(x8.float().abs().amax(-1), torch.full((T,), 448.0))
+    x8b, gsb = kref.act_quant8(x[3:5])
+    assert torch.equal(x8b.view(torch.uint8), x8[3:5].view(torch.uint8)) and torch.equal(gsb, gs[3:5])
+    wsh = kref.w8_shift(ws)
+    assert wsh == 3  # (scales up to 448)
+    out = kref.gemm_w4a16_x8(x8, gs, codes, ws, 0.01, wsh)
+    ref = kref.gemm_w4a16(x, codes, ws, 0.01)
+    assert float((out - ref).norm() / ref.norm()) < 0.05
+
+
+def test_w4a4_prefill2mb_barrier_schedule():
+    """prefill perf r3: w4a4_prefill2mb's mbarrier protocol under random thread interleavings (mbarrier phase /
+    try_wait.parity semantics modelled exactly): every stage read sees all threads' copies of that k-step, no copy
+    lands in a stage a thread still reads, and no parity wait passes on a phase one round too old (ABA)."""
+    import random
+    for ST in (4, 5):
+        D = ST - 2
+        for trial in range(60):
+            rng = random.Random(trial)
+            nth, KS = 3, 3 * ST + 2 + trial % 5
+            full_cnt, empty_cnt = [0] * ST, [0] * ST     # arrivals in the current phase
+            full_ph, empty_ph = [0] * ST, [0] * ST       # completed phases
+            copies = [dict() for _ in range(ST)]         # stage -> {thread: step copied}
+            reading = [set() for _ in range(ST)]         # stage -> threads that read it and did not release yet
+
+            def arrive(cnt, ph, st):
+                cnt[st] += 1
+                if cnt[st] == nth:
+                    cnt[st], ph[st] = 0, ph[st] + 1
+
+            def passes(ph, st, k):  # try_wait.parity(k & 1): the phase with that parity completed
+                ok = ph[st] % 2 != k % 2
+                assert not ok or ph[st] == k + 1, ('stale parity pass', ph[st], k)
+                return ok
+
+            # per thread program: prologue loads 0..D-1, then for s: [wait empty, load s + D], wait full s, read, release
+            prog = []
+            for t in range(nth):
+                ops = [('load', s) for s in range(min(D, KS))]
+                for s in range(KS):
+                    if s + D < KS:
+                        if s + D >= ST:
+                            ops.append(('wait_empty', s + D))
+                        ops.append(('load', s + D))
+                    ops += [('wait_full', s), ('read', s), ('release', s)]
+                prog.append(ops)
+            pc = [0] * nth
+            while any(pc[t] < len(prog[t]) for t in range(nth)):
+                t = rng.choice([t for t in range(nth) if pc[t] < len(prog[t])])
+                op, s = prog[t][pc[t]]
+                st = s % ST
+                if op == 'wait_empty' and not passes(empty_ph, st, s // ST - 1):
+                    continue
+                if op == 'wait_full' and not passes(full_ph, st, s // ST):
+                    continue
+                if op == 'load':
+                    assert not reading[st], ('copy into a stage still read', s)
+                    copies[st][t] = s
+                    arrive(full_cnt, full_ph, st)  # (cp.async completion modelled as immediate)
+                elif op == 'read':
+                    assert all(copies[st].get(u) == s for u in range(nth)), ('read before all copies', s)
+                    reading[st].add(t)
+                elif op == 'release':
+                    reading[st].discard(t)
+                    arrive(empty_cnt, empty_ph, st)
+                pc[t] += 1

@@ -22,6 +22,7 @@ allows them.
 Masks are int32 [VOCAB / 32] bitmasks (bit j of word w: token 32w + j allowed), xgrammar's layout, which the device
 sampler applies directly.
 """
+import copy
 import functools
 import itertools
 import json
@@ -344,3 +345,73 @@ class Turn:
 
     def allows(self, t):
         return allowed(self.mask(), t)
+
+    def fork(self):
+        """An independent copy (its own matcher fork and mask buffer): draft rows' grammar states (spec)."""
+        c = copy.copy(self)
+        c.head = bytearray(self.head)
+        c.m = self.m.fork() if self.m is not None else None
+        c._bits = xgr.allocate_token_bitmask(1, VOCAB)
+        return c
+
+
+def single(bits):
+    """The one token a bitmask allows, else None (bits None: unconstrained)."""
+    if bits is None:
+        return None
+    a = bits.numpy()
+    nz = np.flatnonzero(a)
+    if len(nz) != 1:
+        return None
+    w = int(a[nz[0]]) & 0xffffffff
+    return int(nz[0]) * 32 + w.bit_length() - 1 if w & (w - 1) == 0 else None
+
+
+class Drafts:
+    """Grammar states along a request's draft rows (host + tools spec, ARCHITECTURE §8): forks of its Turn, the
+    request's own state untouched. A state's mask is computed once (states never advance: child() forks).
+      mask(st)       row mask of state st (None: unconstrained)
+      child(st, t)   the state after t, or None when the grammar refuses t
+      jump(st, k)    up to k tokens the grammar forces from st (jump-forward drafts: a one-token mask, else xgrammar's
+                     forced-string tokenization, which the model may tokenize differently: drafts are verified)."""
+
+    def __init__(self, turn):
+        self.root = turn.fork()
+        self.masks, self.kids = {}, {}
+
+    def mask(self, st):
+        k = id(st)
+        if k not in self.masks:
+            m = st.mask()
+            self.masks[k] = (st, m)  # (st's own buffer or a shared constant: neither changes while st lives)
+        return self.masks[k][1]
+
+    def child(self, st, t):
+        k = (id(st), t)
+        if k not in self.kids:
+            c = None
+            if allowed(self.mask(st), t):  # (mask() keeps st alive: its id stays unique)
+                c = st.fork()
+                try:
+                    c.accept(t)
+                except RuntimeError:
+                    c = None
+            self.kids[k] = c
+        return self.kids[k]
+
+    def jump(self, st, k, exact=False):
+        """exact: one-token masks only (tokens the sampler must pick)."""
+        out = []
+        while len(out) < k and not st.done:
+            t = single(self.mask(st))
+            ts = [t] if t is not None else [] if exact or st.m is None else \
+                st.m.find_jump_forward_tokens()[:k - len(out)]
+            for t in ts:
+                nx = self.child(st, t)
+                if nx is None:
+                    return out
+                out.append(t)
+                st = nx
+            if not ts:
+                break
+        return out

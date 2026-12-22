@@ -5,7 +5,8 @@ script touches neither. Prerequisite: window A passed and the engine runs its CU
 Engine-direct steps (a Scheduler without a worker thread, before the server starts; identity = same tokens and the
 same top-5 logprobs, bit for bit):
   concurrency  B = 1, 2, 4, 8 distinct 2k prompts, 256 greedy tokens, spec off: aggregate tok/s vs §9 (B=4 >= 380,
-               B=8 >= 700, fail under 85%); the 8 batched streams == each alone, spec off and on.
+               B=8 >= 700, fail under 85%); the 8 batched streams == each alone, spec off and on. MG_STEP_STATS=1:
+               per-step host phases per B and the steady rate (decode steps only, no prefill riding along).
   restore      agent-style chats at ~60k and ~250k: turn 1 cold (kept, ends naturally), turn 2 = turn 1 + reply + 2k
                restored through the end-of-generation park, then the same prompt from SSD (parks pushed out, pages
                evicted). Each warm run == a cold run of the same tokens. Reports cold prefill vs warm TTFT (§9: +2k
@@ -13,7 +14,8 @@ same top-5 logprobs, bit for bit):
   agent        6 agent turns from ~60k, each + reply + ~1.5k tool output: per-turn TTFT and matched prefix (lesson
                16); fails if a turn misses its previous turn's end-of-generation state.
   spec         code / prose / tools+json / reasoning chats, B = 1: spec on == off (greedy and seeded T = 1), tok/s
-               vs §9's spec targets (>= 200 / 145 / 450 / 440, fail under 85%); B = 2, 4, 8 mixes == alone; one 128k
+               vs §9's spec targets (>= 200 / 145 / 450 / 440, fail under 85%); constrained 'call' (forced tool call)
+               and 'json' (json_schema) chats: spec on == off, tok/s reported; B = 2, 4, 8 mixes == alone; one 128k
                prompt with spec on == off.
   cold         cold prompts at 64k / 256k / 512k / ~1M (MG_COLD_SIZES), kept chats: TTFT -> data/window_cold.json
                (window_cold.sh runs it alone; cold prefill in ARCHITECTURE §6).
@@ -126,13 +128,15 @@ def filler(tok, n, seed, needles=()):
 
 
 # ---------------------------------------------------------------------------------------------- engine-direct
-def requests_for(ctx, prompts, mt, keep=False, spec=True, **sp):
+def requests_for(ctx, prompts, mt, keep=False, spec=True, cons=None, **sp):
+    """cons: a grammar.TurnSpec (each request gets its own Turn and the chat parser) or None (raw, unconstrained)."""
+    import grammar
     from engine_api import Prompt, Request, Sampling
     out = []
     for i, p in enumerate(prompts):
         s = dict(dict(seed=1000 + i, temperature=0.0, logprobs=5), **sp)
-        out.append(Request(Prompt([200000] + list(p), keep=keep), ctx.tok, max_tokens=mt, sp=Sampling(**s), raw=True,
-                           spec=spec))
+        out.append(Request(Prompt([200000] + list(p), keep=keep), ctx.tok, max_tokens=mt, sp=Sampling(**s),
+                           raw=cons is None, spec=spec, cons=grammar.Turn(cons) if cons is not None else None))
     return out
 
 
@@ -186,6 +190,15 @@ def rate(rs):
     return sum((len(r.out) - 1) / max(r.t_end - r.t_first, 1e-9) for r in rs)
 
 
+def steps(ctx, tag):
+    """MG_STEP_STATS=1: per-step host phases since the last call (host + tools spec, engine.step_summary)."""
+    from engine import fmt_steps
+    s = ctx.eng.step_report()
+    for line in (fmt_steps(s) if s else ()):
+        log(f'    {tag} {line}')
+    return s
+
+
 @step('concurrency', 1)
 def concurrency(ctx):
     """B = 1..8 aggregate tok/s (spec off); 8 batched streams == alone, spec off and on."""
@@ -193,8 +206,14 @@ def concurrency(ctx):
     ps = [filler(tok, S['plen'], 10 + i) for i in range(max(S['B']))]
     for B in S['B']:
         rs = requests_for(ctx, ps[:B], S['gen'], spec=False)
+        ctx.eng.step_report()
         drive(ctx, rs)
-        log(f'  B={B}: {rate(rs):.1f} tok/s aggregate')
+        st = steps(ctx, f'B={B}:')
+        # steady: the steps where all B decode with no prefill riding along (rate() also counts the other requests'
+        # staggered 2k prefill steps inside each request's decode time, ~0.21 s each)
+        dec = (st or {}).get(f'dec B={B}')
+        log(f'  B={B}: {rate(rs):.1f} tok/s aggregate' + (f', steady {dec["tok_s"]:.1f} (decode steps only)' if dec
+                                                          else ''))
         if f'B{B}' in TARGET:
             ctx.target(f'B{B}', rate(rs))
     for spec in (False, True):
@@ -263,6 +282,22 @@ def chats(tok):
     return out
 
 
+def grammar_chats(tok):
+    """Constrained category prompts -> {name: (ids, grammar.TurnSpec)}: a tool call (the header + call grammar of its
+    tool) and a json_schema extraction (spec_eval.py's tool_call / json_extract)."""
+    import grammar
+    import spec_eval
+    from chat.render import render
+    P, out = spec_eval.prompts(), {}
+    for name, key in (('call', 'tool_call'), ('json', 'json_extract')):
+        _, msgs, tools, kw = P[key]
+        ids = tok.encode(render(msgs, tools, add_generation_prompt=True, **kw))
+        ts = grammar.compile_turn(tok, tools={t['function']['name']: t['function']['parameters'] for t in tools or ()},
+                                  response_format=kw.get('response_format'))
+        out[name] = (ids[1:] if ids and ids[0] == 200000 else ids, ts)
+    return out
+
+
 @step('spec', 3)
 def spec_step(ctx):
     """Spec on == off (greedy + seeded) per category; tok/s vs §9; batched B = 2..8; a 128k prompt."""
@@ -275,17 +310,26 @@ def spec_step(ctx):
         for line in (fmt_spec(s) if s else ()):
             log(f'    {tag} {line}')
 
-    for name, p in cs.items():
+    gs = grammar_chats(tok)
+    for name, p in list(cs.items()) + list(gs.items()):
+        cons = None
+        if name in gs:  # (host + tools spec: constrained requests verify trees over their grammar states)
+            p, cons = p
         for sp in (dict(temperature=0.0), dict(temperature=1.0, top_p=0.95, top_k=64, seed=7)):
-            off = requests_for(ctx, [p], S['spec_gen'], spec=False, **sp)[0]
-            on = requests_for(ctx, [p], S['spec_gen'], spec=True, **sp)[0]
+            off = requests_for(ctx, [p], S['spec_gen'], spec=False, cons=cons, **sp)[0]
+            on = requests_for(ctx, [p], S['spec_gen'], spec=True, cons=cons, **sp)[0]
             a = drive(ctx, [off])[off]
             stats(f'{name} T={sp["temperature"]} off:')
+            ctx.eng.step_report()
             b = drive(ctx, [on])[on]
             same(b, a, f'spec {name} {sp}')
             if sp['temperature'] == 0.0:
-                ctx.target(name, rate([on]))
+                if name in TARGET:
+                    ctx.target(name, rate([on]))
+                else:
+                    log(f'  {name}: {rate([on]):.1f} tok/s (grammar on; spec off {rate([off]):.1f})')
             stats(f'{name} T={sp["temperature"]} on:')
+            steps(ctx, f'{name} T={sp["temperature"]} on:')
     ps = list(cs.values()) * 2
     for B in S['B'][1:]:
         rs = requests_for(ctx, ps[:B], S['spec_gen'], spec=True)
@@ -348,7 +392,8 @@ def cold_prompts(ctx):
     sizes = [int(x) for x in os.environ['MG_COLD_SIZES'].split(',')] if os.environ.get('MG_COLD_SIZES') \
         else ctx.S['cold']
     tag = os.environ.get('MG_COLD_TAG', f"fp8={os.environ.get('MG_ATTN_FP8', '0')} "
-                                       f"fp8x={os.environ.get('MG_ATTN_FP8X', 'default')}")
+                                       f"fp8x={os.environ.get('MG_ATTN_FP8X', 'default')} "
+                                       f"slide8={os.environ.get('MG_ATTN_SLIDE8', '0')}")
     path = os.path.join(ROOT, 'data', 'window_cold.json')
     try:
         with open(path) as f:

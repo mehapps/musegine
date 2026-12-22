@@ -267,6 +267,7 @@ class Spec:
         self.last = None  # (source, detail) of the last proposal, for commit()
         self.tree_n = 0   # tree spec: the engine sets the tree's node count when this request may verify a tree
         self.tree = None  # (parents, depths) of the last proposal when it is a tree (drafts in topological order)
+        self.gram = None  # grammar.Drafts of this round's grammar state (the engine sets it; None: unconstrained)
 
     def prefill(self, taps=None, c=None):
         if self.st is not None:
@@ -305,7 +306,7 @@ class Spec:
             drf = self.cost("draft", 0) - self.cost("copy", 0)  # the drafter round is paid either way
             if m and (self.fixed or self.gate.here >= copy[1] / (self.cost("copy", copy[0]) + drf)):
                 if self.tree_n and d.z is not None and not self.fixed:  # tree spec: the lattice's best nodes
-                    ids, par, dep = tree(d.cand, d.z, min(self.tree_n, cap))
+                    ids, par, dep = tree(d.cand, d.z, min(self.tree_n, cap), gram=self.gram)
                     self.tree = (par, dep)
                     return ids, None
                 ids = d.ids[:m]
@@ -318,6 +319,11 @@ class Spec:
             ids = self.look.span(j, copy[0], self.stop)
             self.last = ("copy", self.copy.bucket(n), len(ids))
             return ids, self._q(None, 0, ids)
+        if self.gram is not None:  # jump-forward: the tokens the grammar forces next, verified as point masses
+            ids = self.gram.jump(self.gram.root, min(cap, DRAFT_K))
+            if ids:
+                self.last = ("jump", len(ids))
+                return ids, self._q(None, 0, ids)
         return [], None
 
     def _q(self, d, m, ids):
@@ -343,6 +349,8 @@ class Spec:
         self.look.extend(out[:-1])  # the bonus is the next anchor: propose() adds it
         if self.last is None:
             return
+        if self.last[0] == "jump":
+            return
         if self.last[0] == "copy":
             self.copy.update(self.last[1], self.last[2], kept)
         elif self.tree is not None:
@@ -357,45 +365,90 @@ class Spec:
 # Tree speculation (ARCHITECTURE §8 "tree spec"): the drafter's lattice already scores every row's 16 candidates
 # after each candidate of the row before, so several paths cost no extra drafter work; on the dense target a verify
 # row is nearly free (16 rows 1.06x a plain step, 32 rows 1.23x), so the verify takes the best n nodes of the lattice
-# instead of one path. MG_TREE = the tree's nodes (15: the 16-row verify bucket, 31: 32 rows); 0 = linear drafts.
-TREE = int(os.environ.get("MG_TREE", "15"))
+# instead of one path. MG_TREE = the tree's largest node count (31, default: 32 rows, sized per step by tree_size;
+# 15: always the 16-row bucket); 0 = linear drafts.
+TREE = int(os.environ.get("MG_TREE", "15"))  # window decode: 31 at B=1 lost prose 183->171, reasoning 488->441
 # Tree rows stay on the per-row coop kernels at every context (the 8-warp verify kernel shares K / V tiles across
 # rows, so it can't take per-row ancestor masks): window spec #2's 1.50x (128k) / 3.57x (1M) W=16 verify instead of
 # the verify kernel's 1.30x / 2.60x. Past MG_TREE_CTX linear drafts on the verify kernel are worth more.
 TREE_CTX = int(os.environ.get("MG_TREE_CTX", 1 << 19))
+# decode r4: tree size by batch and context. 31 nodes keep ~15% more tokens per round than 15 (offline, tilted to
+# live acceptance, ARCHITECTURE §8 "tree spec": code 4.14 / 3.57, prose 3.09 / 2.72, tools 6.29 / 5.27, reasoning
+# 6.50 / 5.65), so the 32-row verify pays while its round costs <= TREE31_GAIN x the 16-row one. Round = drafter +
+# verify + sampler / extend / host (ROUND_REST, window spec #3's ~1.45 ms of a 10.9 ms step). B = 1 short
+# (verify_cost.json 1.227 vs 1.059): 1.12x, 31 (window PF+tree: code 250 vs 225 tok/s); the ratio passes 1.15 near 9k
+# keys. B >= 2: 15 (32-row buckets of several requests run the batched GEMMs at T = 64+: window PF+tree, 31 nodes
+# lost batched).
+TREE31_GAIN = float(os.environ.get("MG_TREE31_GAIN", "1.15"))
+ROUND_REST = 0.134
 
 
-def tree(cand, S, n, chain=(), z=None):
+def tree_size(B, ctx, cap=None):
+    """Draft-tree nodes for a request decoding with B - 1 others at context ctx (cap: the largest, TREE)."""
+    cap = TREE if cap is None else cap
+    if cap < 31 or B > 1:
+        return min(cap, 15)
+    r = (verify_cost(31, ctx) + DRAFT + ROUND_REST) / (verify_cost(15, ctx) + DRAFT + ROUND_REST)
+    return 31 if r <= TREE31_GAIN else 15
+
+
+def tree(cand, S, n, chain=(), z=None, gram=None):
     """Best-first draft tree. cand [k, 16] row j's candidate ids, S [k, 16, 16] (S[j, a, c]: row j's score of candidate
     c after row j - 1's candidate a; row 0 reads S[0, 0]); z: the same scores perturbed (T > 0: S / T + the target's
     Gumbel noise of each step, dflash2.coupled_u), else S. A node's value = the sum of log softmax(z) along its path,
     so a node never outranks its parent: popping the n best puts parents first. chain: ids verified first as a path
     from the anchor (a prompt-lookup copy); lattice nodes equal to one of its nodes merge into it.
+    gram: a grammar.Drafts (host + tools spec): candidates the grammar refuses after their path are skipped, nothing
+    grows past the turn's end, and every node is followed at once by its one-token-mask run (tokens the sampler must
+    pick, at the node's value; xgrammar's forced-string tokenization is not inserted: it splits text unlike the model
+    and took the rows of the model's own path, ARCHITECTURE §8); the root's run comes first. Sets gram.states (anchor
+    first, then the returned nodes in order): each row's grammar state, whose mask the sampler applies.
     -> (ids [m], parent [m] (-1 = the anchor), depth [m]) with m <= n, topologically ordered."""
     import heapq
-    ids, par, dep, at = [], [], [], {}
-    for t in list(chain)[:n]:
-        p = len(ids) - 1
-        at[(p, int(t))] = len(ids)
-        ids.append(int(t)); par.append(p); dep.append(len(ids) - 1)
-    if cand is None or not len(cand) or len(ids) >= n:
-        return ids, par, dep
-    L = torch.log_softmax((S if z is None else z).float(), -1).tolist()
-    cand = cand.tolist()
-    k = len(cand)
-    heap = [(-v, 0, c, -1) for c, v in enumerate(L[0][0])]  # (-value, row, candidate, parent tree node)
-    heapq.heapify(heap)
-    val = [0.0] * len(ids)  # (chain nodes rank first)
-    while heap and len(ids) < n:
-        nv, j, c, p = heapq.heappop(heap)
-        key = (p, cand[j][c])
-        node = at.get(key)
-        if node is None:
-            node = at[key] = len(ids)
-            ids.append(cand[j][c]); par.append(p); dep.append(j); val.append(nv)
-        if j + 1 < k:
-            for c2, v in enumerate(L[j + 1][c]):
-                heapq.heappush(heap, (nv - v, j + 1, c2, node))
+    ids, par, dep, at, val, st = [], [], [], {}, [], []
+
+    def add(t, p, v, s):
+        at[(p, t)] = node = len(ids)
+        ids.append(t); par.append(p); dep.append(0 if p < 0 else dep[p] + 1); val.append(v); st.append(s)
+        if gram is not None:  # the tokens the grammar forces after it, right below it
+            for f in gram.jump(s, n - len(ids), exact=True):
+                if (len(ids) - 1, f) in at:
+                    break
+                s = gram.child(s, f)
+                at[(len(ids) - 1, f)] = len(ids)
+                ids.append(f); par.append(len(ids) - 2); dep.append(dep[-1] + 1); val.append(v); st.append(s)
+        return node
+
+    def state(p, t):  # (gram: the state after token t below node p, None if refused)
+        return gram.child(gram.root if p < 0 else st[p], t)
+    prev = -1
+    for t in list(chain)[:n]:  # (chain nodes rank first)
+        t = int(t)
+        if (prev, t) not in at:
+            s = state(prev, t) if gram is not None else None
+            if gram is not None and s is None or len(ids) >= n:
+                break
+            add(t, prev, 0.0, s)
+        prev = at[(prev, t)]
+    if gram is not None and not ids and (f := gram.jump(gram.root, 1, exact=True)):  # the root's forced run
+        add(f[0], -1, 0.0, state(-1, f[0]))
+    if cand is not None and len(cand) and len(ids) < n:
+        L = torch.log_softmax((S if z is None else z).float(), -1).tolist()
+        cand = cand.tolist()
+        k = len(cand)
+        heap = [(-v, 0, c, -1) for c, v in enumerate(L[0][0])]  # (-value, row, candidate, parent tree node)
+        heapq.heapify(heap)
+        while heap and len(ids) < n:
+            nv, j, c, p = heapq.heappop(heap)
+            node = at.get((p, cand[j][c]))
+            if node is None:
+                s = None
+                if gram is not None and (s := state(p, cand[j][c])) is None:
+                    continue  # the grammar refuses it: never sampled, nor anything below it
+                node = add(cand[j][c], p, nv, s)
+            if j + 1 < k and not (gram is not None and st[node].done):  # (nothing follows the turn's end)
+                for c2, v in enumerate(L[j + 1][c]):
+                    heapq.heappush(heap, (nv - v, j + 1, c2, node))
     # depth-first order, best child first: the likeliest path takes rows 1, 2, ... (row == depth), so a kept path
     # along it needs no K / V move (model.tree_move)
     kids = {}
@@ -407,6 +460,8 @@ def tree(cand, S, n, chain=(), z=None):
         order.append(i)
         stack += reversed(kids.get(i, []))
     new = {o: r for r, o in enumerate(order)}
+    if gram is not None:
+        gram.states = [gram.root] + [st[o] for o in order]
     return [ids[o] for o in order], [new[par[o]] if par[o] >= 0 else -1 for o in order], [dep[o] for o in order]
 
 

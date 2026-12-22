@@ -77,9 +77,17 @@ def dynamic_smem(name):
         m = re.search(kname + r'<([^>]*)>', name)
         return [int(re.sub(r'[^0-9-]', '', a) or 0) for a in m.group(1).split(',')] if m else None
 
-    if a := args('w4a4_prefill2'):  # prefill perf r2 (smem.h w4a4_prefill2_smem)
-        wm, wn, rt, st = a[0], a[1], a[2], a[4]
+    if a := args('w4a16_decode_ws'):  # decode r4 (smem.h w4a16_ws_smem)
+        return 2 * 4 * (2048 + 1024 * a[0])
+    if a := args('w4a4_prefill2'):  # prefill perf r2 / r3 (smem.h w4a4_prefill2_smem; a[5] = KSUB)
+        wm, wn, rt, st = a[0], a[1], a[2], a[4] * (a[5] if len(a) > 5 else 1)
         return st * (rt * wm * 576 + 64 * wn * 48 + 8 * (8 * wn + 4) * 4)
+    if a := args('w4a4_prefill2mb'):  # prefill perf r3 (smem.h w4a4_prefill2mb_smem)
+        wm, wn, rt, st = a[0], a[1], a[2], a[4]
+        return st * (rt * wm * 576 + 64 * wn * 48 + 8 * (8 * wn + 4) * 4) + 2 * st * 8 + wn * wm * 256
+    if a := args('w4a16_prefill8'):  # prefill perf r3 (smem.h w4a16_prefill8_smem)
+        w, st = a[0], a[1]
+        return st * (w * 512 + w * 256 + 128 * 64)
     if a := args('w4a4_prefill'):
         rt, w, st = a[0], a[1], a[3]
         return st * (rt * w * 512 + rt * w * 64 + 64 * 48 + 64 * 4)

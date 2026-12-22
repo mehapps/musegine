@@ -304,6 +304,14 @@ spilled. That keeps SSD writes to one 124 MB state per chat per eviction rather 
   park (qwengine's rule); a waiting request that is cancelled drops it too. `Engine.uncached` (short-first's cost)
   counts SSD states via `restore_point` (index only, memoized per request while the pool's parks / states don't
   change); a prompt-end state without logits counts as S − 1. The drafter directory joins the weights id.
+- (window C fix, 2026-12-22) Pages used to reach SSD only on eviction, so after a restart the SSD held window
+  snapshots but none of the pages under them, and nothing restored (window C: `src cold, cached 0 of 61356`). Now
+  every SSD state (`save_state`) and every kept park also queues extents for its full pages not on SSD yet
+  (`_spill_prefix`; each page is written once, and a chat's tail gives short extents). On graceful shutdown the server's
+  lifespan hook stops the scheduler thread between steps, then `Engine.close` → `pool.close` pushes the kept parks to
+  SSD (`release_parked`: the end-of-generation state) and waits for every queued write. compose's 60 s
+  `stop_grace_period` covers that. After a crash (no close), a chat restores from its deepest mid-prompt snapshot.
+  CPU test: `test_restart_restores_from_disk`.
 
 **Media and the cache.** Pad positions are keyed by media-bytes hash + index, as in qwengine. A restore covering all
 of a media item's pads skips decode and the ViT. A video's token layout (frame count, pair grid, stamps) depends only
@@ -903,6 +911,179 @@ in `__host__ __device__` functions so CPU tests cover it. Startup captures every
   tokens; gitignored, built once by `_long_docs`), 8 nudge seeds (was 4), and fp8x 3 / 7 / 8 scored against the same
   band in one step (MG_KL8LONG_FP8X; mean_pct = share of seeds with a lower mean KL); mode 2 dropped from this step.
 
+- **Cold prefill r8** (exact only: no output bit changes; CPU-built, gate clean, not yet timed; window: `window_attn8.sh`,
+  no accuracy gates). Prod compose runs fp8x 7 since 12-21 (user OK); the code default stays 3.
+  - Measured before (r7 / r7b --attn-prof, cycles per warp per 64-key sub-chunk at 128k): 3: turn 3,280 vs 2,005
+    MMA-only, softmax 1,415, folds 620, loads 724, wait 65: turn-bound (cycle ~ the two groups' turns). 7: turn 1,945
+    vs 1,473, softmax 1,154, folds 577, loads 389, wait 605: chain-bound (the group's own turn + softmax + folds). The
+    fold phase is ~0 on 7 of 8 sub-chunks (just the bar.arrive), so a split fold costs ~4,600 cycles for ~260
+    instructions: it reads o right after the warp's turn queued its 32 P V MMAs and waits for them to drain
+    (inferred, not measured directly; DEFER below tests it).
+  - VT (VAR bit 6): kv8_fill_kernel<true, KQ, true> writes each V sub-chunk transposed (index.h f8_vt_off: 128 d
+    rows of 64 B, even d first, segment = key / 16 xor (d / 4) & 3, the P V MMA-k order inside a segment; a fill block
+    is one sub-chunk of one head, so it transposes through 8 KB of smem and stores 16 B a thread). pv8t then takes each
+    B pair from one non-trans ldmatrix at f8_vt_row, the registers pv8 built from ldmatrix.trans + 4 PRMT. SASS: the
+    turn falls from 199 to 127 instructions (64 QMMA, 32 LDSM with immediate offsets, 31 other; no PRMT), same in the
+    f16qk turn (200 -> 131). Same MMAs on the same accumulators in the same order.
+  - LEAN (bit 7, softmax8 only): on a fully visible sub-chunk every raw score is <= 128 x 448^2 (finite in fp32), so
+    mnew is finite, every row is live and the live selects are identities: dropped (static FSEL 308 -> 170). Same
+    values for finite Q / K (an all-NaN row is NaN either way).
+  - DEFER (bit 8): at a split boundary the next sub-chunk's softmax runs first, FRESH (on m -inf / l 0, o untouched,
+    m / l returned), then the previous split's fold, the group fold / resets in their usual order, reset o (+0, what
+    the rescale of a reset o gives) and the fresh m / l. The fold's wait for the P V drain now sits behind ~1,200-1,400
+    cycles of softmax.
+  - MG_ATTN_FP8X: 9 = 6 + VT + LEAN (VAR 200, == 3), 10 = 7 + VT (88, == 7), 11 = 9 + DEFER (456, == 3), 12 = 10 +
+    DEFER (344, == 7); --attn-prof instances 204 / 92 / 460 / 348. 254 registers, no spills.
+  - Bits, CPU: host_test test_f8_vt (every k-step, chunk and lane: the VT registers == ldmatrix.trans + f8_vfrag of
+    the swz8 rows; f8_vt_off a bijection on 8 KB; each 8-lane ldmatrix phase hits 8 distinct bank groups; fails on
+    mutated layouts), test_fp8_attn::test_lean_softmax_selects_are_identities, ::test_deferred_split_fold_is_exact
+    (the kernel loop's state flow replayed in fp32 both ways, 300 random runs a mode, mid-split / mid-group starts,
+    partly / not visible sub-chunks; fails on a fresh softmax that rescales the old o, or a dropped group fold). GPU:
+    the matrix runs 9 / 11 == v1 and 10 / 12 == 7 (whole, chunked, two sequences in one call, 4,096-key pieces); the
+    bench checks the same per context and writes suggested_fp8x_prod (the fastest of 7 / 10 / 12 that equal 7).
+  - Expected (not measured; the bottleneck is inferred from clock() laps, not proven): 9 / 11 ~325 -> 340-390 TF
+    if part of 3's turn excess is its own PRMT / address stream, ~0 if it is the fp32-accumulate QMMA issue itself. 10
+    ~413 -> 420-440 TF, 12 ~440-480 TF if the fold drain explains the fold phase. Cold with prod numerics (7: 256k
+    45.7 s, 1M 400 s): ~-2 s at 256k, ~-20-45 s at 1M if 12 lands at 440-480. Sliding unchanged.
+  - Not done: 128-key sub-chunks per turn (scores 32 -> 64 registers at 254 used: spills); the sliding kernel's V
+    transpose (bf16 ldmatrix.trans is native: no permutes to remove) and bulk K / V copies (a linear bulk copy can't
+    produce the swz chunk swizzle, and padded 272-byte rows push the 99 KB smem past 101,376; sliding is ~2-5% of a
+    long cold prompt); skipping the first split fold into a reset group state (fold_into_reset-style: saves only the
+    group-state loads, and o = -0 would need the exact ops anyway).
+  - Window r8 (measured): matrix all pass (9 / 11 == v1, 10 / 12 == 7). VT +1.5-3%: 9 336 TF vs 326, 10 419 vs 413;
+    DEFER nothing (12 418). Cold with 10: 256k 45.4 s, 1M 395 s. Prod compose -> MG_ATTN_FP8X=10.
+  - Also fixed here (found in r9): kref.attn_fp8_fast() only took MG_ATTN_FP8X=7, so the CPU torch / emulated paths
+    ran mode 1's numerics under 10 / 12; now 7 / 10 / 12 / 13 (test_fp8x_numerics_follow_the_kernels).
+
+- **Cold prefill r9** (new numerics; CPU-built, gate clean, not yet timed; window: `window_attn9.sh` with the gates).
+  - What's left at half rate in 10: P V (32 of the 64 MMAs a turn, fp32 accumulate at 510; QK^T is already f16
+    accumulate at 1,018).
+  - MG_ATTN_FP8X=13 (VAR 600 = 10 + bit 9 PVH; --attn-prof 604): pv8th runs pv8t's MMAs as `mma...f16.e4m3.e4m3.f16`
+    from 0 per sub-chunk (16 x 2 registers); the partial goes into the fp32 o as o = fma(f32(part), 2^u, o) at the
+    start of the next softmax (before its rescale), or before a fold when the sub-chunk closed a split, so the add
+    doesn't wait right after the turn. f16 range: P = 256 p and a sub-chunk sums up to 64 keys, so |P V| reaches 64 x
+    256 x 448 = 7.3M for e4m3 V (36 x for the model's |V| <= ~36): too big. softmax8f PVH takes psum (its usual tree,
+    now before the packing) and u = max(0, ceil(log2(psum / 64))) per row (exact, from the fp32 bits), packs P =
+    e4m3(ps x 2^-u) (the multiply skipped when the whole warp has u = 0) and keeps back = 2^u for the add. Then sum P
+    <= 64 x 1.0625 (e4m3 rounding up) and |part| <= 30,464 < 65,504 for ANY V8: no overflow, no clamp, no reliance on
+    the model's V range. 2^-u only lifts P's e4m3 subnormal edge (by u when the sub-chunk holds keys near the row max).
+    254 registers, no spills; SASS: 64 QMMA.F16, 0 QMMA.F32.
+  - kref attn_prefill_fp8(fast=True, fast_pv=True) (_psum_tree, pvh_shift, _pv_f16: f16 running sum rounded per 32
+    keys, as _qk_f16 models the QK^T MMA); kref.attn_fp8_fast_pv() for MG_ATTN_FP8X=13 in model.py's torch path and
+    kemu. Tests: test_fast_pv_f16_cannot_overflow (all 64 keys at the max, sums just past each 64 x 2^u, e4m3 round-up
+    values, spikes, 300 random spreads, V8 = +-448: finite and <= 30,464; the u rule at powers of two),
+    chunked == whole with fast_pv, emu == torch under 13, 13 != 7.
+  - Accuracy (CPU, kref, rel rms vs the bf16 contract, seeds 3 / 7): 13 0.026146 / 0.026236, 10 (= 7) 0.026146 /
+    0.026237, mode 1 0.026137 / 0.026237; 13 moves 4.8e-4 from 10 (7 moved ~8e-4 from mode 1): the f16 sums are ~2^-11
+    relative, below the e4m3 rounding of P (2^-4). GPU gates in the window: needle, kl8 (7 short), copy with 13, kl8
+    with 10, kl8long 16k / 64k / 128k with 3 / 10 / 13 against the same bands.
+  - Expected (not measured): turn MMA time 1,500 -> 1,000 cycles a warp; the softmax gains ~100-150 instructions (the
+    add: 32 conversions + 64 FFMA; u); 10 is chain-bound (r7 profile: wait 605), so ~4,600 -> ~3,800-4,000 cycles a
+    sub-chunk: ~460-510 TF vs 419. Cold ~43 s at 256k (45.4), ~345-370 s at 1M (395).
+
+- **Cold prefill r10** (exact: == 10 == 7 bit for bit; CPU-built, gate clean, not yet timed; window: `window_attn10.sh`,
+  no accuracy gates).
+  - Measured before (window r9, x10 at 128k, cycles per warp per 64-key sub-chunk): 4,696 = turn 1,936 (MMA-only
+    1,470) + softmax 1,178 + folds 571 + loads 377 + wait 613: each warp's non-turn chain (2,126) is longer than a turn.
+  - Instruction math (SASS of `attn_prefill8pp_kernel<88>`, unmasked steady state, per warp per sub-chunk): turn 149
+    (64 QMMA, 32 LDSM, 53 address / other), softmax8f 233 (HADD2.F32 32, FMNMX 38, MUFU 34, FFMA 34, FADD 38, F2FP
+    16, SHFL 8) + 64 FMUL for the o rescale, split fold ~290 / 8, barriers / loop ~60: ~520, 64 of them MMAs. Per
+    sub-partition (2 warps) ~1,040 issue slots and 544 MUFU cycles in 4,696: ~22% / 12% busy. Not issue- or
+    MUFU-bound; the chain is latency, and one latency doesn't scale with instructions: x3 -> x7 cut the softmax from
+    663 to 231 instructions but its phase only 1,415 -> 1,154; x13 halved P V's MMA time and the wall time didn't
+    move; DEFER moved the fold behind the softmax and the softmax phase grew by what the fold phase lost. The common
+    factor is the first instruction reading o after a turn: it waits for that turn's 32 P V MMAs to drain. In 10 that
+    is the o rescale at the end of the softmax, and it runs on almost every sub-chunk (the max restarts every 512-key
+    split; P(any of the warp's 16 rows moves its max in sub-chunk j of a split) ~ 1 - (1 - 1/(j + 1))^16 = 0.88-1
+    for exchangeable scores), so SKIP (r3) rarely fired (its ~0) and nearly every softmax phase carried the drain.
+  - Candidates by the same count. Two m16 tiles a warp (32 rows): K / V fragments and addresses feed 2x the MMAs, turn
+    149 -> ~107 a tile, loop ~30, softmax 233 a tile unchanged (per row): ~-15% instructions a tile; but o 128 + Q 32 +
+    raw scores 32 + P 16 = 208 registers before softmax temporaries and addresses (> 254: spills, or Q by ldmatrix each
+    turn), and 16 group states x 8.3 KB = 133 KB of smem (> 99 KB): the group state would have to live in global
+    memory, an L2 read-modify-write every 512 keys a tile (~2.4 TB/s more L2 traffic at the target rate). Not built.
+    128-key sub-chunks: exact bits keep the max steps per 64 keys, so P V of the first half has to land before the
+    second half's rescale, a drain inside the turn; f16 S accumulators don't change that. A 1,024-key split moves the
+    fold boundaries (new numerics). A producer warp: loads are already one thread's two bulk copies (~70 instructions
+    on warp 0), and setmaxnreg wants a 4-warp producer group, capping the consumers near 240 registers (254 used).
+  - Change, bit 10 DR (`MG_ATTN_FP8X=14`, VAR 1112; --attn-prof 1116): softmax8f DR returns alpha and the warp's
+    "some alpha != 1" vote instead of rescaling; the next turn applies o x alpha between its QK^T (i + 1) and its P V
+    (i), a period after P V (i - 1) was issued: the same FMULs on the same values, still before P V of the sub-chunk,
+    off the softmax chain and under the QK^T MMAs in the pipe. Also in DR: each row half's max on the raw f16 pairs
+    (HMNMX2 tree, then fmaxf(-inf, .): f32 conversion is exact and monotonic, NaN skipped as fmaxf skips it) and the
+    key group counted instead of a runtime `% GK` per sub-chunk. SASS: softmax 223 instructions, no rescale block;
+    the turn's P V block 121 (32 QMMA, 16 LDSM, 64 FMUL, 9 other).
+  - bit 11 DRF (`MG_ATTN_FP8X=15`, VAR 3160; --attn-prof 3164): the split fold moves into the next turn too. Sub-chunk i
+    opening a split runs its softmax FRESH (DEFER's); turn i + 1 folds split i - 1 into the group state, resets o (+0,
+    what the rescale of a reset o gives), takes the fresh m / l, then issues P V i; the group fold and its reset follow
+    that turn. 15 beats 14 if the fold's cost (r8: ~4,600 cycles each, on 1 of 8 sub-chunks) is mostly the drain; it
+    can lose if it is the fold's own work (in the turn it overlaps only its own QK^T, ~490 cycles, not the other
+    group's turn). 254 registers, no spills, for 14 / 15 and their profiling instances.
+  - Bits, CPU: tests/test_fp8_attn.py::test_deferred_rescale_is_exact[1 / 2] replays a warp's state flow both ways in
+    fp32 (300 random runs a mode: mid-split / mid-group starts, partly / not visible sub-chunks, rows not live yet;
+    fails if the rescale lands after P V or the moved fold is dropped), ::test_f16_pair_max_is_the_f32_max (2,000
+    vectors with +-0, +-inf, subnormals, NaN, all-NaN), ::test_fp8x_numerics_follow_the_kernels (torch path: 14 / 15
+    == 7). GPU: the matrix runs 14 / 15 == 7 (whole, chunked, two sequences in one call, 4,096-key pieces); the bench
+    checks == 7 per context and picks suggested_fp8x_prod among 7 / 10 / 14 / 15.
+  - Expected (not measured; the drain size is inferred from x7 / x10 / x12 / x13's phases): if ~1,000 drain cycles
+    leave the softmax phase, the non-turn chain drops ~2,126 -> ~1,100-1,300, below the turn, and the period becomes
+    ~2 turns + hand-offs: ~4,000-4,200 cycles vs 4,696, ~470-500 TF vs 424; cold 1M ~393 -> ~345-360 s, 256k ~45 ->
+    ~42 s. If the drain reading is wrong, ~0 (the FMULs sit under QK^T in the turn).
+
+- **Cold prefill r11** (fp8 sliding prefill attention, new numerics, default off: a candidate; CPU-built, gate clean,
+  not yet timed; window: `window_slide8.sh` with the gates).
+  - Where it stands (window r6 / r9 bench, gemm5 profile): sliding prefill (bf16, cp.async ring PF kernel) 151 TF at
+    32k, 453 us a layer at a 2,040-row chunk = ~17.7 ms of 39 layers (the profile's 23.7 ms is at 2,048 rows: 512
+    CTAs = 3 waves + 2); ctx 0 305 us (112 TF). Global fp8 (x10) is at ~420 TF.
+  - Ranges (CPU, real weights, 384 tokens of 3 prompts, ref.forward with the trained recipe, max over the 39 sliding
+    layers): |q| 42.3 (x 8 = 338 < 448), |k| 8.7 (x 4 = 35), |v| 30.1 (< 448; global 30.0), q.k norms 495 (raw f16
+    bound 32 x 495 = 15.8k < 65,504); |v| < 2^-6 (e4m3 subnormal) 2.7% of elements (global 11%). RoPE rotates (x_i,
+    x_i+64) pairs, so q = rms(q) 3.87 and k = rms(k) keep their L2 norms (43.8 / 11.3) and the global path's fixed
+    power-of-two scales fit as they are.
+  - `MG_ATTN_SLIDE8=1` (ops_attn.cu run_slide8; eager sliding rows in direct mode with the kvs table, which model.py now
+    passes to the sliding call too): per sequence one key piece of whole 512-key splits from first_key(pos0, W) down to
+    a split boundary to its last key (kv8_s0[j], <= 4,608 keys at a 2,040-row chunk, ~2.4 MB of e4m3 for one sequence),
+    filled by `kv8_ring_fill_kernel` from the bf16 rows kv_src reads (ring below pos0, chunk scratch from pos0): K8 =
+    e4m3(k x 4), V8 = e4m3(v), kv8_fill_kernel<true, 1, true>'s head-major layout (K at swz8, V sub-chunks transposed),
+    keys outside [first, keys) zero. Then `attn_prefill8pp_kernel<4184>` = variant 10 + bit 12 SL: k0 = kv8_s0[j], the
+    window in the full / partial masks (`qpos - kp < W`), and G = 1 handled as attn_prefill_kernel PF does (r6): the row
+    state is the warp's smem state, each split folds straight into it (the fold into a reset group state is the
+    identity), no row_ws traffic every 512 keys. Declines (bf16 PF runs) when capturing or the piece doesn't fit
+    MG_KV8_MB; kemu mirrors the size test. Global launches unchanged (SL off: k0 = kv8_k0 + 0).
+  - Contract `kref.attn_prefill_fp8(fast=True, window=W, G=1)` (+ `kref.attn_slide8()`; model.py's torch path and kemu
+    follow the flag for the eager sliding rows). CPU rel rms vs the bf16 sliding contract 0.052 on the matrix's
+    model-shaped rows (outlier V rows; global fast 0.026 vs its NVFP4 contract): bf16 K / V rounded to e4m3 lose 4 bits
+    where NVFP4 -> e4m3 lost ~1-2, so expect a larger KL than fp8x10 alone; the gates decide.
+  - Relaxes with the flag on (as MG_ATTN_FP8's list, now also for the 39 sliding layers): decode == prefill (decode rows
+    attend to the bf16 ring with the bf16 kernels); so warm == cold when a cached prefix holds generated tokens,
+    buffered decode == eager decode (an eager decode group runs fp8), prefix-cache states written with the flag off and
+    read with it on mix both, and the drafter sees shifted taps. Holds: chunked == whole and batched == alone (a row's
+    arithmetic never depends on its CTA, piece base or neighbours), warm == cold for prompt-only prefixes, spec == plain
+    (verify rows are decode rows), graph == eager (graphs are decode-only). The ring keeps bf16 K / V (unchanged).
+  - Checks: CPU tests/test_fp8_attn.py slide8 (kref chunked == whole with each part given only its window, close to the
+    bf16 contract, the f16 / e4m3 range with RoPE, emu == torch with and without fp8x10, flag live, engine chunked ==
+    whole); GPU matrix case 'attn sliding prefill fp8 (MG_ATTN_SLIDE8)' (ctx 0 / window-full / ring wrap in one call:
+    vs kref (fp8x 7's tolerance), each sequence alone == batched, chunked == whole, flag off and MG_KV8_MB=0 == bf16 PF,
+    error vs bf16 within 1.1x of kref's); --bench-cold sliding rows add fp8 slide8 at 0 / 32k / 128k.
+  - Expected (not measured): a sliding CTA walks ~33 sub-chunks (2,048 + 8 keys), between global x10 at ctx 0 (199 TF,
+    ~16 a CTA) and at 32k (420): ~280-330 TF, + the fill (~7 MB of traffic, ~5-8 us a layer). 453 -> ~230-260 us a layer
+    at 32k+: ~-8 ms a 2,040-row chunk (~3.5% at 32k, ~2.5% at 128k); cold 256k ~-1 s of ~45, 1M ~-4 s of ~395. Small:
+    sliding is ~8-11% of a chunk at long context, global attention the rest of the attention.
+  - Task 2, the ring round trip (exact, measured from the gemm5 profile): scratch_to_ring is 0.215 ms a chunk (39
+    launches, 81 MB written), < 0.1%; the attention reads the same bytes from the ring or the scratch. Skipping the ring
+    write for a mid-prompt chunk would need the next step to be the same sequence's next chunk with no snapshot / park /
+    decode in between, and the last two chunks' scratch kept (the window's 2,047 keys reach 7 rows into chunk n - 2 at
+    2,040-row chunks): at most ~28 ms at 256k / ~110 ms at 1M. Not done.
+  - Window s8 (matrix + bench): slide8 138-202 us vs cp.async 306-453 (x2.2, 246-339 TF) but WRONG: 30,871 of 61,760
+    heads off kref, rel rms 0.99 = exactly the odd rows. The row state is fold_into_smem<D, true>'s smem state, whose
+    columns sit at c ^ 16 (r & 1) (r5 swizzle, read back only by fold_smem_smem<D, true> until now); the epilogue read
+    it with out_row's plain indices. Fix: index.h f8_st_col (the one definition; writer and both readers use it),
+    out_row / write_out8 SW for SL. host_test test_f8_state_layout checks writer -> reader positions per row and that
+    odd rows are swizzled (a plain reader fails it).
+  - Gate (window_slide8.sh): matrix (all fp8 + sliding cases) -> --bench-cold -> prefill profile off / on -> cold TTFT
+    256k off / on -> MG_ATTN_SLIDE8=1: needle 256k + kl8 (7 short; mode 1 = prod fp8x10 + slide8 the pass, mode 0 =
+    slide8 alone) + ~60k copy (bf16 reference with slide8 off), then kl8long 16k / 64k / 128k (8 seeds) scoring 10 and
+    10s (= 10 + slide8) against the same band.
+
 - **Prefill perf r2** (W4A4 prefill GEMM mainloop; CPU-built, gate clean, not yet timed; window: `window_gemm4.sh`).
   - Where v1 stands (window cold, measured): mxf4nvf4 `mma.sync` peak 2,036 TFLOPS; gu 1,211 us = 895 TFLOPS, down
     610 us = 890 (44%), at 2,040 rows with RASTER + OCC2. Both land on the same rate although down's weights sit in
@@ -931,6 +1112,132 @@ in `__host__ __device__` functions so CPU tests cover it. Startup captures every
     epilogue overlap) ~1,200-1,350: gu ~1,211 -> ~850 us, down ~610 -> ~450 (down is 2.45 waves either way). Chunk
     at 0 ~0.231 -> ~0.20 s (~10k tok/s); every chunk at any context ~-28 ms. 1,500+ would need more bytes cut:
     clusters / multicast (not on SM120 GeForce as far as CUTLASS goes) or a bigger register budget per tile.
+  - Measured (window r2): v2 gu 985 us = 1,101 TFLOPS, down 544 us = 997, bit-exact -> code default MG_GEMM_V2=1.
+
+- **Prefill perf r3** (prefill GEMMs; CPU-built, gate clean, not yet timed; window: `window_gemm5.sh`).
+  - The r2 L2 ceiling, checked. A v2 CTA k-step moves 256 x 36 + 128 x 36 = 13,824 B (codes + scales) for 2 x 256 x
+    128 x 64 = 4.19 MFLOP: 303 FLOP/B, so 4.9 TB/s x 303 = ~1,480 TFLOPS is the right arithmetic. But v2 runs gu at
+    1,101 TF = 3.6 TB/s of L2 and down at 997 = 3.3 TB/s, while v1 (182 FLOP/B) already pulled 4.9 TB/s: v2 is not
+    L2-bound, it sits ~26% under that ceiling for another reason. DRAM is far off too (gu's 149.5 MB of weights once
+    a call = 0.15 TB/s; the raster order already reads each weight byte once and a wave's working set is ~18 MB of
+    the 96 MB L2), so tile swizzling / rasterisation can't buy anything: not built. smem is ~30% busy at today's rate
+    (~410 wavefronts a k-step incl. the cp.async writes vs ~1,450 cycles a k-step). What remains: one CTA per SM
+    with a CTA barrier every k-step phase-locks both warps of each sub-partition (wait, barrier, ldmatrix latency
+    with no MMA queued), no overlap of epilogue / pipeline fill (one CTA per SM), and down's wave tail (26 x 16 =
+    416 CTAs = 2.45 waves of 170: the last wave 45% full, ~18% of down).
+  - Bigger tiles: 256 x 256 with fp32 accumulators is 65,536 floats = the whole 256 KB register file; with more warps
+    the file is per sub-partition (16k registers each), and 9-12 warps cap a thread at 168 registers, below the 128
+    accumulators + fragments. 256 x 128 is the largest fp32-accumulator tile; f16 accumulators would change bits.
+  - Clusters / DSMEM: sm_120 has cluster launch (compute capability >= 9.0) and the shared::cluster PTX compiles, but
+    CUTLASS's SM120 builders assert cluster size 1 ("no programmatic multicast on this arch"; example 79b: "Multicast
+    feature of TMA load. Cluster shape has to be 1x1x1"). A 2-CTA pair sharing the weight tile over two token tiles
+    would cut L2 bytes per FLOP by 33% (9,216 B of weights for 2 x 128 tokens), which matters only once a kernel is
+    L2-bound; v2 isn't. Not built; DSMEM on GeForce unverified on hardware.
+  - Change (`MG_GEMM_V2`, every value == v2 == decode bit for bit; 1 stays the default until a window picks):
+    3 = `w4a4_prefill2<.., KSUB 2>`: two k-steps per stage x 2 stages (64 KB): one cp.async group and one barrier per
+    two k-steps (half the phase locks); KS odd falls back to 1. 4 / 5 = `w4a4_prefill2mb`: no CTA barrier in the
+    mainloop; per stage a full mbarrier (each thread's `cp.async.mbarrier.arrive.noinc`, so it completes when all 256
+    threads' copies landed) and an empty mbarrier (each thread arrives after its fragment reads); a thread copies
+    k-step s + D (D = stages - 2) into the stage of step s - 2 after waiting for every thread to release it, so warps
+    drift up to a k-step apart and one warp's barrier wait no longer drains the pipe. 4 / 5 stages = 66 / 82 KB. A
+    dedicated copy warp was built first: 9 warps = 3 on one sub-partition = <= 168 registers, and the SwiGLU instance
+    spilled (build gate), so the copies stay on the MMA threads. Both forms keep v2's per-thread copies and run the
+    same k-step code (`v2_mma_step`, shared with v2), so stage bytes, fragments and chains are v2's.
+  - Bits / checks: tests/test_phase2_build.py::test_w4a4_prefill2mb_barrier_schedule replays the mbarrier protocol
+    under random interleavings with exact phase / try_wait.parity semantics (every read sees all threads' copies of
+    its step, no copy lands in a stage still read, no parity wait passes on a phase a round old); GPU: the w4a4 matrix
+    runs V2 = 3 / 4 / 5 (and 4 with the old grid) == default; --bench-gemm times v2k2 / v2mb4 / v2mb5 next to v2, checks
+    each == old and suggests MG_GEMM_V2 among the configs that passed.
+  - Dispatch by rows (from window host: batched verify at T = 64 / 128 lost ~15% on v2): w4a4_pre runs the v2 forms
+    only from `MG_GEMM_V2_FROM_GU` (default 512) / `MG_GEMM_V2_FROM_DOWN` (1024) rows, v1 + OCC2 below (down at T =
+    128 is 26 v2 CTAs on 170 SMs vs 52 v1 CTAs two per SM). Both forms have equal bits, so batched == alone holds and
+    engine.py's MG_GEMM_V2_DECODE capture override can go (every decode bucket is <= 256 rows). Defaults are from CTA
+    counts; --bench-gemm sweeps occ2 vs v2 at T = 64 / 128 / 256 / 512 / 1024 / 2040 (== checked) and suggests both.
+  - Expected (not measured; the limiter is inferred, not profiled): v2mb ~1,250-1,400 TF on gu (~-8 ms a chunk),
+    down ~-3 ms (its wave tail stays); ~0 if the phase lock isn't the cost. Down's tail needs a persistent kernel with
+    smaller last-wave tiles (exact: tiles still own all of K; ~2.5 instead of 3 waves). Not done.
+  - New numerics, `MG_PROJ_FP8=1` (default off; a candidate, the user decides): q|k|v|gate and o_proj prefill rows
+    (the step's eager rows; decode block rows keep W4A16, bit for bit as without the flag) through `act_quant8` (x bf16
+    -> e4m3, per-token gs = 448 / amax) + `gemm_w4a16_x8` (`w4a16_prefill8`: e4m3 m16n8k32 fp32-accumulate MMAs, 2x
+    the bf16 rate; CTA 128 rows x 128 tokens, 8 warps, 4 stages, 166 registers). Weights: NVFP4 can't stay exact at
+    the fp8 rate. e2m1 x e4m3-per-16 needs 5 significant bits (e4m3 has 4); `kind::f8f6f4` takes e2m1 x e4m3 operands
+    unscaled and `kind::mxf8f6f4.block_scale` (both on sm_120a, CUTLASS SM120_16x8x32_TN / _VS) scales by ue8m0 per
+    32, not e4m3 per 16, so the weight scale can't ride the MMA. The kernel rounds W once to e4m3: f16(e2m1) x
+    f16(scale x 2^-wsh) is exact (checked for every code / scale / wsh), then cvt.rn.satfinite; wsh (0..3, per tensor,
+    set at load by kref.w8_shift) keeps 6 x max scale <= 448. Epilogue alpha = fp32(ws2 2^wsh) / gs[t].
+    Contract kref.act_quant8 (bit-exact) / kref.gemm_w4a16_x8 (fp32 accumulation, any order); emulated in kemu;
+    scratch = dc / dg (dead from the previous layer's down GEMM to this layer's down_act_quant: no extra VRAM).
+    CPU estimate (cold prefill section, real weights): 2.2-3.3% rel rms on q|k|v|gate's output.
+  - With MG_PROJ_FP8=1, what relaxes (decode == prefill no longer holds for these two GEMMs; same list as MG_ATTN_FP8):
+    warm == cold when a cached prefix holds generated tokens (their K / V came from W4A16 decode rows, a cold re-prefill
+    recomputes them with e4m3 projections); buffered decode == eager decode (an eager decode group runs e4m3);
+    prefix-cache states written with the flag off and read with it on mix both; the drafter sees shifted taps. Hold:
+    chunked == whole and batched == alone (per-row scales, per-element chains), warm == cold for prompt-only prefixes,
+    spec == plain, graph == eager (graphs are decode-only).
+  - Expected (not measured): w4a16_prefill8 ~380-420 TF (the in-register dequant, ~60 instructions per 32 MMAs a warp,
+    and the 4x-staged scale unit cost some): q|k|v|gate 58 -> ~30 ms, o 29 -> ~15 ms, + act_quant8 ~2 ms a chunk.
+    With both: 2,040-row chunk at 0 ~0.205 -> ~0.15-0.165 s (~12.5-13.5k tok/s); cold 256k ~45 -> ~38-40 s, 1M ~395
+    -> ~365-375 s (attention-bound).
+  - Gate (window_gemm5.sh): GEMM matrix -> --bench-gemm -> prefill profile (flag off / on) -> cold TTFT 256k (off / on)
+    -> MG_PROJ_FP8=1 accuracy gates on the frozen prompts, prefill only (decode untouched): needle 256k, kl8 (7 short,
+    8-seed CPU band; mode 0 = bf16 attention + e4m3 proj alone, mode 1 = prod fp8x10 + e4m3 proj, the pass), ~60k copy
+    (its bf16 reference forces the flag off), kl8long 16k / 64k / 128k (8 seeds) scoring `10` and `10p` (= fp8x10 +
+    MG_PROJ_FP8=1; the base and band force the flag off) against the same band. fp8x10 alone already failed kl8 short
+    license at 1.06x (r7), so mode 0 is the clean read on the projections.
+- **Decode r4** (plain decode step; CPU-built, gate clean, not yet timed; window: `window_decode.sh`; exact).
+  - *Where the step goes* (logs/gpu_profile_trace.json, graph replay at 128k B = 1, each kernel's end minus the
+    previous end, i.e. its share of the critical path; per sliding layer, us): q|k|v|gate 21.6, qkvg_post 4.3-5.5,
+    coop attention 10.7-12.2 + combine 2.4-2.7, o 11.3, post_attn 9.1-9.7, gate|up 86.5, down_act_quant 2.1-2.4, down
+    45.5, post_mlp 3.0: ~198 us a layer (step 10.76 ms at short B = 1 = 52 x 198 + lm_head 0.45). Weight bytes 272.2
+    MB a layer: 152 us at the 1.79 TB/s spec, 164.5 at the 1.655 TB/s gate|up reaches alone (practical floor ~9.0 ms
+    a step with lm_head). gate|up / down already run at that rate (their L2 prefetch covers the glue before them);
+    the gap is q|k|v|gate +2 and o +2-3 over it, and ~29 us a layer of latency-bound kernels (~1.5 ms a step), of
+    which qkvg_post -> attention -> combine (~17-20 us with DRAM idle) is the longest.
+  - *Why o_proj / q|k|v|gate sit above their bytes.* w4a16_decode gives a warp one 16-row tile over all of K: 416 /
+    544 warps on 170 SMs, about one per scheduler, and each 64-k step costs that warp ~172 instructions (SASS of
+    w4a16_decode<1,1,4,0,8>: 1,380 between the loop's 32 HMMAs; e2m1 -> bf16 byte permutes, 16 HMUL2, the scale) plus
+    a dependent x load and 4 chained HMMAs. At single-warp issue (~0.5 IPC) that chain is ~9 us for o (64 steps) and
+    ~15 us for q|k|v|gate (104), about their whole run: the window A sweep found every CTA shape / prefetch depth equal
+    (21.5-23 / 9.6-10.9 us), and perf round 2's early release + deep prefetch put o's weights in L2 without o getting
+    shorter (pair 1.00-1.07x). So the bound is the per-warp issue chain, not DRAM or SM coverage.
+  - *Change: `w4a16_decode_ws`* (gemm.cuh; variant bit `GEMM_WS` = 256, n-tiles <= 2, i.e. T <= 16; above, the
+    variant's w4a16_decode). A CTA owns one row tile: 4 producer warps dequantize k-steps 4u + w with w4a16_dequant
+    into shared memory in A-fragment order (4 x 32 lanes x 16 B a step, conflict-free) and stage the step's x words
+    (lane (g, t): row min(8 j + g, T - 1), bytes 32 t ..), x one step ahead in registers after an L1 prefetch of the
+    rows; one consumer warp runs w4a16_decode's mma_bf16 calls on those same register values, k-steps ascending
+    (LDS.128 + HMMA only). 2 stages x 4 steps, named barriers FULL / EMPTY (160 threads), 24 KB (NT 1) / 32 KB (NT 2):
+    four / three CTAs per SM, so o (416 CTAs) and q|k|v|gate (544) fit in one wave, 72 registers. Before its PDL wait
+    a CTA loads its first 16 steps of codes, dequantizes the first 2 stages and L2-prefetches p.pre steps (weights
+    only). Per SM the dequant work is ~3 us for o, ~7 us for q|k|v|gate (issue spread over 10-13 warps), the
+    consumer chain 64 / 104 x 4 HMMAs, so both become DRAM- (or L2-) bound. Bits: every output element is the same
+    warp-level chain of the same MMAs on the same fragments: ws == w4a16_decode == prefill, batched == alone,
+    verify == single, spec == plain unchanged (matrix: ws == decode at every T <= 16 incl. padding rows, MG_GEMM_WS=0
+    == default). model.Cuda._var adds the bit for q|k|v|gate, o_proj and the drafter's W4A16 GEMMs (16-row rounds:
+    o / down / fc ran ~0.8 TB/s for the same reason); `MG_GEMM_WS=0` restores the old kernel.
+  - *o_proj resident during attention.* `MG_PDL_EARLY_COMB` (default 2; 1 = MG_PDL_EARLY's after-wait release): the
+    decode combine releases o_proj before its PDL wait, so o's CTAs start while the attention runs (all coop CTAs
+    have triggered by then; o reads only weights before its own wait, which needs the combine complete: perf round
+    2's safety argument). With the chain gone, o's codes, first stages and its L2 prefetch (MG_L2_PF_MB 8 MB =
+    ~34 of 64 steps; `MG_L2_PF_DEEP_MB=16`: all, the profile A/Bs it) land during the ~17 us of attention.
+  - *Expected* [e]: o 11.3 -> ~4-6 us a layer (L2 / smem-bound after the attention), q|k|v|gate 21.6 -> ~19.5
+    (DRAM), ~7-9 us a layer = ~0.35-0.45 ms a step: short B = 1 ~10.3-10.4 ms (~96-97 tok/s; round 3 10.76 / 92),
+    the same per-step saving at 128k / 1M and in the W = 16 verify (NT 2). Drafter round (2.67 ms at A = 1, W4A16
+    1.19 ms of it in window spec #1's profile) ~0.3-0.5 ms shorter [e].
+  - *Tree size by batch* (`spec.tree_size`, MG_TREE now the largest tree, default 31): 31 nodes for a lone request
+    while (verify 32 rows + drafter + 0.134) / (verify 16 rows + ...) <= `MG_TREE31_GAIN` 1.15 (the offline tokens per
+    round gain of 31 over 15 nodes, tilted to live acceptance: 1.14-1.19), from data/verify_cost.json: 1.12 at short
+    context, crossing 1.15 near 9k keys; 15 for B >= 2 (window PF+tree: 31 nodes lost batched) and past that
+    context. MG_TREE=15 / 0 keep the old fixed behaviour.
+  - *Not done.* Split-K for the GEMVs (more CTAs per tile) changes the per-element K order, so prefill would have to
+    match: not taken. Glue fusion toward ~300 launches: the in-graph costs above make qkvg_post -> attention ->
+    combine the target (~17-20 us a layer at short context, latency-bound: 8 sequential 64-key sub-chunks per
+    512-key split); folding the combine into the attention (last CTA folds), qkvg_post into the attention prologue,
+    and down_act_quant into the down GEMM each remove a launch and ~1-3 us a layer, each a multi-kernel change across
+    coop / coop2 / the verify kernel; left for the next round after this window measures the GEMM side.
+  - *Measure* (window_decode.sh): full matrix -> `tests/gpu_kernels.py --bench-decode` (round 3 vs r4 per GEMM /
+    edge / layer + A/Bs, r4 graph == old eager x3 layers) -> `tests/gpu_profile.py --r3` vs `--tag decode_r4`
+    (+ deep 16 MB, + combine release 1) -k decode tree -> window A engine kl / tokens / batched / drafter / decode ->
+    window B concurrency, spec (MG_SPEC_STATS=1).
 
 **cuda wiring (as built in model.py `Cuda` / engine.py, CPU-checked through emulated ops; window A runs it):**
 - `Model(dir, edit, device='cuda')`: weights go to the GPU at load, NVFP4 text linears repacked by the `repack` op
@@ -1155,8 +1462,8 @@ so the peak is one extra matrix, 133 MB for gate|up; the page-cache drop is not 
   - *Shape.* `spec.tree`: best-first over the lattice by path log-probability (log softmax of the walk's scores z per
     row: S greedy, S / T + the target's Gumbel noise of each step at T > 0, the walk's own rows, so the walk's path is
     the likeliest), the n best nodes (a node never outranks its parent), reordered depth-first with the best child
-    first, so the walk's path takes rows 1, 2, ... (row == depth). `MG_TREE` = n: 15 (default, the 16-row bucket), 31
-    (32 rows), 0 = linear drafts. `MG_TREE_CTX` (512k): past it linear drafts on the 8-warp verify kernel (tree rows
+    first, so the walk's path takes rows 1, 2, ... (row == depth). `MG_TREE` = n: the largest tree, 31 (default
+    since decode r4: 31 nodes at B = 1 below ~9k keys, else 15; spec.tree_size), 15 (the 16-row bucket), 0 = linear drafts. `MG_TREE_CTX` (512k): past it linear drafts on the 8-warp verify kernel (tree rows
     stay on the per-row coop kernels at every context). Requests with a grammar, penalties, > 6 stop ids or > 20
     logprobs, or no decode-buffer slot verify linear drafts (their rows carry sampler state between them).
   - *Offline acceptance* [m, CPU: `spec_eval.py lattice` + `trees`, the phase-2 recordings teacher-forced at every
@@ -1210,6 +1517,58 @@ so the peak is one extra matrix, 133 MB for gate|up; the page-cache drop is not 
     __popc / __fns on the device. Plain instantiations are back to 192 / 181 / 179; TREE ones 221 / 190 / 183.
     `tests/gpu_profile.py -k tree` times it (graph W = 1 step; eager W = 1 / 16 with the tree flag off vs on and
     logits on == off).
+- **Host + tools spec (CPU-built, CPU-proved, not yet timed: `window_host.sh`).**
+  - *Where batched decode goes (window TF).* Through the scheduler, spec off: B = 1 / 2 / 4 / 8 = 86 / 164 / 303 /
+    524 tok/s vs the engine-direct graph step (short B = 4 10.97 ms = 365). Window B's rate() sums each request's
+    first-token-to-end rate, so it also counts the other requests' staggered 2k prefills (~0.21 s steps; request i of
+    B sees B - 1 - i of them): a model of that alone gives 177 / 331 / 588 at a 10.9-11 ms step [e]. What is left is
+    an implied decode step of 11.8 / 12.1 / 12.5 ms (B = 2 / 4 / 8) vs ~11.0: the 2k context, the sampler (0.23-0.3
+    ms GPU, outside the graph) and host time. Host time with every op a no-op (the emulated path, this host's CPU):
+    0.23 / 0.34 / 0.46 ms per plain step at B = 1 / 4 / 8 (feed ~13 us and fill ~8 us per request, the rest fixed),
+    0.39 / 0.66 / 0.92 ms per 15-node tree round; window TF's spec rounds measured 0.65 / 1.21 / 1.96 ms (B = 1 / 4 /
+    8: CUDA launch costs and the drafter readback on top). So in the plain B = 4 / 8 gap (~1.1 / ~1.5 ms a step), the
+    host is ~0.4-0.5 ms at most; most of it is the prefill steps in the metric, the context and the sampler.
+  - *Instrumentation.* `MG_STEP_STATS=1`: Engine.step marks propose / prep / launch / stage / wait / feed / extend /
+    poll (perf_counter), wait = the sampler's synchronize (the GPU still on the step), host = wall + scheduler gap -
+    wait; `Engine.step_report()` / `engine.step_summary` by (prefill riding along, B). Window B prints it per B and
+    per spec category, with a steady rate (decode steps only) next to rate().
+  - *Host cuts.* The CUDA path no longer copies DecodeBuf's ids / floats to the device (model.Cuda reads host ids and
+    positions); a decode page-table row is copied only when its (table, pages) changes (tables only grow); sampler
+    staging is one slice write per field per request instead of per row; token lists in one tolist. Exactness is
+    untouched (the same values reach the same buffers). Not done: overlapping the next step's host prep with the GPU
+    step (the next ids are this step's samples, grammar / stops / spec need the host's feed first; the bound is the
+    host time above, ~3-4% of a plain step).
+  - *Batched verify GEMMs (window host).* Spec B = 4 / 8 fell 458 / 566 -> 388 / 514 tok/s with the same drafts and
+    tokens: verify v 15.2 -> 19.0 ms (B = 4), 24.2 -> 27.9 (B = 8), host unchanged. Decode buckets past 32 rows
+    (gate|up at T = 64, gate|up + down at T = 128) run the w4a4 prefill kernel, which MG_GEMM_V2=1 (window r2, after
+    window TF) made the 256 x 128-tile v2, built for 2k-row chunks. The extension reads MG_GEMM_V2 at every launch,
+    so Engine captures the decode graphs under MG_GEMM_V2_DECODE (default 0: v1 + OCC2, window TF's kernels, the
+    same bits); prefill chunks keep v2.
+  - *Grammar requests verify trees.* A grammar.Turn request now takes the tree path (`Engine._tree_ok`; still no
+    penalties, <= 6 stop ids, <= 20 logprobs). Each round `grammar.Drafts` forks the request's Turn (its own state
+    never moves); `spec.tree(..., gram)` skips lattice candidates the grammar refuses after their path (never sampled,
+    nor their subtrees), follows every node with its one-token-mask run (tokens the sampler must pick) at the node's
+    value, and records each row's state (anchor, then each node after its path); DevSampler masks row i with that
+    state's mask, so every row is sampled exactly as plain decoding samples that path (spec == plain stays by
+    construction; acceptance is still sample equality). Linear grammar rows (DevSampler.masks) use the same forks.
+  - *Jump-forward drafts.* When a grammar request has no drafter or copy drafts this round, the tokens the grammar
+    forces next (one-token masks, then xgrammar's `find_jump_forward_tokens` of the forced string) are verified as
+    point-mass drafts (`Spec.take`, kind 'jump'). Inside trees only one-token-mask runs are inserted: xgrammar
+    tokenizes forced strings its own way ('<a' 'tem' where the model writes '<' 'atem'), and inserting those at the
+    parent's value took the rows of the model's own path (offline tools 9.2 -> 6.7 tokens per round).
+  - *Offline* [m, CPU: `spec_eval.py gtrees`, the constrained recordings (tool_call, tool_result, json_extract greedy,
+    json cut where the unconstrained recording leaves its schema) under their grammar, teacher-forced at every
+    anchor]. Tokens per round json / call / result / all: linear 15 (what grammar requests verified before) 5.90 /
+    11.62 / 9.75 / 8.59; jump-forward alone 1.05 / 2.07 / 2.00 / 1.60; tree 15 without grammar 6.41 / 11.74 / 10.00 /
+    8.91; tree 15 over grammar states 6.49 / 11.74 / 10.00 / 8.95 (+4% over linear, json +10%); tree 31 over grammar
+    7.26 / 12.41 / 10.33 / 9.58. 15 of 335 anchors have a one-token mask (the drafter predicts the forced text anyway).
+    Tree build with grammar 0.54 ms per round (CPU, mean). Window B's 'tools' prompt (391 tok/s vs 450) carries no
+    grammar, so none of this moves it; window B adds 'call' (forced tool call) and 'json' (json_schema) cases with
+    spec on == off gates and their tok/s.
+  - *Checks.* tests/test_phase1_grammar.py `draft_states` (forks never move the Turn, jump(), tree nodes all allowed
+    and their states chained), tests/test_cuda_wiring.py `tree_spec_grammar_equals_plain` (json_object + forced call,
+    greedy / seeded, batched with an unconstrained tree request: tokens and logits rows == spec off; trees and jump
+    rounds both ran; every row device-sampled).
 
 ## 9. Speed targets
 **Decode bytes per step at B=1** [e]: weights 14.91 GB + sliding window 39 × 2,048 × 1,024 B = 81.8 MB + global KV
@@ -1509,7 +1868,7 @@ both done on CPU before window B, so concurrency, cache and speculation share on
 | **A** | GPU window, ~75 min: build smoke, full kernel matrix + sanitizer, graph/PDL capture check, engine vs ref KL, decode/prefill baselines and peak rates, tile sweeps, 256k needle ×2, VRAM with the 2M pool, synthetic-KV decode at 1M | §10.4 passes; first numbers vs §9; ≥ 1.5 GiB free |
 | **B** | GPU window, ~90 min: concurrency (8 streams, batched == alone), GPU/disk restores at 60k and 250k, agent-turn timings, spec speed and identity (B = 1..8), long-context spec, gate image + video + json + queue, priority, one 1M prefill + 2 shared-prefix needles, 30-min mixed soak | all pass; within 15% of §9 targets; 0 errors |
 | **C** | release gate on the canary build (~45 min): max image → json_schema → ~178k prompt with 6 × 20k queued, 0 restarts; 5-min video; agent turns restored from SSD; VIP while busy; both API families through the gateway | all pass, then **the user says go**, then cutover.sh (auto-rollback to qwengine) |
-| | window C prep: `deploy/window_c.sh` = canary.sh (qwengine stopped, musegine:local up on a snapshot, qwengine back after, failsafe timer) running `deploy/window_c.py`: image, gateway, video, vip, queue, restore (a container restart drops the GPU parks: the next agent turn comes from the SSD), needle (1M through the gateway, longest byte gap < 60 s); ~32 min + ~4 min of swaps. `deploy/check.sh` is the dry run | |
+| | window C prep: `deploy/window_c.sh` runs inside qwengine/deploy/window.sh (engine/swap_test.sh: GPU lock, qwengine stopped and restored, failsafe timer), so users see downtime, never musegine (12-22: canary.sh had put musegine behind the prod gateway under the alias `qwengine`; before the cutover canary.sh now refuses). Inside the window a private compose project `musegine-wc` starts musegine:local on a snapshot (compose.musegine.yaml minus the alias, 127.0.0.1:30401) and a LiteLLM (prod's image, no DB, a config generated in a temp dir from prod's chat model entries pointed at musegine, a throwaway master key, 127.0.0.1:4401) on their own network; both are removed on exit (trap, plus a timer at max + 3 min), the temp dir deleted. `deploy/window_c.py` runs the gateway steps against :4401, the native ones against :30401: image, gateway, video, vip, queue, restore (a container restart drops the GPU parks: the next agent turn comes from the SSD), needle (1M through the gateway, longest byte gap < 60 s); ~32 min + ~4 min of swaps. `deploy/check.sh` is the dry run | |
 
 (Phases 3 and 4 on CPU, as built: tests/test_phase3_spec.py, test_phase3_state.py, test_phase3_sched.py,
 test_phase4_graph.py on the tiny target + a tiny drafter (tests/tiny.py). OOM recovery (lesson 4): a CUDA OOM in a

@@ -334,9 +334,14 @@ class Model:
                 kk, vv, kp = self._sliding_kv(g.seq, self.sliding[i], ps, k, v)
                 win = d.window
             f8 = kref.attn_fp8_mode() if glob and not getattr(g, 'buffered', False) else 0  # (the CUDA eager rows)
+            if not glob and kref.attn_slide8() and not getattr(g, 'buffered', False):  # cold prefill r11
+                att[s] = kref.attn_prefill_fp8(q, ps, kk.to(BF), vv.to(BF), kp, gate=gate, G=G_SLIDING, fast=True,
+                                               window=win).reshape(len(ps), -1)
+                continue
             if f8:
                 att[s] = kref.attn_prefill_fp8(q, ps, kk.to(BF), vv.to(BF), kp, gate=gate, G=G_GLOBAL, qk8=f8 == 1,
-                                               fast=kref.attn_fp8_fast(), i8=kref.attn_fp8_i8()).reshape(len(ps), -1)
+                                               fast=kref.attn_fp8_fast(), i8=kref.attn_fp8_i8(),
+                                               fast_pv=kref.attn_fp8_fast_pv()).reshape(len(ps), -1)
                 continue
             att[s] = kref.attention(q, ps, kk, vv, kp, window=win, gate=gate).reshape(len(ps), -1)
         del acc
@@ -448,6 +453,7 @@ class Model:
 EPI_PLAIN, EPI_SWIGLU, EPI_SOFTCAP = 0, 1, 2
 GEMM_AUTO, GEMM_DECODE, GEMM_CUDA_CORE, GEMM_PREFILL = 0, 1, 2, 3
 GEMM_PF_DEEP = 128                         # variant bit: deep L2 prefetch (perf round 2)
+GEMM_WS = 256                              # variant bit: warp-specialized W4A16 decode kernel, T <= 16 (decode r4)
 REPACK_W4A4, REPACK_W4A16 = 0, 2           # (+ 1: their scales)
 ROWS_PLAIN, ROWS_SWIGLU = 0, 1
 ATTN_GLOBAL, ATTN_SLIDING, ATTN_VIT, ATTN_DRAFTER = 0, 1, 2, 3
@@ -691,6 +697,8 @@ class Cuda:
                 down=self._nv([p + 'mlp.down_proj'], True)))
             if self.gpu:
                 torch.cuda.synchronize(self.dev)  # (repack -> GEMM needs a sync between them: ops_gemm.cu)
+        # prefill perf r3 (MG_PROJ_FP8): each W4A16 projection's e4m3 range shift (q|k|v|gate, o_proj)
+        self.w8 = [tuple(kref.w8_shift(L[n][1].view(torch.float8_e4m3fn)) for n in ('qkvg', 'o')) for L in self.L]
         self.gain = {k: self._put(v) for k, v in m.gain.items()}
         self.final = self._put(m.final)
         self.edit = {k: (self._put(v), float(s)) for k, (v, s) in m.edit.items()}
@@ -864,8 +872,24 @@ class Cuda:
         if self.cc and T <= 4 and name in ('gu', 'down'):
             return GEMM_CUDA_CORE
         v = self.variants.get(f'{name}:{nt_bucket(T)}', GEMM_DECODE)
+        # decode r4: q|k|v|gate, o_proj and the drafter's W4A16 GEMMs (16-row rounds) take the warp-specialized
+        # kernel (csrc ignores the bit above 16 rows and under MG_GEMM_WS=0; same bits either way)
+        if name in ('qkvg', 'o', 'drafter') and (v & 15) == GEMM_DECODE:
+            v |= GEMM_WS
         # perf round 2: o_proj and gate|up follow the longest latency-bound kernels (attention, post-attention glue)
         return v | GEMM_PF_DEEP if name in ('o', 'gu') else v
+
+    def _proj8(self, L, wsh, x, out, off, T, name):
+        """prefill perf r3, MG_PROJ_FP8=1: the eager rows [0, off) of a W4A16 projection (q|k|v|gate, o_proj) with e4m3
+        activations (act_quant8 + gemm_w4a16_x8: kref.gemm_w4a16_x8 numerics); the decode block keeps W4A16 (its
+        bits as without the flag). Scratch: dc / dg, dead from the previous layer's down GEMM to this layer's
+        down_act_quant."""
+        o, K = self.ops, x.shape[1]
+        x8, g8 = self.ws['dc'].view(-1)[:off * K].view(off, K), self.ws['dg'][:off]
+        o.act_quant8(x[:off], x8, g8)
+        o.gemm_w4a16_x8(L[0], L[1], x8, g8, L[2], wsh, out[:off])
+        if T > off:
+            o.gemm_w4a16(L[0], L[1], x[off:T], L[2], 0.0, EPI_PLAIN, None, out[off:T], self._var(name, T - off))
 
     def forward(self, groups, taps=False):
         assert self.attached, 'Cuda.attach (the engine) first'
@@ -946,10 +970,14 @@ class Cuda:
                 idx = (torch.nonzero(mask)[:, 0] + r0).to(self.dev)
                 x.index_copy_(0, idx, feats.to(self.dev, torch.float32))
         o.prenorm(x, self.gain[0, 'input_layernorm'], d.eps, 1, h, None, None, None)
+        p8 = off and os.environ.get('MG_PROJ_FP8', '0') != '0'  # prefill perf r3 (default off: new numerics)
         for i in range(d.layers):
             Li = self.L[i]
-            o.gemm_w4a16(Li['qkvg'][0], Li['qkvg'][1], h, Li['qkvg'][2], 0.0, EPI_PLAIN, None, acc,
-                         self._var('qkvg', T))
+            if p8:
+                self._proj8(Li['qkvg'], self.w8[i][0], h, acc, off, T, 'qkvg')
+            else:
+                o.gemm_w4a16(Li['qkvg'][0], Li['qkvg'][1], h, Li['qkvg'][2], 0.0, EPI_PLAIN, None, acc,
+                             self._var('qkvg', T))
             if d.glob[i]:
                 gi = self.m.gidx[i]
                 o.qkvg_post(acc, d.nh, d.nkv, d.qk_scale, d.eps, None, pos, rst, flg, q, gate, None, 0, pk, pks, pv,
@@ -979,14 +1007,18 @@ class Cuda:
                 if off:
                     o.attention(q[:off], gate[:off], att[:off], pos[:off], rsr[:off], cta_p, d.nkv, self.scale,
                                 d.window, G_SLIDING, ATTN_SLIDING, None, None, None, None, None, 0, rings, li,
-                                ks[:off], vs[:off], None, None, None, None, None, None, rws, 0)
+                                ks[:off], vs[:off], None, None, None, None, None, None, rws, 0, None,
+                                self.kvs if rws is not None else None)  # (kvs: MG_ATTN_SLIDE8's scratch table)
                 if B:
                     o.attention(q[s], gate[s], att[s], pos[s], rsr[s], cta_d, d.nkv, self.scale, d.window,
                                 G_SLIDING, ATTN_SLIDING, None, None, None, None, None, 0, rings, li, None, None,
                                 None, None, None, po_s, pm_s, rc, None, 0, tmk[s] if tmk is not None else None)
                 if off:  # after the chunk's attention (its rows may still read the ring slots they land on)
                     o.scratch_to_ring(ks[:off], vs[:off], pos[:off], rsr[:off], flg[:off], rings, li)
-            o.gemm_w4a16(Li['o'][0], Li['o'][1], att, Li['o'][2], 0.0, EPI_PLAIN, None, y, self._var('o', T))
+            if p8:
+                self._proj8(Li['o'], self.w8[i][1], att, y, off, T, 'o')
+            else:
+                o.gemm_w4a16(Li['o'][0], Li['o'][1], att, Li['o'][2], 0.0, EPI_PLAIN, None, y, self._var('o', T))
             v, sc = self.edit.get((i, 'attn'), (None, 0.0))
             o.post_edit_residual(x, y, v, None, sc, self.gain[i, 'post_attention_layernorm'], d.post_eps, None, 2,
                                  self.gain[i, 'pre_feedforward_layernorm'], d.eps, None, a, as_, gs)
