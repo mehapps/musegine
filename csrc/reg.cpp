@@ -7,6 +7,11 @@ TORCH_LIBRARY(musegine, m) {
         "Tensor(b!)? amax, int variant) -> ()", &mg::gemm_w4a4);
   m.def("gemm_w4a16(Tensor w, Tensor ws, Tensor x, float ws2, float softcap, int epi, Tensor? bias, Tensor(a!) out, "
         "int variant) -> ()", &mg::gemm_w4a16);
+  m.def("qkvg_gemm(Tensor w, Tensor ws, Tensor x, float ws2, int variant, Tensor(a!) acc, int nh, int nkv, "
+        "float qk_scale, float eps, Tensor? inv, Tensor pos, Tensor? row_slot, Tensor? row_flags, Tensor(b!) q, "
+        "Tensor(c!) gate, Tensor(d!)? ring, int layer, Tensor(e!)? pk, Tensor(f!)? pks, Tensor(g!)? pv, "
+        "Tensor(h!)? pvs, Tensor? tbl, int glayer, Tensor(i!)? k_out, Tensor(j!)? v_out, Tensor(k!)? k_scr, "
+        "Tensor(l!)? v_scr, Tensor(m!)? kq, Tensor(n!)? kqs, Tensor(o!)? vq, Tensor(p!)? vqs) -> ()", &mg::qkvg_gemm);
   m.def("act_quant8(Tensor x, Tensor(a!) x8, Tensor(b!) gs) -> ()", &mg::act_quant8);
   m.def("gemm_w4a16_x8(Tensor w, Tensor ws, Tensor x8, Tensor gs, float ws2, int wsh, Tensor(a!) out) -> ()",
         &mg::gemm_w4a16_x8);

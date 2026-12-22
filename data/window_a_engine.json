@@ -1,10 +1,10 @@
 {
  "load": {
   "ok": true,
-  "seconds": 50.2,
+  "seconds": 30.4,
   "result": {
-   "seconds": 50.2,
-   "weights_s": 34.7,
+   "seconds": 30.4,
+   "weights_s": 22.8,
    "pool_tokens": 2097152,
    "graphs": 12,
    "failed": {},
@@ -33,7 +33,7 @@
  },
  "kl": {
   "ok": true,
-  "seconds": 11.0,
+  "seconds": 11.5,
   "result": {
    "chat": {
     "mean_kl": 0.08759012818336487,
@@ -177,194 +177,57 @@
   "free_gib": 3.14,
   "peak_gib": 0.0
  },
- "drafter": {
-  "ok": true,
-  "seconds": 3.5,
-  "result": {
-   "draft_tokens_equal": 1.0,
-   "rounds": [
-    {
-     "m": 136,
-     "temp": 0.0,
-     "equal": 15,
-     "first_diff": null,
-     "cpu_conf": null,
-     "ok": true
-    },
-    {
-     "m": 136,
-     "temp": 1.0,
-     "equal": 15,
-     "first_diff": null,
-     "cpu_conf": null,
-     "ok": true
-    },
-    {
-     "m": 142,
-     "temp": 0.0,
-     "equal": 15,
-     "first_diff": null,
-     "cpu_conf": null,
-     "ok": true
-    },
-    {
-     "m": 142,
-     "temp": 1.0,
-     "equal": 15,
-     "first_diff": null,
-     "cpu_conf": null,
-     "ok": true
-    },
-    {
-     "m": 148,
-     "temp": 0.0,
-     "equal": 15,
-     "first_diff": null,
-     "cpu_conf": null,
-     "ok": true
-    },
-    {
-     "m": 148,
-     "temp": 1.0,
-     "equal": 15,
-     "first_diff": null,
-     "cpu_conf": null,
-     "ok": true
-    },
-    {
-     "m": 139,
-     "temp": 0.0,
-     "equal": 15,
-     "first_diff": null,
-     "cpu_conf": null,
-     "ok": true
-    },
-    {
-     "m": 139,
-     "temp": 1.0,
-     "equal": 15,
-     "first_diff": null,
-     "cpu_conf": null,
-     "ok": true
-    },
-    {
-     "m": 145,
-     "temp": 0.0,
-     "equal": 15,
-     "first_diff": null,
-     "cpu_conf": null,
-     "ok": true
-    },
-    {
-     "m": 145,
-     "temp": 1.0,
-     "equal": 15,
-     "first_diff": null,
-     "cpu_conf": null,
-     "ok": true
-    },
-    {
-     "m": 151,
-     "temp": 0.0,
-     "equal": 15,
-     "first_diff": null,
-     "cpu_conf": null,
-     "ok": true
-    },
-    {
-     "m": 151,
-     "temp": 1.0,
-     "equal": 15,
-     "first_diff": null,
-     "cpu_conf": null,
-     "ok": true
-    }
-   ],
-   "spec_tok_s": 419.0,
-   "plain_tok_s": 91.6,
-   "spec_eq_plain": true,
-   "drafter_replays": 48,
-   "drafter_eager": 0
-  },
-  "free_gib": 3.14,
-  "peak_gib": 0.0
- },
  "decode": {
   "ok": true,
   "seconds": 3.9,
   "result": {
    "short B=1": {
-    "ms": 10.861,
-    "tok_s": 92.1,
+    "ms": 10.757,
+    "tok_s": 93.0,
     "graph": true
    },
    "short B=2": {
-    "ms": 10.928,
-    "tok_s": 183.0,
+    "ms": 10.822,
+    "tok_s": 184.8,
     "graph": true
    },
    "short B=4": {
-    "ms": 10.973,
-    "tok_s": 364.5,
+    "ms": 10.877,
+    "tok_s": 367.7,
     "graph": true
    },
    "128k B=1": {
-    "ms": 11.985,
-    "tok_s": 83.4,
+    "ms": 11.972,
+    "tok_s": 83.5,
     "graph": true
    },
    "128k B=2": {
-    "ms": 12.071,
+    "ms": 12.073,
     "tok_s": 165.7,
     "graph": true
    },
    "128k B=4": {
-    "ms": 12.71,
-    "tok_s": 314.7,
+    "ms": 12.664,
+    "tok_s": 315.9,
     "graph": true
    },
    "1M B=1": {
-    "ms": 15.408,
-    "tok_s": 64.9,
+    "ms": 15.539,
+    "tok_s": 64.4,
     "graph": true
    },
    "1M B=2": {
-    "ms": 17.998,
-    "tok_s": 111.1,
+    "ms": 18.193,
+    "tok_s": 109.9,
     "graph": true
    },
    "1M B=4": {
-    "ms": 23.197,
-    "tok_s": 172.4,
+    "ms": 23.597,
+    "tok_s": 169.5,
     "graph": true
    }
   },
   "free_gib": 3.14,
   "peak_gib": 0.0
- },
- "prefill": {
-  "ok": true,
-  "seconds": 5.6,
-  "result": {
-   "chunk at 0": {
-    "s": 0.205,
-    "tok_s": 10005
-   },
-   "chunk at 32768": {
-    "s": 0.32,
-    "tok_s": 6404
-   },
-   "chunk at 131072": {
-    "s": 0.661,
-    "tok_s": 3098
-   },
-   "cold prompt": {
-    "tokens": 8192,
-    "s": 0.89,
-    "tok_s": 9231
-   }
-  },
-  "free_gib": 3.14,
-  "peak_gib": 0.08
  }
 }

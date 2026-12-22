@@ -64,6 +64,7 @@ struct AttnArgs {
   int kv8_P, kv8_k0, kv8_n;
   int kv8_row[4], kv8_keys[4];
   int kv8_s0[4];  // cold prefill r11 (MG_ATTN_SLIDE8): sequence j's scratch rows are keys [kv8_s0[j], + P); global 0
+  int fcomb;      // decode r5 (coop / coop2): the combine runs inside the attention kernel (coop_finish), no launch
 };
 
 constexpr int ATT_WARPS = 4, ATT_KC = 64;  // warps per CTA, keys per sub-chunk
@@ -830,11 +831,162 @@ __device__ __forceinline__ bool coop_skip(const AttnArgs& p, KeyRange kr) {
   return p.csel > 0 ? kr.last + 1 >= p.csel : (p.csel < 0 && kr.last + 1 < -int64_t(p.csel));
 }
 
+// ------------------------------------------------------------- decode r5: the decode combine inside the attention
+// MG_ATTN_FCOMB (default 1; the launcher turns it off when the 8-warp verify kernel may take rows): a coop / coop2 CTA
+// that owns a row's only key group (n == 1: every row at short global context) finishes the row from registers; with
+// n > 1 each CTA writes its partial as before, counts itself on a per-(row, kv head) counter after a threadfence, and
+// the last of the n CTAs folds the n partials (read back through L2, JC groups at a time staged in the K / V buffers
+// it no longer needs) and writes out. Both run attn_combine_kernel's per-element operations in its order (fold_ml
+// from m = -inf, l = 0, o = 0 over groups 0 .. n - 1, o / l, gate), so out equals the two-kernel path bit for bit
+// (matrix: MG_ATTN_FCOMB=0 vs 1 on coop, coop2, their split, tree rows). Saves the combine launch (~2.3 us a layer at
+// short context; at long context the last CTA's fold of 16 heads replaces the combine's 32 CTAs, about even).
+constexpr int FCOMB_MAX = 8192;  // (row, kv head) counters
+__device__ int g_comb_cnt[FCOMB_MAX];
+
+// MULTI false: n <= JC (the launcher checks J <= JC), one staging round and each head's state transient (few
+// registers: the sliding coop kernel's count stays at its main loop's); true: any n, all 16 heads' states in registers
+template <int JC, bool MULTI>
+__device__ __forceinline__ void fused_combine(const AttnArgs& p, int64_t tok, int h, int n, uint8_t* smem) {
+  constexpr int D = 128, HPG = 16;
+  const int d = threadIdx.x;  // (128 threads = D)
+  float* so = reinterpret_cast<float*>(smem);        // [HPG][JC][D]
+  float* sml = so + HPG * JC * D;                    // [HPG][JC][2]
+  if constexpr (!MULTI) {
+    const int q4 = n * D / 4;
+    for (int i = d; i < HPG * q4; i += D) {
+      const int hd = i / q4, r = i - hd * q4;
+      const int64_t src = (tok * p.nh + attn_row_head(hd, HPG, h)) * p.J * D;
+      reinterpret_cast<float4*>(so + hd * JC * D)[r] = __ldcg(reinterpret_cast<const float4*>(p.part_o + src) + r);
+    }
+    for (int i = d; i < HPG * n; i += D) {
+      const int hd = i / n, jj = i - hd * n;
+      const int64_t src = ((tok * p.nh + attn_row_head(hd, HPG, h)) * p.J + jj) * 2;
+      sml[(hd * JC + jj) * 2] = __ldcg(p.part_ml + src);
+      sml[(hd * JC + jj) * 2 + 1] = __ldcg(p.part_ml + src + 1);
+    }
+    __syncthreads();
+#pragma unroll 1
+    for (int hd = 0; hd < HPG; ++hd) {
+      float m = -INFINITY, l = 0.f, o = 0.f;
+      for (int jj = 0; jj < n; ++jj) {
+        float a, b;
+        fold_ml(m, l, sml[(hd * JC + jj) * 2], sml[(hd * JC + jj) * 2 + 1], a, b);
+        o = __fadd_rn(__fmul_rn(o, a), __fmul_rn(so[(hd * JC + jj) * D + d], b));
+      }
+      float v = __fdiv_rn(o, l);
+      const int64_t oi = (tok * p.nh + attn_row_head(hd, HPG, h)) * D + d;
+      if (p.gate != nullptr) {
+        float gt = __bfloat162float(p.gate[oi]);
+        v = __fmul_rn(v, __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-gt))));
+      }
+      p.out[oi] = __float2bfloat16_rn(v);
+    }
+    return;
+  }
+  float m[HPG], l[HPG], o[HPG];
+#pragma unroll
+  for (int hd = 0; hd < HPG; ++hd) m[hd] = -INFINITY, l[hd] = 0.f, o[hd] = 0.f;
+  for (int j0 = 0; j0 < n; j0 += JC) {
+    const int jn = min(JC, n - j0), q4 = jn * D / 4;  // float4s per head
+    for (int i = d; i < HPG * q4; i += D) {
+      const int hd = i / q4, r = i - hd * q4;
+      const int64_t src = ((tok * p.nh + attn_row_head(hd, HPG, h)) * p.J + j0) * D;
+      reinterpret_cast<float4*>(so + hd * JC * D)[r] = __ldcg(reinterpret_cast<const float4*>(p.part_o + src) + r);
+    }
+    for (int i = d; i < HPG * jn; i += D) {
+      const int hd = i / jn, jj = i - hd * jn;
+      const int64_t src = ((tok * p.nh + attn_row_head(hd, HPG, h)) * p.J + j0 + jj) * 2;
+      sml[(hd * JC + jj) * 2] = __ldcg(p.part_ml + src);
+      sml[(hd * JC + jj) * 2 + 1] = __ldcg(p.part_ml + src + 1);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int hd = 0; hd < HPG; ++hd)
+      for (int jj = 0; jj < jn; ++jj) {
+        float a, b;
+        fold_ml(m[hd], l[hd], sml[(hd * JC + jj) * 2], sml[(hd * JC + jj) * 2 + 1], a, b);
+        o[hd] = __fadd_rn(__fmul_rn(o[hd], a), __fmul_rn(so[(hd * JC + jj) * D + d], b));
+      }
+    __syncthreads();
+  }
+#pragma unroll
+  for (int hd = 0; hd < HPG; ++hd) {
+    float v = __fdiv_rn(o[hd], l[hd]);
+    const int64_t oi = (tok * p.nh + attn_row_head(hd, HPG, h)) * D + d;
+    if (p.gate != nullptr) {
+      float gt = __bfloat162float(p.gate[oi]);
+      v = __fmul_rn(v, __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-gt))));
+    }
+    p.out[oi] = __float2bfloat16_rn(v);
+  }
+}
+
+// the end of a coop / coop2 CTA: its group partial (rows g, g + 8; this warp's columns), or with p.fcomb the row's
+// output (above). smem: >= JC (16 D + 32) floats the kernel is done with.
+template <int JC, bool MULTI>
+__device__ __forceinline__ void coop_finish(const AttnArgs& p, int4 c, const KeyRange& kr, int h, const float (&go)[4][4],
+                                            const float (&gm)[2], const float (&gl)[2], uint8_t* smem) {
+  constexpr int D = 128, HPG = 16;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
+  const int n = min(int(group_of(kr.last, p.G) - group_of(kr.first, p.G)) + 1, p.J);
+  if (p.fcomb && n == 1) {
+#pragma unroll
+    for (int hh = 0; hh < 2; ++hh) {
+      const int64_t ob = (int64_t(c.x) * p.nh + attn_row_head(g + 8 * hh, HPG, h)) * D;
+      float m = -INFINITY, l = 0.f, a, b;
+      fold_ml(m, l, gm[hh], gl[hh], a, b);
+#pragma unroll
+      for (int x = 0; x < 4; ++x)
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+          const int64_t oi = ob + 8 * (4 * warp + x) + 2 * t + e;
+          float v = __fdiv_rn(__fadd_rn(__fmul_rn(0.f, a), __fmul_rn(go[x][2 * hh + e], b)), l);
+          if (p.gate != nullptr) {
+            float gt = __bfloat162float(p.gate[oi]);
+            v = __fmul_rn(v, __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-gt))));
+          }
+          p.out[oi] = __float2bfloat16_rn(v);
+        }
+    }
+    return;
+  }
+#pragma unroll
+  for (int hh = 0; hh < 2; ++hh) {
+    const int r = g + 8 * hh;
+    const int64_t slot = (int64_t(c.x) * p.nh + attn_row_head(r, HPG, h)) * p.J + blockIdx.z;
+#pragma unroll
+    for (int x = 0; x < 4; ++x)
+      *reinterpret_cast<float2*>(p.part_o + slot * D + 8 * (4 * warp + x) + 2 * t) =
+          make_float2(go[x][2 * hh], go[x][2 * hh + 1]);
+    if (warp == 0 && t == 0) {
+      p.part_ml[slot * 2] = gm[hh];
+      p.part_ml[slot * 2 + 1] = gl[hh];
+    }
+  }
+  if (!p.fcomb) return;
+  __shared__ int last;
+  __threadfence();  // this CTA's partial is visible device-wide before it counts itself
+  __syncthreads();  // (also: every warp is done with the K / V buffers fused_combine stages into)
+  const int64_t ci = int64_t(c.x) * p.nkv + h;
+  if (tid == 0) {
+    const int prev = atomicAdd(&g_comb_cnt[ci], 1);
+    last = prev == n - 1;
+    if (last) g_comb_cnt[ci] = 0;
+  }
+  __syncthreads();
+  if (!last) return;
+  __threadfence();
+  fused_combine<JC, MULTI>(p, c.x, h, n, smem);
+}
+
 // TREE (tree spec): the instantiation that applies p.tmask (index.h tree_key); the plain one compiles without the
 // remap (window A after round 4: carrying it cost every W = 1 decode step 192 -> 243 registers in coop<pages>, and
 // with them the o / gate|up GEMMs' PDL co-residency, +0.7 ms a step at short context)
+// decode r5: registers pinned near round 4's counts (ptxas went 181 -> 234 for the ring kernel when the unchanged
+// partial stores merely moved into coop_finish; the count decides which GEMM CTAs stay co-resident under PDL)
+constexpr int coop_maxreg(int ks, bool tree) { return ks == KS_RING ? 192 : tree ? 224 : 200; }
 template <int KS, bool TREE = false>
-__global__ void __launch_bounds__(ATT_WARPS * 32, 1) attn_coop_kernel(AttnArgs p) {
+__global__ void __maxnreg__(coop_maxreg(KS, TREE)) attn_coop_kernel(AttnArgs p) {
   constexpr int D = 128, HPG = 16, NST = CoopSmem<KS>::ST;
   extern __shared__ __align__(16) uint8_t smem[];
   float* red = reinterpret_cast<float*>(smem + CoopSmem<KS>::RED);
@@ -1063,20 +1215,7 @@ __global__ void __launch_bounds__(ATT_WARPS * 32, 1) attn_coop_kernel(AttnArgs p
     }
   }
   cp_async_wait<0>();
-  // the group's partial: rows g, g + 8; this warp's columns
-#pragma unroll
-  for (int hh = 0; hh < 2; ++hh) {
-    const int r = g + 8 * hh;
-    const int64_t slot = (int64_t(c.x) * p.nh + attn_row_head(r, HPG, h)) * p.J + blockIdx.z;
-#pragma unroll
-    for (int x = 0; x < 4; ++x)
-      *reinterpret_cast<float2*>(p.part_o + slot * D + 8 * (4 * warp + x) + 2 * t) =
-          make_float2(go[x][2 * hh], go[x][2 * hh + 1]);
-    if (warp == 0 && t == 0) {
-      p.part_ml[slot * 2] = gm[hh];
-      p.part_ml[slot * 2 + 1] = gl[hh];
-    }
-  }
+  coop_finish<8, KS == KS_PAGES>(p, c, kr, h, go, gm, gl, smem);  // (K / V stages: >= 66.5 KB for 8 groups)
   if (!p.early) pdl_launch();
 }
 
@@ -2584,6 +2723,8 @@ struct Coop2Smem {
   static constexpr int BYTES = PT + COOP_PGMAX * 4;
 };
 static_assert(Coop2Smem::BYTES == attn_coop2_smem(), "smem.h attn_coop2_smem");
+static_assert(5 * (16 * 128 + 32) * 4 <= Coop2Smem::RED && 8 * (16 * 128 + 32) * 4 <= CoopSmem<KS_PAGES>::RED &&
+                  8 * (16 * 128 + 32) * 4 <= CoopSmem<KS_RING>::RED, "decode r5: fused_combine staging");
 
 template <bool TREE = false>  // (attn_coop_kernel's TREE)
 __global__ void __launch_bounds__(ATT_WARPS * 32, 2) attn_coop2_kernel(AttnArgs p) {
@@ -2785,19 +2926,7 @@ __global__ void __launch_bounds__(ATT_WARPS * 32, 2) attn_coop2_kernel(AttnArgs 
     }
   }
   cp_async_wait<0>();
-#pragma unroll
-  for (int hh = 0; hh < 2; ++hh) {
-    const int r = g + 8 * hh;
-    const int64_t slot = (int64_t(c.x) * p.nh + attn_row_head(r, HPG, h)) * p.J + blockIdx.z;
-#pragma unroll
-    for (int x = 0; x < 4; ++x)
-      *reinterpret_cast<float2*>(p.part_o + slot * D + 8 * (4 * warp + x) + 2 * t) =
-          make_float2(go[x][2 * hh], go[x][2 * hh + 1]);
-    if (warp == 0 && t == 0) {
-      p.part_ml[slot * 2] = gm[hh];
-      p.part_ml[slot * 2 + 1] = gl[hh];
-    }
-  }
+  coop_finish<5, true>(p, c, kr, h, go, gm, gl, smem);  // (raw + bf16 K / V + p: 47.5 KB, 5 groups need 41.6)
   if (!p.early) pdl_launch();
 }
 

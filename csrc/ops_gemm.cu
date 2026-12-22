@@ -2,10 +2,77 @@
 // the epilogue (never on T beyond the n-tile count), so every row's arithmetic is the same at any batch size; the
 // one T-dependent pick (w4a4_pre: v1 vs the v2 forms) is between kernels with equal bits.
 #include "gemm.cuh"
+#include "qkvg.cuh"
 #include "ops.h"
 #include "smem.h"
 
 namespace mg {
+
+QkvgArgs qkvg_args(const Tensor& acc, int64_t nh, int64_t nkv, double qk_scale, double eps, const OptT& inv,
+                   const Tensor& pos, const OptT& row_slot, const OptT& row_flags, const Tensor& q, const Tensor& gate,
+                   const OptT& ring, int64_t layer, const OptT& pk, const OptT& pks, const OptT& pv, const OptT& pvs,
+                   const OptT& tbl, int64_t glayer, const OptT& k_out, const OptT& v_out, const OptT& k_scr,
+                   const OptT& v_scr, const OptT& kq, const OptT& kqs, const OptT& vq, const OptT& vqs);  // ops_glue.cu
+
+// ------------------------------------------------------------------- decode r5: q|k|v|gate GEMM + qkvg_post fused
+// w4a16_decode's loop and epilogue (acc fp32 as before), then the qkvg_post work in the same kernel: gate CTAs cast
+// their own columns to bf16 from the values they just stored; each head (128 rows = CPH CTAs) is finished by the
+// last of its CTAs to arrive (threadfence + per-head counter, reset by that CTA, so the counters are zero between
+// launches), which runs qkvg_post_kernel's per-head code (glue.cuh qkvg_head) on the head's accumulators read back
+// through L2, for every row. Same operations on the same fp32 values: q / gate / ring / pages / dense outputs equal
+// the two-kernel path bit for bit (matrix: MG_QKVG_FUSE=0 vs 1). Saves the qkvg_post launch and its PDL gap (~4-5 us
+// a layer at B = 1) for a ~1-2 us tail on the last CTA of each head; only for decode-sized T (the tail runs a
+// head's rows on WARPS warps).
+constexpr int QKVG_MAXH = 128;
+__device__ int g_qkvg_cnt[QKVG_MAXH];
+
+template <int NT, int WARPS, int PF>
+__global__ void __launch_bounds__(WARPS * 32, 1) w4a16_qkvg(GemmArgs p, QkvgArgs q) {
+  constexpr int HD = 128, R = 16 * WARPS, CPH = HD / R;
+  static_assert(HD % R == 0 && CPH > 1, "a head spans whole CTAs");
+  __shared__ int last;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+  const int64_t rt0 = int64_t(blockIdx.x) * WARPS + warp;
+  float acc[1][NT][4];
+  w4a16_decode_main<1, NT, PF>(p, rt0, acc);
+  pdl_launch();
+  epilogue<EPI_PLAIN, false, 1, NT>(p, acc, rt0, 0, nullptr, warp, WARPS, blockIdx.x);
+  const int nqkv = q.nh + 2 * q.nkv;
+  const int64_t row0 = int64_t(blockIdx.x) * R, gate0 = int64_t(nqkv) * HD;
+  if (row0 >= gate0) {  // gate: bf16 of the epilogue's v = acc * ws2 (what qkvg_post reads back and casts)
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int64_t row = rt0 * 16 + g + 8 * h;
+#pragma unroll
+      for (int j = 0; j < NT; ++j)
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+          const int tok = 8 * j + 2 * t + e;
+          if (tok < p.T)
+            q.gate[int64_t(tok) * q.nh * HD + (row - gate0)] = __float2bfloat16_rn(__fmul_rn(acc[0][j][2 * h + e], p.ws2));
+        }
+    }
+    return;
+  }
+  const int hh = int(row0 / HD);
+  __threadfence();  // this CTA's accumulators are visible device-wide before it counts itself
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const int prev = atomicAdd(&g_qkvg_cnt[hh], 1);
+    last = prev == CPH - 1;
+    if (last) g_qkvg_cnt[hh] = 0;
+  }
+  __syncthreads();
+  if (!last) return;
+  __threadfence();
+  const int64_t W = gate0 + int64_t(q.nh) * HD;
+  for (int64_t row = warp; row < q.T; row += WARPS) {
+    const int32_t pos = q.pos[row];
+    float cs[2], sn[2];
+    qkvg_rope(q, pos, lane, cs, sn);
+    qkvg_head<true>(q, row, hh, lane, q.acc + row * W, qkvg_wpos(q, row, pos), cs, sn);
+  }
+}
 
 // Load time only: the decode GEMMs read weights before their PDL wait, so a GEMM must never directly follow the
 // repack of its own weights on a stream without a synchronization (or any non-kernel op) in between.
@@ -290,6 +357,53 @@ void gemm_w4a4(const Tensor& w, const Tensor& ws, const Tensor& a, const Tensor&
     if (epi == EPI_SWIGLU) w4a4_pre<EPI_SWIGLU>(p);
     else w4a4_pre<EPI_PLAIN>(p);
   }
+}
+
+// decode r5: the q|k|v|gate GEMM (gemm_w4a16, EPI_PLAIN, into acc) and qkvg_post (same arguments) as one op. Fused
+// (w4a16_qkvg) for the decode MMA kernel at T <= MG_QKVG_FUSE_T (default 4) rows; otherwise, and with
+// MG_QKVG_FUSE=0, the two kernels. Same bits either way.
+void qkvg_gemm(const Tensor& w, const Tensor& ws, const Tensor& x, double ws2, int64_t variant, const Tensor& acc,
+               int64_t nh, int64_t nkv, double qk_scale, double eps, const OptT& inv, const Tensor& pos,
+               const OptT& row_slot, const OptT& row_flags, const Tensor& q, const Tensor& gate, const OptT& ring,
+               int64_t layer, const OptT& pk, const OptT& pks, const OptT& pv, const OptT& pvs, const OptT& tbl,
+               int64_t glayer, const OptT& k_out, const OptT& v_out, const OptT& k_scr, const OptT& v_scr,
+               const OptT& kq, const OptT& kqs, const OptT& vq, const OptT& vqs) {
+  MG_CHECK_CUDA(w); MG_CHECK_CUDA(ws); MG_CHECK_CUDA(x);
+  MG_CHECK_DT(x, at::kBFloat16);
+  const int T = int(x.size(0)), K = int(x.size(1)), N = int(w.numel() / (K / 2));
+  const QkvgArgs qa = qkvg_args(acc, nh, nkv, qk_scale, eps, inv, pos, row_slot, row_flags, q, gate, ring, layer, pk,
+                                pks, pv, pvs, tbl, glayer, k_out, v_out, k_scr, v_scr, kq, kqs, vq, vqs);
+  int kind = int(variant & 15), cfg = int((variant >> 4) & 3);
+  if (kind == 0) kind = T <= 64 ? 1 : 3;
+  int warps = 0, pf = 0;
+  if (K % 256 == 0 && N % 64 == 0) {
+    pick_decode(N, K / 64, &warps, &pf);
+    if (cfg) warps = cfg == 1 ? 2 : 4;
+    if (variant & 64) pf = 4;
+  }
+  const bool wsk = (variant & 256) && nt_of(T) <= 2 && env_int("MG_GEMM_WS", 0);  // (gemm_w4a16 would take ws)
+  const bool fuse = env_int("MG_QKVG_FUSE", 0) && kind == 1 && !wsk && T >= 1 && T <= env_int("MG_QKVG_FUSE_T", 4) &&
+                    nt_of(T) <= 2 && warps != 0 && N == acc.size(1) && acc.size(0) == T && pos.numel() >= T &&
+                    nh + 2 * nkv <= QKVG_MAXH && ws.numel() == int64_t(N) * K / 16 && acc.numel() == int64_t(T) * N;
+  if (!fuse) {
+    gemm_w4a16(w, ws, x, ws2, 0.0, EPI_PLAIN, std::nullopt, acc, variant);
+    qkvg_post(acc, nh, nkv, qk_scale, eps, inv, pos, row_slot, row_flags, q, gate, ring, layer, pk, pks, pv, pvs, tbl,
+              glayer, k_out, v_out, k_scr, v_scr, kq, kqs, vq, vqs);
+    return;
+  }
+  GemmArgs p{};
+  p.w = ptr<const uint8_t>(w); p.ws = ptr<const uint8_t>(ws); p.a = x.data_ptr(); p.out = acc.data_ptr();
+  p.T = T; p.N = N; p.K = K; p.ws2 = float(ws2);
+  p.pre = l2_pre(N, K / 64, pf, variant & 128);
+  const c10::cuda::CUDAGuard guard(w.device());
+  const dim3 grid(unsigned(N / (16 * warps)));
+  const int nt = nt_of(T);
+#define MG_QKVG(NT_, W_, PF_) launch(w4a16_qkvg<NT_, W_, PF_>, grid, dim3(W_ * 32), 0, p, qa)
+  if (warps == 2 && pf == 8) { if (nt == 1) MG_QKVG(1, 2, 8); else MG_QKVG(2, 2, 8); }
+  else if (warps == 2) { if (nt == 1) MG_QKVG(1, 2, 4); else MG_QKVG(2, 2, 4); }
+  else if (pf == 8) { if (nt == 1) MG_QKVG(1, 4, 8); else MG_QKVG(2, 4, 8); }
+  else { if (nt == 1) MG_QKVG(1, 4, 4); else MG_QKVG(2, 4, 4); }
+#undef MG_QKVG
 }
 
 void gemm_w4a16(const Tensor& w, const Tensor& ws, const Tensor& x, double ws2, double softcap, int64_t epi,

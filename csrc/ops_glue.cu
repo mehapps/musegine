@@ -65,6 +65,8 @@ NormOut norm_out_args(int64_t mode, const OptT& h, const OptT& codes, const OptT
     o.codes = optr<uint8_t>(codes);
     o.scales = optr<uint8_t>(scales);
     o.gs = optr<float>(gs);
+    // decode r5: block-per-thread act-quant (same bytes); its 8-byte code stores need an aligned codes tensor
+    o.qblk = env_int("MG_GLUE_QBLK", 1) && reinterpret_cast<uintptr_t>(o.codes) % 8 == 0;
   } else if (mode == 3) {
     TORCH_CHECK(h.has_value() && h->scalar_type() == at::kFloat && h->numel() == T * H, "norm: h fp32 [T, H]");
     o.hf = optr<float>(h);
@@ -115,6 +117,7 @@ void post_edit_residual(const Tensor& x, const Tensor& y, const OptT& v, const O
     p.next = norm_out_args(next, h, codes, scales, gs, T, H);
   }
   p.early = pdl_early();
+  p.xpre = env_int("MG_POST_XPRE", 1);  // decode r5 (glue.cuh post_edit_residual_v2_kernel: x before the PDL wait)
   by_ept<PostL>(H, T, int(next), p);
 }
 
@@ -137,11 +140,11 @@ void down_act_quant(const Tensor& m, const Tensor& amax, const Tensor& codes, co
          ptr<uint8_t>(codes), ptr<uint8_t>(scales), ptr<float>(gs), int(pdl_early()));
 }
 
-void qkvg_post(const Tensor& acc, int64_t nh, int64_t nkv, double qk_scale, double eps, const OptT& inv,
-               const Tensor& pos, const OptT& row_slot, const OptT& row_flags, const Tensor& q, const Tensor& gate,
-               const OptT& ring, int64_t layer, const OptT& pk, const OptT& pks, const OptT& pv, const OptT& pvs,
-               const OptT& tbl, int64_t glayer, const OptT& k_out, const OptT& v_out, const OptT& k_scr,
-               const OptT& v_scr, const OptT& kq, const OptT& kqs, const OptT& vq, const OptT& vqs) {
+QkvgArgs qkvg_args(const Tensor& acc, int64_t nh, int64_t nkv, double qk_scale, double eps, const OptT& inv,
+                   const Tensor& pos, const OptT& row_slot, const OptT& row_flags, const Tensor& q, const Tensor& gate,
+                   const OptT& ring, int64_t layer, const OptT& pk, const OptT& pks, const OptT& pv, const OptT& pvs,
+                   const OptT& tbl, int64_t glayer, const OptT& k_out, const OptT& v_out, const OptT& k_scr,
+                   const OptT& v_scr, const OptT& kq, const OptT& kqs, const OptT& vq, const OptT& vqs) {
   MG_CHECK_CUDA(acc); MG_CHECK_CUDA(pos); MG_CHECK_CUDA(q); MG_CHECK_CUDA(gate);
   MG_CHECK_DT(acc, at::kFloat);
   MG_CHECK_DT(pos, at::kInt);
@@ -168,7 +171,17 @@ void qkvg_post(const Tensor& acc, int64_t nh, int64_t nkv, double qk_scale, doub
   p.k_scr = optr<__nv_bfloat16>(k_scr); p.v_scr = optr<__nv_bfloat16>(v_scr);
   p.kq_out = optr<uint8_t>(kq); p.kqs_out = optr<uint8_t>(kqs); p.vq_out = optr<uint8_t>(vq); p.vqs_out = optr<uint8_t>(vqs);
   p.early = pdl_early();
-  launch(qkvg_post_kernel, dim3(T, glue_y(T, int((nh + 2 * nkv + 7) / 8))), dim3(256), 0, p);
+  return p;
+}
+
+void qkvg_post(const Tensor& acc, int64_t nh, int64_t nkv, double qk_scale, double eps, const OptT& inv,
+               const Tensor& pos, const OptT& row_slot, const OptT& row_flags, const Tensor& q, const Tensor& gate,
+               const OptT& ring, int64_t layer, const OptT& pk, const OptT& pks, const OptT& pv, const OptT& pvs,
+               const OptT& tbl, int64_t glayer, const OptT& k_out, const OptT& v_out, const OptT& k_scr,
+               const OptT& v_scr, const OptT& kq, const OptT& kqs, const OptT& vq, const OptT& vqs) {
+  const QkvgArgs p = qkvg_args(acc, nh, nkv, qk_scale, eps, inv, pos, row_slot, row_flags, q, gate, ring, layer, pk, pks,
+                               pv, pvs, tbl, glayer, k_out, v_out, k_scr, v_scr, kq, kqs, vq, vqs);
+  launch(qkvg_post_kernel, dim3(p.T, glue_y(p.T, int((nh + 2 * nkv + 7) / 8))), dim3(256), 0, p);
 }
 
 void scratch_to_ring(const Tensor& k_scr, const Tensor& v_scr, const Tensor& pos, const Tensor& row_slot,

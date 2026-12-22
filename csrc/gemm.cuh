@@ -293,11 +293,12 @@ __device__ __forceinline__ void w4a16_dequant(const uint4& c, uint32_t sc2, uint
   }
 }
 
-template <int RT, int NT, int WARPS, int EPI, int PF>
-__global__ void __launch_bounds__(WARPS * 32, 1) w4a16_decode(GemmArgs p) {
-  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+// the decode loop (shared by w4a16_decode and decode r5's fused q|k|v|gate kernel, ops_gemm.cu): acc of row tiles
+// rt0 .. rt0 + RT - 1, every element one ascending k-step chain
+template <int RT, int NT, int PF>
+__device__ __forceinline__ void w4a16_decode_main(const GemmArgs& p, int64_t rt0, float (&acc)[RT][NT][4]) {
+  const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int KS = p.K / 64;
-  const int64_t rt0 = (int64_t(blockIdx.x) * WARPS + warp) * RT;
   const uint4* wp = reinterpret_cast<const uint4*>(p.w) + lane;
   const uint8_t* sp = p.ws + lane * 8;
   uint4 a[PF][RT];
@@ -317,7 +318,6 @@ __global__ void __launch_bounds__(WARPS * 32, 1) w4a16_decode(GemmArgs p) {
   uint32_t xoff[NT];
 #pragma unroll
   for (int j = 0; j < NT; ++j) xoff[j] = uint32_t(min(8 * j + g, p.T - 1)) * uint32_t(p.K) * 2u;
-  float acc[RT][NT][4];
 #pragma unroll
   for (int r = 0; r < RT; ++r)
 #pragma unroll
@@ -354,6 +354,14 @@ __global__ void __launch_bounds__(WARPS * 32, 1) w4a16_decode(GemmArgs p) {
       }
     }
   }
+}
+
+template <int RT, int NT, int WARPS, int EPI, int PF>
+__global__ void __launch_bounds__(WARPS * 32, 1) w4a16_decode(GemmArgs p) {
+  const int warp = threadIdx.x >> 5;
+  const int64_t rt0 = (int64_t(blockIdx.x) * WARPS + warp) * RT;
+  float acc[RT][NT][4];
+  w4a16_decode_main<RT, NT, PF>(p, rt0, acc);
   pdl_launch();
   epilogue<EPI, false, RT, NT>(p, acc, rt0, 0, nullptr, warp, WARPS, blockIdx.x);
 }

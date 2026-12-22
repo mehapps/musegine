@@ -97,6 +97,12 @@ void gemm_w4a4(const Tensor& w, const Tensor& ws, const Tensor& a, const Tensor&
 void gemm_w4a16(const Tensor& w, const Tensor& ws, const Tensor& x, double ws2, double softcap, int64_t epi,
                 const OptT& bias, const Tensor& out, int64_t variant);
 void act_quant8(const Tensor& x, const Tensor& x8, const Tensor& gs);
+void qkvg_gemm(const Tensor& w, const Tensor& ws, const Tensor& x, double ws2, int64_t variant, const Tensor& acc,
+               int64_t nh, int64_t nkv, double qk_scale, double eps, const OptT& inv, const Tensor& pos,
+               const OptT& row_slot, const OptT& row_flags, const Tensor& q, const Tensor& gate, const OptT& ring,
+               int64_t layer, const OptT& pk, const OptT& pks, const OptT& pv, const OptT& pvs, const OptT& tbl,
+               int64_t glayer, const OptT& k_out, const OptT& v_out, const OptT& k_scr, const OptT& v_scr,
+               const OptT& kq, const OptT& kqs, const OptT& vq, const OptT& vqs);
 void gemm_w4a16_x8(const Tensor& w, const Tensor& ws, const Tensor& x8, const Tensor& gs, double ws2, int64_t wsh,
                    const Tensor& out);
 

@@ -3,6 +3,7 @@
 // thread j holds elements j + 256 i (the R256 lane layout), so every row reduction is kref.rowsum's order.
 #pragma once
 #include "common.cuh"
+#include "qkvg.cuh"  // (#2a q|k|v|gate per-head epilogue + #12 KV write; shared with ops_gemm.cu)
 
 namespace mg {
 
@@ -26,11 +27,15 @@ struct NormOut {
   uint8_t* scales;    // e4m3 [T, H/16]
   float* gs;          // fp32 [T]
   float* hf;          // MODE 3: fp32 [T, H]
+  int qblk;           // decode r5, MODE 2 with a staging buffer: one thread per 16-block (MG_GLUE_QBLK, default 1)
 };
 
+// decode r5: MODE 2 with hb (H floats of smem) and o.qblk stages h there and quantizes each 16-block in one thread
+// (quant16_thread: the same amax, scale and per-element divisions as quant16_lane, so the same bytes) instead of 26
+// half-warp rounds of shuffles and two divisions per element; ~2x fewer instructions on the post-attention path.
 template <int EPT, int MODE>  // MODE 1: bf16 h, 2: NVFP4 act-quant, 3: fp32 h; g[i] = gain[j + 256 i]
 __device__ __forceinline__ void norm_out_g(const float (&x)[EPT], const float (&g)[EPT], float eps, int64_t row,
-                                           const NormOut& o, float* sm) {
+                                           const NormOut& o, float* sm, float* hb = nullptr) {
   constexpr int H = 256 * EPT;
   const int j = threadIdx.x;
   float r = rms_r(tree256(lane_sumsq(x), sm), float(H), eps);
@@ -43,6 +48,38 @@ __device__ __forceinline__ void norm_out_g(const float (&x)[EPT], const float (&
   } else if constexpr (MODE == 3) {
 #pragma unroll
     for (int i = 0; i < EPT; ++i) o.hf[row * H + j + 256 * i] = h[i];
+  } else if (hb != nullptr && o.qblk) {
+    float a = 0.f;
+#pragma unroll
+    for (int i = 0; i < EPT; ++i) {
+      a = fmaxf(a, fabsf(h[i]));
+      hb[j + 256 * i] = h[i];
+    }
+    a = warp_max(a);
+    if ((j & 31) == 0) sm[j >> 5] = a;
+    __syncthreads();  // (also: every h is in hb)
+    a = sm[0];
+#pragma unroll
+    for (int w = 1; w < 8; ++w) a = fmaxf(a, sm[w]);
+    const float gs = act_scale(a);
+    if (j == 0) o.gs[row] = gs;
+    for (int b = j; b < H / 16; b += 256) {
+      const float4* src = reinterpret_cast<const float4*>(hb + 16 * b);
+      float xv[16];
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        const float4 f = src[u];
+        xv[4 * u] = f.x;
+        xv[4 * u + 1] = f.y;
+        xv[4 * u + 2] = f.z;
+        xv[4 * u + 3] = f.w;
+      }
+      uint32_t c[2];
+      const uint8_t sc = quant16_thread(xv, gs, c);
+      *reinterpret_cast<uint2*>(o.codes + row * (H / 2) + b * 8) = make_uint2(c[0], c[1]);
+      o.scales[row * (H / 16) + b] = sc;
+    }
+    __syncthreads();
   } else {
     float a = 0.f;
 #pragma unroll
@@ -70,11 +107,11 @@ __device__ __forceinline__ void norm_out_g(const float (&x)[EPT], const float (&
 
 template <int EPT, int MODE>
 __device__ __forceinline__ void norm_out(const float (&x)[EPT], const float* __restrict__ gain, float eps, int64_t row,
-                                         const NormOut& o, float* sm) {
+                                         const NormOut& o, float* sm, float* hb = nullptr) {
   float g[EPT];
 #pragma unroll
   for (int i = 0; i < EPT; ++i) g[i] = gain[threadIdx.x + 256 * i];
-  norm_out_g<EPT, MODE>(x, g, eps, row, o, sm);
+  norm_out_g<EPT, MODE>(x, g, eps, row, o, sm, hb);
 }
 
 // ------------------------------------------------------------------------------------------- #5 embedding + norm
@@ -112,13 +149,14 @@ __global__ void __launch_bounds__(256) prenorm_kernel(const float* __restrict__ 
                                                       NormOut o) {
   constexpr int H = 256 * EPT;
   __shared__ float sm[264];
+  __shared__ __align__(16) float hb[MODE == 2 ? H : 1];  // (decode r5: MODE 2's block-quant staging)
   pdl_wait();
   const int64_t row = blockIdx.x;
   float v[EPT];
 #pragma unroll
   for (int i = 0; i < EPT; ++i) v[i] = x[row * H + threadIdx.x + 256 * i];
   pdl_launch();
-  norm_out<EPT, MODE>(v, gain, eps, row, o, sm);
+  norm_out<EPT, MODE>(v, gain, eps, row, o, sm, MODE == 2 ? hb : nullptr);
 }
 
 // --------------------------------------------------------------------- #5 post-norm + edit + residual (+ next norm)
@@ -138,6 +176,7 @@ struct PostArgs {
   float eps2;
   NormOut next;
   int early;  // (v2) launch_dependents right after the PDL wait
+  int xpre;   // (v2, decode r5) load the residual x before the PDL wait (see post_edit_residual_v2_kernel)
 };
 
 template <int EPT, int NEXT>
@@ -220,15 +259,27 @@ __global__ void __launch_bounds__(256) post_edit_residual_v2_kernel(PostArgs p) 
 #pragma unroll
     for (int i = 0; i < EPT; ++i) g2[i] = __ldg(p.gain2 + j + 256 * i);
   }
+  // decode r5 (p.xpre, MG_POST_XPRE, default 1): the residual x is read before the PDL wait. x was last written by the
+  // post kernel two GEMMs back (or embed_rows), never by the kernel right before this one, and every kernel that
+  // precedes a post kernel (the GEMMs) releases its dependents only after its own wait, so when this CTA starts every
+  // kernel before that GEMM has completed: the same values. At decode x is cold (~270 MB of weights streamed since
+  // post_mlp wrote it) and its DRAM reads otherwise queue behind gate|up's weight prefetch, released right below.
+  float* xr = p.x + row * H;
+  float xo[EPT];
+  if (p.xpre) {
+#pragma unroll
+    for (int i = 0; i < EPT; ++i) xo[i] = xr[j + 256 * i];
+  }
   pdl_wait();
   if (p.early) pdl_launch();
   const float* yr = p.y + row * H;
-  float* xr = p.x + row * H;
-  float y[EPT], xo[EPT];
+  float y[EPT];
 #pragma unroll
   for (int i = 0; i < EPT; ++i) y[i] = yr[j + 256 * i];
+  if (!p.xpre) {
 #pragma unroll
-  for (int i = 0; i < EPT; ++i) xo[i] = xr[j + 256 * i];
+    for (int i = 0; i < EPT; ++i) xo[i] = xr[j + 256 * i];
+  }
   if (edit) {
     if (!own_parts) {
       for (int q = j; q < NP; q += 256) parts[q] = p.cparts[row * NP + q];
@@ -267,7 +318,7 @@ __global__ void __launch_bounds__(256) post_edit_residual_v2_kernel(PostArgs p) 
     for (int i = 0; i < EPT; ++i) p.z[row * H + j + 256 * i] = __fmul_rn(__fmul_rn(y[i], r), g[i]);
   }
   if (!p.early) pdl_launch();
-  if constexpr (NEXT != 0) norm_out_g<EPT, NEXT>(xn, g2, p.eps2, row, p.next, sm);
+  if constexpr (NEXT != 0) norm_out_g<EPT, NEXT>(xn, g2, p.eps2, row, p.next, sm, ys);  // (ys is free by now)
 }
 
 // --------------------------------------------------------------------------------- edit partials (kref, standalone)
@@ -327,36 +378,6 @@ __global__ void __launch_bounds__(256) down_act_quant_kernel(const __nv_bfloat16
   if (!early) pdl_launch();
 }
 
-// ------------------------------------------------------------------- #2a q|k|v|gate epilogue + #12 KV write
-// acc fp32 [T, (nh + 2 nkv) 128 + nh 128] -> q bf16 [T, nh, 128], gate bf16 [T, nh 128]; k / v go to the sliding
-// ring (bf16, slot pos % R, rows flagged in row_flags bit 0) or the global pages (NVFP4, global scale 1), and
-// optionally to dense outputs (k / v fp32 [T, nkv, 128] for tests, scratch bf16 [T, nkv, 128] for prefill).
-struct QkvgArgs {
-  const float* acc;
-  int T, nh, nkv;
-  float qk_scale, eps;
-  const float* inv;          // RoPE inverse frequencies fp32 [64] (host table); null: NoPE (global layers)
-  const int32_t* pos;        // [T]
-  const int32_t* row_slot;   // [T] sequence slot (ring / page-table row)
-  const int32_t* row_flags;  // [T] bit 0: write the ring row here (decode / verify rows only; prefill rows go
-                             // through scratch_to_ring after attention); null: all. Bits 8-13 (tree spec): the
-                             // row's K / V go to position pos + this (index.h tree_key), its RoPE stays at pos
-  __nv_bfloat16* q;
-  __nv_bfloat16* gate;
-  // sliding
-  __nv_bfloat16* ring;       // [S, R, SW, 2, nkv, 128]
-  int R, SW, layer;
-  // global
-  uint8_t *pk, *pks, *pv, *pvs;  // pool [slots, G, nkv, 64] / [slots, G, nkv, 8]
-  const int32_t* tbl;        // page tables int32 [S, tbl_stride]
-  int tbl_stride, G, glayer;
-  // dense outputs (optional)
-  float *k_out, *v_out;
-  __nv_bfloat16 *k_scr, *v_scr;
-  uint8_t *kq_out, *kqs_out, *vq_out, *vqs_out;  // dense NVFP4 rows [T, nkv, 64] / [T, nkv, 8]
-  int early;  // launch_dependents right after the PDL wait
-};
-
 // perf round 1: grid (T, Y): CTA y takes heads 8 y + warp (+ 8 Y ...) and gate elements y 256 + j (+ 256 Y ...),
 // gate loads batched 4 deep (v1: Y = 1). Per-element work unchanged: bit-identical for any Y.
 __global__ void __launch_bounds__(256) qkvg_post_kernel(QkvgArgs p) {
@@ -368,94 +389,10 @@ __global__ void __launch_bounds__(256) qkvg_post_kernel(QkvgArgs p) {
   if (p.early) pdl_launch();
   const float* a = p.acc + row * W;
   const int32_t pos = p.pos[row];
-  const int32_t wpos = pos + (p.row_flags != nullptr ? (p.row_flags[row] >> 8) & 63 : 0);  // K / V write position
+  const int32_t wpos = qkvg_wpos(p, row, pos);
   float cs[2], sn[2];
-  if (p.inv != nullptr) {
-#pragma unroll
-    for (int u = 0; u < 2; ++u) {
-      float ang = __fmul_rn(float(pos), p.inv[lane + 32 * u]);
-      sincos_rope(ang, &sn[u], &cs[u]);
-    }
-  }
-  for (int hh = blockIdx.y * 8 + warp; hh < nq + 2 * nk; hh += 8 * gridDim.y) {
-    float e[4];
-#pragma unroll
-    for (int u = 0; u < 4; ++u) e[u] = a[hh * HD + lane + 32 * u];
-    const bool is_v = hh >= nq + nk;
-    if (!is_v) {
-      float ss = __fmul_rn(e[0], e[0]);
-#pragma unroll
-      for (int u = 1; u < 4; ++u) ss = __fadd_rn(ss, __fmul_rn(e[u], e[u]));
-      float r = rms_r(tree32(ss), float(HD), p.eps);
-#pragma unroll
-      for (int u = 0; u < 4; ++u) {
-        e[u] = __fmul_rn(e[u], r);
-        if (hh < nq) e[u] = __fmul_rn(e[u], p.qk_scale);
-      }
-      if (p.inv != nullptr) {  // NEOX rotate-half: (e0, e2) and (e1, e3) are the pairs (i, i + 64)
-#pragma unroll
-        for (int u = 0; u < 2; ++u) {
-          float x1 = e[u], x2 = e[u + 2];
-          e[u] = __fadd_rn(__fmul_rn(x1, cs[u]), -__fmul_rn(x2, sn[u]));
-          e[u + 2] = __fadd_rn(__fmul_rn(x2, cs[u]), __fmul_rn(x1, sn[u]));
-        }
-      }
-    }
-    if (hh < nq) {
-#pragma unroll
-      for (int u = 0; u < 4; ++u) p.q[(row * nq + hh) * HD + lane + 32 * u] = __float2bfloat16_rn(e[u]);
-      continue;
-    }
-    const int kv = is_v ? 1 : 0, h = hh - nq - kv * nk;
-    if (p.k_out != nullptr) {
-      float* d = (kv ? p.v_out : p.k_out) + (row * nk + h) * HD;
-#pragma unroll
-      for (int u = 0; u < 4; ++u) d[lane + 32 * u] = e[u];
-    }
-    if (p.k_scr != nullptr) {
-      __nv_bfloat16* d = (kv ? p.v_scr : p.k_scr) + (row * nk + h) * HD;
-#pragma unroll
-      for (int u = 0; u < 4; ++u) d[lane + 32 * u] = __float2bfloat16_rn(e[u]);
-    }
-    if (p.ring != nullptr && (p.row_flags == nullptr || (p.row_flags[row] & 1))) {
-      int64_t rs = ring_slot(wpos, p.R);
-      __nv_bfloat16* d = p.ring + ((((int64_t(p.row_slot[row]) * p.R + rs) * p.SW + p.layer) * 2 + kv) * nk + h) * HD;
-#pragma unroll
-      for (int u = 0; u < 4; ++u) d[lane + 32 * u] = __float2bfloat16_rn(e[u]);
-    }
-    if (p.pk != nullptr || p.kq_out != nullptr) {
-      // NVFP4, global scale 1.0, blocks of 16 along head_dim: element lane + 32 u is in block 2 u + lane / 16
-      uint8_t* dc = nullptr;
-      uint8_t* ds = nullptr;
-      uint8_t* oc = nullptr;
-      uint8_t* os = nullptr;
-      if (p.pk != nullptr) {
-        int64_t slot = page_slot(p.tbl + int64_t(p.row_slot[row]) * p.tbl_stride, wpos);
-        int64_t base = (slot * p.G + p.glayer) * nk + h;
-        dc = (kv ? p.pv : p.pk) + base * 64;
-        ds = (kv ? p.pvs : p.pks) + base * 8;
-      }
-      if (p.kq_out != nullptr) {
-        oc = (kv ? p.vq_out : p.kq_out) + (row * nk + h) * 64;
-        os = (kv ? p.vqs_out : p.kqs_out) + (row * nk + h) * 8;
-      }
-#pragma unroll
-      for (int u = 0; u < 4; ++u) {
-        uint8_t sc;
-        uint32_t c = quant16_lane(e[u], 1.0f, &sc);
-        uint32_t hi = __shfl_down_sync(0xffffffffu, c, 1);
-        int el = lane + 32 * u;
-        if ((lane & 1) == 0) {
-          if (dc) dc[el / 2] = uint8_t(c | (hi << 4));
-          if (oc) oc[el / 2] = uint8_t(c | (hi << 4));
-        }
-        if ((lane & 15) == 0) {
-          if (ds) ds[el / 16] = sc;
-          if (os) os[el / 16] = sc;
-        }
-      }
-    }
-  }
+  qkvg_rope(p, pos, lane, cs, sn);
+  for (int hh = blockIdx.y * 8 + warp; hh < nq + 2 * nk; hh += 8 * gridDim.y) qkvg_head<false>(p, row, hh, lane, a, wpos, cs, sn);
   // gate: bf16 cast of the last nh * 128 columns
   const float* ga = a + (nq + 2 * nk) * HD;
   const int gstep = 256 * gridDim.y;

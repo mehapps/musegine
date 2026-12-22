@@ -1,0 +1,151 @@
+{
+ "rows": [
+  {
+   "name": "r5: qkvg(+post) T=1 sliding",
+   "old_us": 28.71,
+   "new_us": 26.49
+  },
+  {
+   "name": "r5: qkvg(+post) T=4 sliding",
+   "old_us": 32.49,
+   "new_us": 30.73
+  },
+  {
+   "name": "r5: qkvg(+post) T=1 global",
+   "old_us": 27.27,
+   "new_us": 26.93
+  },
+  {
+   "name": "r5: pair post_mlp -> qkvg(+post)",
+   "old_us": 26.45,
+   "new_us": 22.87
+  },
+  {
+   "name": "r5: qkvg(+post) -> attention sliding",
+   "old_us": 43.85,
+   "new_us": 50.97
+  },
+  {
+   "name": "r5: attention sliding (+combine) -> gemm o",
+   "old_us": 22.98,
+   "new_us": 33.47
+  },
+  {
+   "name": "r5: attention global ctx 3000 (+combine) -> gemm o",
+   "old_us": 86.71,
+   "new_us": 86.84
+  },
+  {
+   "name": "r5: attention global ctx 128k (+combine) -> gemm o",
+   "old_us": 110.33,
+   "new_us": 156.54
+  },
+  {
+   "name": "r5: attention sliding B=4 (+combine) -> gemm o",
+   "old_us": 21.39,
+   "new_us": 33.42
+  },
+  {
+   "name": "r5: post_attn alone T=1",
+   "old_us": 7.07,
+   "new_us": 5.14
+  },
+  {
+   "name": "r5: pair gemm o -> post_attn",
+   "old_us": 20.1,
+   "new_us": 18.26
+  },
+  {
+   "name": "r5: pair post_attn -> gemm gu",
+   "old_us": 90.53,
+   "new_us": 90.38
+  },
+  {
+   "name": "r5: o -> post_attn -> gu",
+   "old_us": 105.72,
+   "new_us": 105.8
+  },
+  {
+   "name": "r5: post_attn alone T=4",
+   "old_us": 7.22,
+   "new_us": 5.23
+  },
+  {
+   "name": "r5: layer sliding B=1",
+   "old_us": 196.21,
+   "new_us": 200.14
+  },
+  {
+   "name": "r5: layer sliding B=4",
+   "old_us": 198.25,
+   "new_us": 201.16
+  },
+  {
+   "name": "r5: layer global ctx 3000 B=1",
+   "old_us": 258.68,
+   "new_us": 253.66
+  },
+  {
+   "name": "r5: layer global ctx 131072 B=1",
+   "old_us": 289.45,
+   "new_us": 326.36
+  },
+  {
+   "name": "r5: layer sliding B=1, MG_QKVG_FUSE=0 vs r5",
+   "old_us": 202.15,
+   "new_us": 200.2
+  },
+  {
+   "name": "r5: layer sliding B=1, MG_ATTN_FCOMB=0 vs r5",
+   "old_us": 190.06,
+   "new_us": 199.98
+  },
+  {
+   "name": "r5: layer sliding B=1, MG_GLUE_QBLK=0 vs r5",
+   "old_us": 200.75,
+   "new_us": 200.01
+  },
+  {
+   "name": "r5: layer sliding B=1, MG_POST_XPRE=0 vs r5",
+   "old_us": 203.97,
+   "new_us": 200.18
+  },
+  {
+   "name": "r5: layer global ctx 3000 B=1, MG_QKVG_FUSE=0 vs r5",
+   "old_us": 254.16,
+   "new_us": 253.51
+  },
+  {
+   "name": "r5: layer global ctx 3000 B=1, MG_ATTN_FCOMB=0 vs r5",
+   "old_us": 253.36,
+   "new_us": 253.58
+  },
+  {
+   "name": "r5: layer global ctx 3000 B=1, MG_GLUE_QBLK=0 vs r5",
+   "old_us": 254.01,
+   "new_us": 253.7
+  },
+  {
+   "name": "r5: layer global ctx 3000 B=1, MG_POST_XPRE=0 vs r5",
+   "old_us": 256.33,
+   "new_us": 253.48
+  }
+ ],
+ "checks": [
+  {
+   "label": "r5: layer sliding x3: r5 graph == old eager",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r5: layer global ctx 3000 x3: r5 graph == old eager",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r5: layer global 128k x3: r5 graph == old eager",
+   "ok": true,
+   "detail": "bit-exact"
+  }
+ ]
+}

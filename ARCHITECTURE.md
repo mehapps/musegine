@@ -1239,6 +1239,51 @@ in `__host__ __device__` functions so CPU tests cover it. Startup captures every
     (+ deep 16 MB, + combine release 1) -k decode tree -> window A engine kl / tokens / batched / drafter / decode ->
     window B concurrency, spec (MG_SPEC_STATS=1).
 
+- **Decode r5** (glue fusion of the plain decode step; CPU-built, gate clean, not yet timed; window:
+  `window_decode5.sh`; exact: every switch =0 restores round 4's kernels, same bits).
+  - *Starting point* (r4 window: short B = 1 10.9 ms; trace per sliding layer): qkvg_post 4.3-5.5 us, combine
+    2.3-2.7, post_attn 9.1-11.3, down_act_quant 2.1-2.4, post_mlp 2.9-3.9 on the critical path, the GEMMs at their
+    bytes (floor ~9.0 ms). ws GEMM / early combine release measured ~0 and are off.
+  - *q|k|v|gate GEMM + qkvg_post* (`MG_QKVG_FUSE`, op `qkvg_gemm`, ops_gemm.cu `w4a16_qkvg`): w4a16_decode's loop and
+    epilogue (acc fp32 as before), then in the same kernel: gate CTAs cast their own columns (bf16 of the value the
+    epilogue stored); each head (128 rows = 2 or 4 CTAs) is finished by the last of its CTAs to arrive (threadfence
+    + per-head counter, reset by that CTA so it is zero between launches, graphs included), which runs
+    qkvg_post_kernel's per-head code (glue.cuh `qkvg_head`, now shared by both kernels) on the head's accumulators
+    read back through L2, every row: RMS norm, RoPE, q bf16, ring / page / dense writes. Only the decode MMA kernel
+    at T <= `MG_QKVG_FUSE_T` (4: the tail runs a head's rows on 2-4 warps); otherwise, ws, and MG_QKVG_FUSE=0 the op
+    launches the two kernels. model.py calls the op for every non-MG_PROJ_FP8 step (emulated in kemu as the two ops).
+  - *Combine inside the attention* (`MG_ATTN_FCOMB`, attn.cuh `coop_finish`): a coop / coop2 CTA that owns its row's
+    only key group (n == 1: every row at global context < 4,096) writes the row from registers; with n > 1 every CTA
+    writes its partial, counts itself on a per-(row, kv head) counter after a threadfence, and the last one folds
+    the n partials (L2 reads staged in the K / V buffers it is done with: one round for ring rows, J <= 8; 8 / 5
+    groups a round on coop / coop2 pages, all 16 heads' states in registers). Same per-element operations and order
+    as attn_combine_kernel (fold_ml from -inf / 0 / 0 ascending, o / l, gate). Off when the call may put rows on
+    the 8-warp verify kernel (its partials have no counter). `__maxnreg__` pins attn_coop_kernel near round 4's
+    registers: moving the unchanged partial stores into a function alone took the ring kernel 181 -> 234 (now 192;
+    pages 193 / 208 tree; coop2 183 / 187), which matters for the GEMM CTAs co-resident under PDL.
+  - *post_attn* (glue.cuh): `MG_POST_XPRE` reads the residual x before the PDL wait. x was last written two GEMMs back
+    (post_mlp / embed) and every GEMM releases its dependents only after its own wait, so everything before the GEMM
+    has completed when the post CTA starts: same values. Hypothesis for post_attn's 9-11 us vs post_mlp's 3 (same
+    code but NEXT and the edit): x is cold there (~270 MB of weights since post_mlp wrote it), and its DRAM reads
+    queued behind gate|up's ~15 MB of pre-wait weight loads, which post_attn itself releases right after its wait;
+    unmeasured. `MG_GLUE_QBLK`: the act-quant of a norm (MODE 2: post_attn's next, prenorm_quant) stages h in smem
+    and quantizes each 16-block in one thread (quant16_thread: same amax / scale / divisions as quant16_lane, same
+    bytes) instead of 26 rounds of half-warp shuffles with two divisions per element.
+  - *Expected* [e] per layer at short B = 1: qkvg_post 4.5 -> ~1.5 us tail (-3), combine -1..-1.5 on sliding layers
+    and ~-2.5 on global (n == 1), post_attn -1 (QBLK) to -6 (if the x hypothesis holds): ~-5.5..-11 us a layer,
+    -0.29..-0.57 ms a step: short B = 1 ~10.35-10.6 ms (round 4 10.9), the same saving at 128k (global n = 32:
+    the fused fold about even with the combine kernel) and less at B = 4 (qkvg tail: 1 row per warp).
+  - *Not done.* down_act_quant into the down GEMM: every warp owns all of K, so each of 208 CTAs would requantize
+    the whole 19,968-wide row (or the last gate|up CTA does it serially: about the launch it saves). post_attn /
+    post_mlp into their GEMMs: the next GEMM's 100+ CTAs would each redo the 6,656-wide norm before streaming
+    weights; the same latency as the kernel removed. Sampler + readback ~0.09 ms of the step at B = 1 (one
+    1,024-thread CTA per row); lm_head at 1.67 TB/s (0.45 ms) is at its bytes.
+  - *Measure* (window_decode5.sh): full matrix (fused == two kernels for every output, counters reset, graph x3;
+    fused combine == combine kernel on coop / coop2 / split / tree; glue with the switches off) + sanitizer ->
+    `--bench-decode5` (R4D vs R5 per edge L2-cold, layers in graphs, each switch off alone, r5 graph == old eager)
+    -> `gpu_profile.py --r4` vs `--tag decode_r5` (decode, tree, trace) -> window A engine kl / tokens / batched /
+    drafter / decode -> window B concurrency, spec.
+
 **cuda wiring (as built in model.py `Cuda` / engine.py, CPU-checked through emulated ops; window A runs it):**
 - `Model(dir, edit, device='cuda')`: weights go to the GPU at load, NVFP4 text linears repacked by the `repack` op
   into the A4 / A16 tile orders (q|k|v|gate and gate|up fused; gate|up rows interleaved), embed_tokens raw (gathered
@@ -1255,7 +1300,8 @@ in `__host__ __device__` functions so CPU tests cover it. Startup captures every
   page) and a trash ring (rings are [slots + 1, ...]), so they never touch live state. Per-step values go through one
   pinned int32 meta buffer and one H2D copy (staging reuse waits on that copy's event). The prenorm of layer i + 1
   (and the final norm) is fused into layer i's MLP post-norm kernel, the pre-FFN act-quant into the attention
-  post-norm: 9 launches per layer + the decode combines.
+  post-norm: 9 launches per layer + the decode combines (decode r5, decode-sized steps: 7, qkvg_post inside the
+  q|k|v|gate GEMM and the combine inside the coop attention).
 - Graphs: every (B, W) bucket is warmed eagerly then captured at startup (`capture_error_mode='thread_local'`); a
   failed capture is logged and that bucket runs eager (never an error); `MG_GRAPHS=0` disables them. A pure decode
   step without taps / media replays its bucket; mixed steps run eager. PDL edges come from the ops (`MG_PDL=0` off).
@@ -1569,6 +1615,49 @@ so the peak is one extra matrix, 133 MB for gate|up; the page-cache drop is not 
     and their states chained), tests/test_cuda_wiring.py `tree_spec_grammar_equals_plain` (json_object + forced call,
     greedy / seeded, batched with an unconstrained tree request: tokens and logits rows == spec off; trees and jump
     rounds both ran; every row device-sampled).
+- **Spec r5: calibrated trees and a per-round tree size (CPU-built, CPU-proved, not yet timed: `window_spec5.sh`).**
+  - *Where tokens per round can come from.* With equality acceptance any draft set is exact, so the policy is free;
+    the round is drafter 2.6 + 16-row verify 11.5 + sampler / extend / host 1.3 ms (window host: 15.4 ms vs an 11.1 ms
+    plain step), and a best-first tree is already the n-node subtree with the most expected tokens *if* its node
+    values are the true acceptance probabilities. So the levers are calibration and n. Checked offline (`spec_eval.py
+    adapt`, every anchor of lattice.pt teacher-forced, leave-one-prompt-out fits; tilted to window host's live tokens
+    per round by an outcome-free variable, the drafter's own predicted linear length: the old tilt by tree 15's
+    realised tokens credits any other shape by regression to the mean, e.g. +6% for calibration that is really +1%):
+    - *Skip / draft-length policy*: 0 of 1,523 greedy anchors have a calibrated tree-15 expectation below the 1.46
+      tokens a round must beat a plain step by; the Gate's gain switch already covers text that never drafts. Not built.
+    - *Second drafter pass* (re-draft from the first draft's end): only rounds that keep all 15 could gain, 2-14% of
+      them (tilted: code 3%, prose 2%, tools 8%, reasoning 14%), for ~3 ms more every time it fires, and the drafter
+      would condition on positions without target taps (never trained). Not built.
+    - *Prompt lookup vs the tree*: even an oracle max(tree 15, a 15-token copy) per anchor adds <= 1% tilted (the
+      drafter already copies what lookup finds; where the match is >= 8 tokens the tree keeps more than the copy in
+      every category). Strong copies keep skipping the drafter (unchanged). Not built.
+  - *Built (MG_SPEC_ADAPT=1, default 0 until the window).* `spec.cal_logp`: node values = log sigmoid of a logistic
+    over 8 per-edge features (lp = log softmax of the lattice row, lp x depth, depth, head-rank-0 flag, the row's
+    entropy, p, row-argmax flag, log(1 + head rank); `spec.CAL_W`, fitted by `spec_eval.py adapt`), replacing raw log
+    softmax in the best-first tree, for greedy requests (z at T > 0 carries the target's Gumbel noise, which the fit
+    never saw: seeded trees keep the old shape). A lone greedy request (`tree_size(..., adapt)`) builds 31 nodes and
+    `spec.adapt_cut` keeps all of them only when (1 + their expected kept count) / round_cost(31, ctx) beats the first
+    15's / round_cost(15, ctx) (round_cost = verify_cost.json + DRAFT + ROUND_REST, + TREE31_REST 0.017 for the
+    32-row round's extra extend and host, window decode); otherwise the first 15 popped, the 15-node tree exactly (a
+    subtree: parents pop first). Flat lattices, where the extra nodes hold real mass, get 32 rows; peaked ones 16.
+    Batched requests keep 15 calibrated nodes (32-row buckets of several requests lost in window PF+tree). Host:
+    tree build 0.13 -> 0.27 ms per round (CPU).
+  - *Offline* [m, CPU, `spec_eval.py adapt`, T = 0, tilted tok/round and B = 1 tok/s at 15.4 ms x round_cost]:
+
+    | shape | code | prose | tools | reasoning |
+    |---|---|---|---|---|
+    | tree 15 (live policy) | 4.03 / 262 | 2.82 / 183 | 6.16 / 400 | 7.25 / 471 |
+    | tree 31 | 4.44 / 256 | 3.17 / 183 | 6.91 / 398 | 8.01 / 462 |
+    | calibrated 15 | 4.07 / 265 | 2.90 / 188 | 6.20 / 402 | 7.27 / 472 |
+    | calibrated + cut (r5) | 4.37 / 267 | 3.08 / 192 | 6.83 / 411 | 7.99 / 480 |
+
+    Tree 31's row matches window decode's measured MG_TREE=31 (254 / 171 / 403 / 441 with that window's slower
+    drafter), which is the check on the cost model. Expected live: +2% code, +5% prose, +3% tools, +2% reasoning
+    (greedy, B = 1); seeded and batched unchanged but for the calibrated 15-node shape on batched greedy.
+  - *Checks.* tests/test_phase3_spec.py `spec_r5_calibrated_cut` (cal_logp == the logistic over cal_feats, a 31-node
+    tree cut to 15 == the 15-node tree, pop order best first, the cut rule's two ends, tree_size), tests/
+    test_cuda_wiring.py `tree_spec_adapt_equals_plain` (MG_SPEC_ADAPT on, the cut forced to alternate 32 / 16 rows,
+    greedy and seeded alone: tokens and logits rows == spec off); window B's spec on == off gates under both flags.
 
 ## 9. Speed targets
 **Decode bytes per step at B=1** [e]: weights 14.91 GB + sliding window 39 × 2,048 × 1,024 B = 81.8 MB + global KV

@@ -206,6 +206,9 @@ void run_attn(AttnArgs p, int ncta, int heads_y, int jz, const int32_t* row_cta,
         p.vsel = int(std::min<int64_t>(vfrom, INT32_MAX));
         p.ncta = ncta;
       }
+      // decode r5: the combine inside the coop kernels (attn.cuh coop_finish), not with the verify kernel in the call
+      // (ring rows fold in one round: J <= 8, the sliding layers' J_SLIDING = 6)
+      p.fcomb = !runv && env_int("MG_ATTN_FCOMB", 0) && int64_t(T) * p.nkv <= FCOMB_MAX && (KS2 == KS_PAGES || p.J <= 8);
       if (run1) {
         AttnArgs p1 = p;
         p1.csel = run2 ? int(c2from) : 0;  // (c2from <= cmax < 2^31 when both run)
@@ -240,6 +243,7 @@ void run_attn(AttnArgs p, int ncta, int heads_y, int jz, const int32_t* row_cta,
       // decode r4: MG_PDL_EARLY_COMB (default 2) releases the o_proj GEMM before the combine's PDL wait, so its CTAs
       // are resident during the attention (warp-specialized kernel: codes, the first stages' fragments and its L2
       // prefetch before its own wait); 1 = MG_PDL_EARLY's after-the-wait release. Safe as perf round 2's early == 2.
+      if (p.fcomb) return;
       AttnArgs pc = p;
       if (p.early) pc.early = std::min(std::max(env_int("MG_PDL_EARLY_COMB", 1), 1), 2);
       launch(attn_combine_kernel<D>, dim3(T, nh), dim3(D), 0, pc, row_cta);

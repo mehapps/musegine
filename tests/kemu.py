@@ -318,6 +318,13 @@ class Emu:
             k_scr.copy_(k.to(BF))
             v_scr.copy_(v.to(BF))
 
+    def _qkvg_gemm(self, w, ws, x, ws2, variant, acc, nh, nkv, qk_scale, eps, inv, pos, row_slot, row_flags, q, gate,
+                   ring, layer, pk, pks, pv, pvs, tbl, glayer, k_out, v_out, k_scr, v_scr, kq, kqs, vq, vqs):
+        # decode r5: the q|k|v|gate GEMM + qkvg_post as one op (fused in csrc at decode sizes; same bits)
+        self._gemm_w4a16(w, ws, x, ws2, 0.0, EPI_PLAIN, None, acc, variant)
+        self._qkvg_post(acc, nh, nkv, qk_scale, eps, inv, pos, row_slot, row_flags, q, gate, ring, layer, pk, pks, pv,
+                        pvs, tbl, glayer, k_out, v_out, k_scr, v_scr, kq, kqs, vq, vqs)
+
     def _scratch_to_ring(self, k_scr, v_scr, pos, row_slot, row_flags, ring, layer):
         w = (row_flags & 2).bool()
         rs, sl = row_slot.long()[w], pos.long()[w] % ring.shape[1]

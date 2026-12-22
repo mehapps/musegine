@@ -22,6 +22,8 @@ overlap and graph launch savings are absent from the per-op numbers; the graph /
                                                           # -> data/gpu_profile_old.json
     python tests/gpu_profile.py --r3 [-k ...]             # decode r4 switches off (MG_GEMM_WS=0
                                                           # MG_PDL_EARLY_COMB=1) -> data/gpu_profile_r3.json
+    python tests/gpu_profile.py --r4 [-k ...]             # decode r5 switches off (MG_QKVG_FUSE=0 MG_ATTN_FCOMB=0
+                                                          # MG_GLUE_QBLK=0 MG_POST_XPRE=0) -> data/gpu_profile_r4.json
     python tests/gpu_profile.py --tag NAME [-k ...]       # -> data/gpu_profile_NAME.json (A/B under env switches)
     python tests/gpu_profile.py --r1 [-k ...]             # perf round 2 switches off (MG_ATTN_PREFILL_V2=0
                                                           # MG_ATTN_COOP=1 MG_L2_PF_DEEP_MB=0 MG_PDL_EARLY=1)
@@ -75,6 +77,8 @@ class Timer:
             return f'attention:{KIND.get(a[10], a[10])}:{"decode" if a[24] is not None else "direct"}'
         if n == 'gemm_w4a16':
             return 'gemm:' + self._w16.get(a[7].shape[-1], str(a[7].shape[-1]))
+        if n == 'qkvg_gemm':  # decode r5: q|k|v|gate GEMM + qkvg_post as one op (fused at decode sizes)
+            return 'gemm:qkvg+post'
         if n == 'gemm_w4a16_x8':  # prefill perf r3 (MG_PROJ_FP8)
             return 'gemm:' + self._w16.get(a[6].shape[-1], str(a[6].shape[-1])) + '8'
         if n == 'gemm_w4a4':
@@ -429,8 +433,10 @@ def main():
     ap.add_argument('--old', action='store_true', help='perf round 1 and 2 switches off (the baseline)')
     ap.add_argument('--r1', action='store_true', help='perf round 2 switches off (round 1 as measured)')
     ap.add_argument('--r3', action='store_true', help='decode r4 switches off (MG_GEMM_WS=0 MG_PDL_EARLY_COMB=1)')
+    ap.add_argument('--r4', action='store_true', help='decode r5 switches off (fusions, block quant, x pre-wait)')
     ap.add_argument('--tag', help='write data/gpu_profile_TAG.json (A/B runs under extra env switches)')
     a = ap.parse_args()
+    r5_off = dict(MG_QKVG_FUSE='0', MG_ATTN_FCOMB='0', MG_GLUE_QBLK='0', MG_POST_XPRE='0')
     r4_off = dict(MG_GEMM_WS='0', MG_PDL_EARLY_COMB='1')
     r2_off = dict(MG_ATTN_PREFILL_V2='0', MG_ATTN_COOP='1', MG_L2_PF_DEEP_MB='0', MG_PDL_EARLY='1', **r4_off)
     if a.old:  # (read by the extension at every launch and by model.Cuda at load; graphs keep what they captured)
@@ -439,6 +445,8 @@ def main():
         os.environ.update(r2_off)
     elif a.r3:
         os.environ.update(r4_off)
+    elif a.r4:
+        os.environ.update(r5_off)
     steps = [(n, t) for n, t in STEPS if not a.k or n in a.k or n == 'load']
     if a.list:
         for n, t in steps:
@@ -473,7 +481,7 @@ def main():
             if not ok and n == 'load':
                 break
     v, dft = res.get('verify', {}), res.get('drafter', {})
-    if v.get('ok') and dft.get('ok') and not (a.old or a.r1 or a.r3 or a.tag):  # spec perf: spec.py's verify cost table
+    if v.get('ok') and dft.get('ok') and not (a.old or a.r1 or a.r3 or a.r4 or a.tag):  # spec perf: spec.py's verify cost table
         vr = v['result']
         draft = dft['result']['A=1']['replay_ms'] / vr['short W=1']['step_ms']
         cpath = os.path.join(a.tiny, 'verify_cost.json') if a.tiny else os.path.join(ROOT, 'data', 'verify_cost.json')
@@ -484,9 +492,9 @@ def main():
                                 '8-warp global attention kernel; tests/gpu_profile.py -k verify drafter'), f, indent=1)
         print(f'verify cost table -> {os.path.relpath(cpath, ROOT)} (draft {draft:.3f})')
     path = os.path.join(a.tiny, 'gpu_profile.json') if a.tiny else OUT
-    if a.old or a.r1 or a.r3 or a.tag:
+    if a.old or a.r1 or a.r3 or a.r4 or a.tag:
         path = path.replace('.json', f'_{a.tag}.json' if a.tag else '_old.json' if a.old else
-                            '_r1.json' if a.r1 else '_r3.json')
+                            '_r1.json' if a.r1 else '_r4.json' if a.r4 else '_r3.json')
     with open(path, 'w') as f:
         json.dump(res, f, indent=1, default=str)
     print('ALL PASS' if not bad else f'{bad} FAILED', '->', path)

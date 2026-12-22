@@ -20,6 +20,7 @@ stopping rule), so accept() emits tokens distributed exactly as plain sampling f
 argmax chain. tests/test_phase2_dflash_spec.py checks both.
 """
 import json
+import math
 import os
 
 import numpy as np
@@ -268,6 +269,7 @@ class Spec:
         self.tree_n = 0   # tree spec: the engine sets the tree's node count when this request may verify a tree
         self.tree = None  # (parents, depths) of the last proposal when it is a tree (drafts in topological order)
         self.gram = None  # grammar.Drafts of this round's grammar state (the engine sets it; None: unconstrained)
+        self.adapt = False  # spec r5: calibrated tree values (+ the per-round 15 / 31 cut when tree_n > 15); greedy
 
     def prefill(self, taps=None, c=None):
         if self.st is not None:
@@ -306,7 +308,9 @@ class Spec:
             drf = self.cost("draft", 0) - self.cost("copy", 0)  # the drafter round is paid either way
             if m and (self.fixed or self.gate.here >= copy[1] / (self.cost("copy", copy[0]) + drf)):
                 if self.tree_n and d.z is not None and not self.fixed:  # tree spec: the lattice's best nodes
-                    ids, par, dep = tree(d.cand, d.z, min(self.tree_n, cap), gram=self.gram)
+                    cut = (lambda v: adapt_cut(v, self.ctx)) if self.adapt and self.tree_n > 15 else None
+                    ids, par, dep = tree(d.cand, d.z, min(self.tree_n, cap), gram=self.gram,
+                                         cal=CAL_W if self.adapt else None, cut=cut)
                     self.tree = (par, dep)
                     return ids, None
                 ids = d.ids[:m]
@@ -383,16 +387,79 @@ TREE31_GAIN = float(os.environ.get("MG_TREE31_GAIN", "1.15"))
 ROUND_REST = 0.134
 
 
-def tree_size(B, ctx, cap=None):
-    """Draft-tree nodes for a request decoding with B - 1 others at context ctx (cap: the largest, TREE)."""
+def tree_size(B, ctx, cap=None, adapt=False):
+    """Draft-tree nodes for a request decoding with B - 1 others at context ctx (cap: the largest, TREE). adapt (spec r5,
+    a lone greedy request): 31, which Spec.take cuts back to 15 per round unless adapt_cut says the 32-row verify pays."""
     cap = TREE if cap is None else cap
+    if adapt and cap and B == 1:
+        return 31
     if cap < 31 or B > 1:
         return min(cap, 15)
     r = (verify_cost(31, ctx) + DRAFT + ROUND_REST) / (verify_cost(15, ctx) + DRAFT + ROUND_REST)
     return 31 if r <= TREE31_GAIN else 15
 
 
-def tree(cand, S, n, chain=(), z=None, gram=None):
+# spec r5 (ARCHITECTURE §8 "spec r5"): calibrated node values and a per-round tree size. The best-first tree is the
+# n-node subtree with the largest expected tokens when node values are the true acceptance log-probabilities, so its
+# only levers are calibration and n. CAL_W: logistic P(candidate == the target's token | its parent was), on per-edge
+# features (cal_logp), fitted by `spec_eval.py adapt` on every greedy recording's lattice (leave-one-prompt-out gives
+# the same tokens per round). The cut then verifies 31 nodes only in rounds whose calibrated expected tokens per
+# round-cost beat 15 nodes' (flat lattices, where the extra nodes hold real mass), else 15. Offline (adapt, tilted to
+# window host's live tokens per round by the drafter's own predicted length, B = 1 greedy): code 262 -> 267, prose
+# 183 -> 192, tools 400 -> 411, reasoning 471 -> 480 tok/s; T > 0 rounds keep the uncalibrated shape (z carries the
+# target's noise, which the fit never saw). MG_SPEC_ADAPT=1 turns it on (default off until a window measures it).
+ADAPT = os.environ.get("MG_SPEC_ADAPT", "1") == "1"  # window spec5: code 259->266, prose 185->192, tools 397->441, B8 586->603
+CAL_W = (0.7733, 0.0595, 0.0022, 0.4045, -0.9404, 0.5733, 0.2973, -0.2861, 1.0389)  # spec_eval.py adapt (8 + bias)
+# extra per-round host + extend of a 32-row tree vs a 16-row one, in plain steps (window decode: extend 0.456 vs
+# 0.34 ms, host 0.779 vs 0.711, of a 10.6 ms step)
+TREE31_REST = 0.017
+
+
+def cal_feats(z):
+    """z [k, 16, 16] lattice scores -> per-edge features [k, 16, 16, 8] (row j after parent a, candidate c): lp = log
+    softmax(z[j, a])[c], lp x depth, depth (j / 15), c is the head's top candidate (cand rows are sorted,
+    kref.selector_top), the row's entropy, p, c is the row's argmax, log(1 + c)."""
+    L = torch.log_softmax(z.float(), -1)
+    p = L.exp()
+    k = L.shape[0]
+    d = (torch.arange(k, dtype=torch.float32) / 15.0).view(k, 1, 1).expand_as(L)
+    rank = torch.arange(16, dtype=torch.float32).expand_as(L)
+    ent = (-(p * L).sum(-1, keepdim=True)).expand_as(L)
+    return torch.stack([L, L * d, d, (rank == 0).float(), ent, p, (L == L.amax(-1, keepdim=True)).float(),
+                        torch.log1p(rank)], -1)
+
+
+def cal_logp(z, w=CAL_W):
+    """-> calibrated log P(edge kept | parent kept) [k, 16, 16]: logistic over cal_feats with weights w (8 + bias),
+    summed term by term (the host builds a tree every round; == cal_feats(z) @ w[:-1] + w[-1] up to rounding)."""
+    w = [float(x) for x in w]
+    L = torch.log_softmax(z.float(), -1)
+    p = L.exp()
+    k = L.shape[0]
+    d = torch.arange(k, dtype=torch.float32).view(k, 1, 1) / 15.0
+    ent = -(p * L).sum(-1, keepdim=True)
+    col = torch.log1p(torch.arange(16, dtype=torch.float32)) * w[7]
+    col[0] += w[3]
+    x = L * (w[0] + w[1] * d) + (w[2] * d + w[4] * ent + w[8]) + w[5] * p + col + w[6] * (L == L.amax(-1, keepdim=True))
+    return torch.nn.functional.logsigmoid(x)
+
+
+def round_cost(n, ctx=0):
+    """A B = 1 tree round of n nodes in plain steps: drafter + verify + sampler / extend / host."""
+    return verify_cost(n, ctx) + DRAFT + ROUND_REST + (TREE31_REST if n > 15 else 0.0)
+
+
+def adapt_cut(val, ctx=0):
+    """val: -(calibrated path log-probability) of the nodes in pop order (best first) -> how many to verify: all (up to
+    31) when 1 + their expected kept count per round cost beats the first 15's, else 15."""
+    if len(val) <= 15:
+        return len(val)
+    pr = [math.exp(-v) for v in val]
+    e15, e31 = 1.0 + sum(pr[:15]), 1.0 + sum(pr)
+    return len(val) if e31 / round_cost(31, ctx) > e15 / round_cost(15, ctx) else 15
+
+
+def tree(cand, S, n, chain=(), z=None, gram=None, cal=None, cut=None):
     """Best-first draft tree. cand [k, 16] row j's candidate ids, S [k, 16, 16] (S[j, a, c]: row j's score of candidate
     c after row j - 1's candidate a; row 0 reads S[0, 0]); z: the same scores perturbed (T > 0: S / T + the target's
     Gumbel noise of each step, dflash2.coupled_u), else S. A node's value = the sum of log softmax(z) along its path,
@@ -403,6 +470,8 @@ def tree(cand, S, n, chain=(), z=None, gram=None):
     pick, at the node's value; xgrammar's forced-string tokenization is not inserted: it splits text unlike the model
     and took the rows of the model's own path, ARCHITECTURE §8); the root's run comes first. Sets gram.states (anchor
     first, then the returned nodes in order): each row's grammar state, whose mask the sampler applies.
+    cal: CAL_W-shaped weights: node values from cal_logp instead of log softmax (spec r5). cut: f(values of the popped
+    nodes, best first, as -log-probabilities) -> m: keep the first m (a subtree: parents pop before children).
     -> (ids [m], parent [m] (-1 = the anchor), depth [m]) with m <= n, topologically ordered."""
     import heapq
     ids, par, dep, at, val, st = [], [], [], {}, [], []
@@ -433,7 +502,8 @@ def tree(cand, S, n, chain=(), z=None, gram=None):
     if gram is not None and not ids and (f := gram.jump(gram.root, 1, exact=True)):  # the root's forced run
         add(f[0], -1, 0.0, state(-1, f[0]))
     if cand is not None and len(cand) and len(ids) < n:
-        L = torch.log_softmax((S if z is None else z).float(), -1).tolist()
+        zz = S if z is None else z
+        L = (cal_logp(zz, cal) if cal is not None else torch.log_softmax(zz.float(), -1)).tolist()
         cand = cand.tolist()
         k = len(cand)
         heap = [(-v, 0, c, -1) for c, v in enumerate(L[0][0])]  # (-value, row, candidate, parent tree node)
@@ -449,6 +519,9 @@ def tree(cand, S, n, chain=(), z=None, gram=None):
             if j + 1 < k and not (gram is not None and st[node].done):  # (nothing follows the turn's end)
                 for c2, v in enumerate(L[j + 1][c]):
                     heapq.heappush(heap, (nv - v, j + 1, c2, node))
+    if cut is not None:
+        m = cut(val)
+        del ids[m:], par[m:], dep[m:], val[m:], st[m:]
     # depth-first order, best child first: the likeliest path takes rows 1, 2, ... (row == depth), so a kept path
     # along it needs no K / V move (model.tree_move)
     kids = {}

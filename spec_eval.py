@@ -16,6 +16,9 @@
                                            and the expected B=1 tok/s from data/verify_cost.json and window spec #3
     python spec_eval.py gtrees             host + tools spec: the constrained recordings (tool calls, json) under their
                                            grammar: linear vs jump-forward vs trees with / without grammar states
+    python spec_eval.py adapt              spec r5: fits spec.CAL_W (calibrated node values), then tokens per round and
+                                           B=1 tok/s of tree 15 / 31 / calibrated / per-round 15-31 cut (leave-one-
+                                           prompt-out), full-accept rates, skip and copy-vs-tree checks
 
 Target is ref.py's layer math with a KV cache (run_layer_cached mirrors ref.run_layer; tests check it equals
 ref.forward), so verify rows and their taps come out of the same fp32 reference. Files go to $MG_SPEC_DIR
@@ -732,6 +735,124 @@ def gtrees_cmd():
               f" {sum(allv) / len(allv):8.2f}")
 
 
+# ------------------------------------------------------------------------------------------------------------ spec r5
+def _fit(X, Y):
+    w = torch.zeros(X.shape[1] + 1, requires_grad=True)
+    opt = torch.optim.LBFGS([w], max_iter=300)
+    Xb = torch.cat([X, torch.ones(len(X), 1)], 1)
+
+    def closure():
+        opt.zero_grad()
+        loss = F.binary_cross_entropy_with_logits(Xb @ w, Y) + 1e-3 * (w[:-1] ** 2).sum()
+        loss.backward()
+        return loss
+    opt.step(closure)
+    return w.detach()
+
+
+def adapt_cmd():
+    """spec r5 offline (ARCHITECTURE §8 "spec r5"): every anchor of lattice.pt, teacher-forced. Tilt: the recordings
+    are short and echo their prompts, so anchors are weighted exp(-b x the drafter's own predicted linear length) (an
+    outcome-free variable: tilting by a shape's realised tokens favours any other shape by regression to the mean)
+    until tree 15 averages window host's live tokens per round. Round ms: window host tree 15 (15.4 ms), others scaled
+    by spec.round_cost."""
+    torch.set_num_threads(int(os.environ.get("MG_THREADS", 3)))
+    lat = torch.load(os.path.join(OUT, "lattice.pt"), weights_only=False)
+    jobs = {(j["name"], j["T"]): j for j in torch.load(os.path.join(OUT, "gen.pt"), weights_only=False)}
+    recs = []
+    for key, L in lat.items():
+        ids = _turn(jobs[key])
+        for i, p in enumerate(L["anchors"]):
+            recs.append((key, jobs[key]["cat"], ids[p + 1:p + 17], L["cand"][i], L["S"][i].float(), ids[:p + 1]))
+
+    def samples(rs):
+        X, Y = [], []
+        for _, _, truth, cand, S, _ in rs:
+            Fe, a = spec.cal_feats(S), 0
+            for j in range(min(len(cand), len(truth))):
+                row = cand[j].tolist()
+                X.append(Fe[j, a])
+                Y.append(torch.tensor([float(t == truth[j]) for t in row]))
+                if truth[j] not in row:
+                    break
+                a = row.index(truth[j])
+        return torch.cat(X), torch.cat(Y)
+
+    greedy = [r for r in recs if r[0][1] == 0.0]
+    w_all = _fit(*samples(greedy))
+    print("spec.CAL_W (all greedy recordings):", tuple(round(x, 4) for x in w_all.tolist()))
+    names = sorted({r[0][0] for r in recs})
+    W = {nm: _fit(*samples([r for r in greedy if r[0][0] != nm])) for nm in names}  # leave-one-prompt-out
+
+    def kept(t_ids, par, dep, truth):
+        return len(spec.tree_accept(par, t_ids, lambda node: truth[0] if node < 0 else
+                                    (truth[dep[node] + 1] if dep[node] + 1 < len(truth) else -1)))
+    ms15 = 15.4
+    c15 = spec.round_cost(15)
+    rows = []
+    for r in recs:
+        key, cat, truth, cand, S, pre = r
+        w = W[key[0]]
+        L = torch.log_softmax(S, -1)
+        a, pl, pr = 0, 0.0, 1.0  # the drafter's predicted linear length (walk path probabilities)
+        for j in range(len(cand)):
+            c = int(L[j, a].argmax())
+            pr *= float(L[j, a, c].exp())
+            pl, a = pl + pr, c
+        x = dict(key=key, cat=cat, pl=pl)
+        cut_n = []
+        for name, n, cal, cut in (("tree 15", 15, None, None), ("tree 31", 31, None, None),
+                                  ("calibrated 15", 15, w, None),
+                                  ("r5: calibrated + cut", 31, w, lambda v: cut_n.append(spec.adapt_cut(v)) or cut_n[-1])):
+            t = spec.tree(cand, S, n, cal=cal, cut=cut)
+            x[name] = 1 + kept(*t, truth)
+            x["ms " + name] = ms15 * spec.round_cost(len(t[0])) / c15
+        x["full"] = x["tree 15"] >= min(16, len(truth) + 1)
+        lk = spec.Lookup(pre[:-1])
+        lk.extend(pre[-1:])
+        jm, nm = lk.match()
+        span = lk.span(jm, 15) if jm is not None else []
+        x["copy"] = 1 + kept_list(truth, span)
+        rows.append(x)
+
+    live = {"code": 4.03, "prose": 2.82, "tools": 6.16, "reasoning": 7.25}  # window host tree 15, T = 0
+
+    def tilted(rs, f, target):
+        lo, hi = 0.0, 5.0
+        for _ in range(60):
+            b = (lo + hi) / 2
+            wt = [math.exp(-b * r["pl"]) for r in rs]
+            m = sum(a * r["tree 15"] for a, r in zip(wt, rs)) / sum(wt)
+            lo, hi = (b, hi) if m > target else (lo, b)
+        return sum(a * f(r) for a, r in zip(wt, rs)) / sum(wt)
+    shapes = ("tree 15", "tree 31", "calibrated 15", "r5: calibrated + cut")
+    for T in (0.0, 1.0):
+        print(f"\nT = {T}{'' if T == 0 else ' (noise-free trees over sampled text; r5 runs greedy only)'}: tokens per "
+              "round (untilted) | tilted tok/round, ms/round -> B=1 tok/s")
+        for c in ("code", "prose", "tools", "reasoning"):
+            rs = [r for r in rows if r["key"][1] == T and r["cat"] == c]
+            line = []
+            for sh in shapes:
+                tk = tilted(rs, lambda r: r[sh], live[c])
+                ms = tilted(rs, lambda r: r["ms " + sh], live[c])
+                line.append(f"{sh} {sum(r[sh] for r in rs) / len(rs):.2f} | {tk:.2f} {ms:.1f} -> {1000 * tk / ms:.0f}")
+            print(f"  {c:9s} " + "  ||  ".join(line))
+            full = tilted(rs, lambda r: float(r["full"]), live[c])
+            orc = tilted(rs, lambda r: max(r["tree 15"], r["copy"]), live[c])
+            print(f"  {'':9s} tree 15 keeps all 15 (2nd drafter pass could add): {full:.1%}; oracle max(tree 15, "
+                  f"prompt-lookup copy) {orc:.2f} vs {live[c]:.2f}")
+    print("\nskip check (T=0): anchors whose calibrated tree 15 expects < round / plain step = "
+          f"{c15:.2f} tokens (a plain step would win):", end=" ")
+    lo = 0
+    for r in recs:
+        if r[0][1] == 0.0:
+            _, _, truth, cand, S, _ = r
+            v = []
+            spec.tree(cand, S, 15, cal=w_all, cut=lambda val: v.extend(val) or len(val))
+            lo += 1 + sum(math.exp(-x) for x in v) < c15
+    print(f"{lo} / {len(greedy)}")
+
+
 def kept_list(truth, d):
     n = 0
     while n < len(d) and n < len(truth) and d[n] == truth[n]:
@@ -760,3 +881,5 @@ if __name__ == "__main__":
         trees_cmd()
     elif cmd == "gtrees":
         gtrees_cmd()
+    elif cmd == "adapt":
+        adapt_cmd()

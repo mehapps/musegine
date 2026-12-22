@@ -901,7 +901,10 @@ class Engine(ea.Engine):
                 left = min(r.max_tokens - len(r.out), len(r._s.tbl.pages) * kvpool.PAGE - r._n)
                 sp.ctx = r._n  # (verify costs grow with context: spec.verify_cost)
                 # decode r4: 31 nodes at B = 1 while the 32-row verify is cheap enough, else 15 (spec.tree_size)
-                sp.tree_n = spec.tree_size(len(dec), r._n, self.m.cuda.tree) if self._tree_ok(r) else 0
+                # spec r5 (MG_SPEC_ADAPT=1): greedy trees take calibrated values, and a lone one a per-round 15 / 31 cut
+                tok = self._tree_ok(r)
+                sp.adapt = spec.ADAPT and tok and r.sp.temperature <= 0
+                sp.tree_n = spec.tree_size(len(dec), r._n, self.m.cuda.tree, sp.adapt) if tok else 0
                 # host + tools spec: grammar states of this round's draft rows (tree pruning, forced runs, row masks)
                 sp.gram = grammar.Drafts(r.cons) if hasattr(r.cons, 'fork') else None
                 go, plan = sp.prep(r.pending[0], left)

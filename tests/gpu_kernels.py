@@ -10,6 +10,7 @@ row, decode == prefill, chunked == whole), a CUDA-graph + PDL capture check, and
     python tests/gpu_kernels.py --bench-fp8            # GPU: fp8 prefill attention vs bf16, us / TFLOPS (~1 min)
     python tests/gpu_kernels.py --bench-cold           # GPU: MMA peaks, fp8 prefill attention v1 vs v2 (~2 min)
     python tests/gpu_kernels.py --bench-gemm           # GPU: prefill GEMMs old / new / occ2 / v2 at 2,040 rows (~1 min)
+    python tests/gpu_kernels.py --bench-decode5        # GPU: decode r5 glue fusion, r4 defaults vs r5 (~3 min)
     pytest tests/gpu_kernels.py                        # same cases; skipped cleanly without a GPU / the extension
 
 Inputs are regenerated from fixed seeds (cheap); only the reference outputs are cached (data/gpu_ref/, gitignored
@@ -500,6 +501,9 @@ def _glue_case(H, T, seed, edit):
         res = body(i, r, dev, ops)
         with env(MG_GLUE_V1=1):  # perf round 1: the old kernels stay selectable and exact
             res += [(f'[v1] {lb}', ok, d) for lb, ok, d in body(i, r, dev, ops)]
+        # decode r5: block-per-thread act-quant off (half-warp lanes) and x after the PDL wait: the same bytes
+        with env(MG_GLUE_QBLK=0, MG_POST_XPRE=0):
+            res += [(f'[r5 off] {lb}', ok, d) for lb, ok, d in body(i, r, dev, ops)]
         return res
 
     def body(i, r, dev, ops):
@@ -691,6 +695,120 @@ def _c14():
     return _qkvg_case(33, False, 14)
 
 
+# decode r5: q|k|v|gate GEMM + qkvg_post fused (ops_gemm.cu w4a16_qkvg) == the two kernels, bit for bit: every
+# output (acc, q, gate, ring rows with row_flags bit 0 / tree offsets, pages, dense k / v / scratch / NVFP4 rows) at
+# every decode config, T at / past the fusion bound (MG_QKVG_FUSE_T), twice in a row (the per-head counters reset)
+# and in a CUDA graph replayed x3
+def _qkvg_fused_case(nh, nkv, K, ts, seed):
+    N = (2 * nh + 2 * nkv) * 128
+    R, SW, NPG = 2112, 3, 8
+
+    def make():
+        g = gen(seed)
+        w, ws = rand_nvfp4(g, N, K)
+        T = max(ts)
+        return dict(w=w, ws=ws, x=acts(g, T, K).to(BF), pos=torch.randint(0, 1 << 20, (T,), generator=g),
+                    gpos=torch.randint(0, NPG * 256 - 64, (T,), generator=g), off=torch.randint(0, 6, (T,), generator=g),
+                    perm=torch.randperm(NPG * T + 4, generator=g)[:NPG * T].view(T, NPG))  # (disjoint pages per row)
+
+    def ref(i):
+        return {}
+
+    def gpu(i, r, dev, ops):
+        import musegine_ext as me
+
+        res = []
+        pc, ps = repack_w4a16(ops, i['w'], i['ws'], dev)
+        X = dev_t(i['x'], dev)
+        inv = dev_t(1.0 / 500000.0 ** (torch.arange(0, 128, 2, dtype=torch.float32) / 128), dev)
+        Tm = max(ts)
+
+        def bufs(T, glob, dense):
+            b = dict(acc=torch.full((T, N), float('nan'), device=dev), q=torch.zeros(T, nh, 128, dtype=BF, device=dev),
+                     gate=torch.zeros(T, nh * 128, dtype=BF, device=dev))
+            if glob:
+                for n, w in (('pk', 64), ('pks', 8), ('pv', 64), ('pvs', 8)):
+                    b[n] = torch.zeros((NPG * Tm + 4) * 256, SW, nkv, w, dtype=U8, device=dev)
+            else:
+                b['ring'] = torch.zeros(Tm, R, SW, 2, nkv, 128, dtype=BF, device=dev)
+            if dense:
+                b.update(k_out=torch.zeros(T, nkv, 128, device=dev), v_out=torch.zeros(T, nkv, 128, device=dev),
+                         k_scr=torch.zeros(T, nkv, 128, dtype=BF, device=dev),
+                         v_scr=torch.zeros(T, nkv, 128, dtype=BF, device=dev))
+                if glob:
+                    b.update(kq=torch.zeros(T, nkv, 64, dtype=U8, device=dev), kqs=torch.zeros(T, nkv, 8, dtype=U8, device=dev),
+                             vq=torch.zeros(T, nkv, 64, dtype=U8, device=dev), vqs=torch.zeros(T, nkv, 8, dtype=U8, device=dev))
+            return b
+
+        def args(T, glob, b, flags):
+            pos = dev_t((i['gpos'] if glob else i['pos'])[:T].int(), dev)
+            slot = torch.arange(T, dtype=torch.int32, device=dev)
+            g_ = b.get
+            return (b['acc'], nh, nkv, 3.87, 1e-5, None if glob else inv, pos, slot, flags, b['q'], b['gate'],
+                    g_('ring'), 1, g_('pk'), g_('pks'), g_('pv'), g_('pvs'), dev_t(i['perm'][:T].int(), dev) if glob else None,
+                    1, g_('k_out'), g_('v_out'), g_('k_scr'), g_('v_scr'), g_('kq'), g_('kqs'), g_('vq'), g_('vqs'))
+
+        def run(T, var, glob, dense, flags, mode, kv=None):
+            b = bufs(T, glob, dense)
+            a = args(T, glob, b, flags)
+            with env(**(kv or {})):
+                if mode == 'two':
+                    ops.gemm_w4a16(pc, ps, X[:T], 0.0123, 0.0, me.EPI_PLAIN, None, b['acc'], var)
+                    ops.qkvg_post(*a)
+                else:
+                    ops.qkvg_gemm(pc, ps, X[:T], 0.0123, var, *a)
+                    if mode == 'twice':
+                        ops.qkvg_gemm(pc, ps, X[:T], 0.0123, var, *a)
+            return b
+
+        variants = [('decode', me.GEMM_DECODE), ('2w', me.GEMM_DECODE | 16), ('4w', me.GEMM_DECODE | 32),
+                    ('pf4', me.GEMM_DECODE | 64), ('2w-pf4', me.GEMM_DECODE | 16 | 64), ('4w-pf4', me.GEMM_DECODE | 32 | 64),
+                    ('ws', me.GEMM_DECODE | me.GEMM_WS)]
+        for glob in (False, True):
+            for T in ts:
+                fl = torch.tensor([(t % 3 != 2) | (int(i['off'][t]) << 8) for t in range(T)], dtype=torch.int32)
+                for vn, var in variants:
+                    for dense in ((False, True) if vn == 'decode' else (False,)):
+                        for flags in ((None, dev_t(fl, dev)) if vn in ('decode', '2w') else (dev_t(fl, dev),)):
+                            tag = f'{"global" if glob else "sliding"} T={T} {vn}{" dense" if dense else ""}' \
+                                  f'{" flags" if flags is not None else ""}'
+                            want = run(T, var, glob, dense, flags, 'two')
+                            for mode, kv in (('one', None), ('one', dict(MG_QKVG_FUSE_T=16)), ('twice', None),
+                                             ('one', dict(MG_QKVG_FUSE=0))):
+                                got = run(T, var, glob, dense, flags, mode, kv)
+                                for n in want:
+                                    res.append(exact(f'{tag} {mode} {kv or ""}: {n} == two kernels', got[n], want[n]))
+        # graph replay x3 (counters zero between launches) == eager
+        T, var = 1, me.GEMM_DECODE | 16 | 64
+        want = run(T, var, False, False, None, 'two')
+        b = bufs(T, False, False)
+        a = args(T, False, b, None)
+        ops.qkvg_gemm(pc, ps, X[:T], 0.0123, var, *a)  # (warm-up)
+        torch.cuda.synchronize()
+        gr = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(gr, capture_error_mode='thread_local'):
+            ops.qkvg_gemm(pc, ps, X[:T], 0.0123, var, *a)
+        b['acc'].fill_(float('nan'))
+        b['q'].zero_()
+        for _ in range(3):
+            gr.replay()
+        torch.cuda.synchronize()
+        res += [exact(f'graph x3: {n} == two kernels', b[n], want[n]) for n in ('acc', 'q', 'gate', 'ring')]
+        return res
+
+    return make, ref, gpu
+
+
+@case('qkvg fused GEMM + epilogue == two kernels (32 / 2 heads)')
+def _c14f():
+    return _qkvg_fused_case(32, 2, 6656, (1, 2, 3, 4, 5, 9, 16), 141)
+
+
+@case('qkvg fused GEMM + epilogue == two kernels (small)', small=True)
+def _c14g():
+    return _qkvg_fused_case(4, 2, 256, (1, 4, 7), 142)
+
+
 @case('ring snapshot copy / restore', small=True)
 def _c15():
     R, P, W = 2112, 5000, 2048
@@ -876,6 +994,19 @@ def _attn_global_case(name, seqs, seed, small=False):
             res.append(exact(f'coop/coop2 split at {c2} keys == coop alone', run(ones, True, c2=c2), coop1))
         res += [exact('coop2 single rows == coop (round 1) single rows', coop, coop1),
                 exact('coop single rows == attn_kernel single rows', coop, old), exact('coop single rows == verify rows', coop, dec)]
+        # decode r5: the combine inside the coop kernels (n == 1 from registers, n > 1 by the last CTA) == the
+        # combine kernel, on coop, coop2 and their split; twice in a row (the arrival counters reset)
+        for cv in (1, 2):
+            with env(MG_ATTN_COOP=cv, MG_ATTN_FCOMB=0):
+                nf = run(ones, True)
+            with env(MG_ATTN_COOP=cv):
+                again = run(ones, True)
+            res += [exact(f'r5: coop{cv if cv == 2 else ""} fused combine == combine kernel', coop if cv == 2 else coop1, nf),
+                    exact(f'r5: coop{cv if cv == 2 else ""} fused combine, second call', again, nf)]
+        c2 = ctxs[len(ctxs) // 2]
+        with env(MG_ATTN_FCOMB=0):
+            nf = run(ones, True, c2=c2)
+        res.append(exact(f'r5: coop/coop2 split at {c2}: fused combine == combine kernel', run(ones, True, c2=c2), nf))
         # spec perf: verify CTAs of 4 rows (MG_VERIFY_CTA=4) == one CTA per sequence (1-row CTAs: the checks above)
         res.append(exact('4-row verify CTAs == verify rows', run(_rows_ctas(starts, 4), True), dec))
         # spec perf: the 8-warp verify kernel (coop2_from bits 32+ = context from which it takes 8-row groups of one
@@ -1049,6 +1180,10 @@ def _attn_sliding_case(seqs, seed, prefill=False):
             with env(MG_ATTN_COOP=0):
                 old = run(ones, True)
             res += [exact('coop single rows == attn_kernel single rows', coop, old), exact('coop single rows == decode', coop, dec)]
+            with env(MG_ATTN_FCOMB=0):  # decode r5: the combine inside the coop kernel == the combine kernel
+                nf = run(ones, True)
+            res += [exact('r5: sliding coop fused combine == combine kernel', coop, nf),
+                    exact('r5: sliding coop fused combine, second call', run(ones, True), nf)]
             res.append(exact('4-row verify CTAs == decode (spec perf)', run(_rows_ctas(starts, 4), True), dec))
         else:
             pre = run(
@@ -1199,6 +1334,9 @@ def _attn_tree_case(glob, ctx, seed):
             with env(MG_ATTN_COOP=coop):
                 tr = run(tree_st, rows, pos, msk, c2=c2)
             res.append(exact(f'tree rows == path decode ({name})', tr, paths))
+            with env(MG_ATTN_COOP=coop, MG_ATTN_FCOMB=0):  # decode r5: combine kernel == fused (paths: fused)
+                tr = run(tree_st, rows, pos, msk, c2=c2)
+            res.append(exact(f'r5: tree rows, combine kernel == path decode ({name})', tr, paths))
         # a linear request through tmask (masks 1, 11, 111, ...) == no tmask
         lin = [(1 << (r + 1)) - 1 for r in range(n)]
         res.append(exact('linear masks == no tmask', run(tree_st, rows, list(range(ctx, ctx + n)), lin),
@@ -2311,14 +2449,17 @@ def sanitizer():
 
 
 # ============================================================================================ perf round 1 bench
-R4_OFF = dict(MG_GEMM_WS=0, MG_PDL_EARLY_COMB=1)  # decode r4's switches off (the older rounds' rows run without)
+R5_OFF = dict(MG_QKVG_FUSE=0, MG_ATTN_FCOMB=0, MG_GLUE_QBLK=0, MG_POST_XPRE=0)  # decode r5's switches off
+R4_OFF = dict(MG_GEMM_WS=0, MG_PDL_EARLY_COMB=1, **R5_OFF)  # decode r4's (and r5's) switches off (older rounds' rows)
 R2_OFF = dict(MG_ATTN_PREFILL_V2=0, MG_L2_PF_DEEP_MB=0, **R4_OFF)  # perf round 2's switches off
 OLD = dict(MG_GLUE_V1=1, MG_ATTN_COOP=0, MG_L2_PF_MB=0, MG_PDL_EARLY=0, **R2_OFF)  # every perf round 1 switch off
 NEW = dict(MG_GLUE_V1=0, MG_ATTN_COOP=1, MG_L2_PF_MB=8, MG_PDL_EARLY=1, **R2_OFF)  # = round 1
 R2 = dict(MG_GLUE_V1=0, MG_ATTN_COOP=2, MG_L2_PF_MB=8, MG_PDL_EARLY=2, MG_ATTN_PREFILL_V2=1, MG_L2_PF_DEEP_MB=16, **R4_OFF)
 # perf round 3 defaults: PDL early / deep prefetch back to round 1, coop / coop2 per row by context
 R3 = dict(MG_GLUE_V1=0, MG_ATTN_COOP=3, MG_L2_PF_MB=8, MG_PDL_EARLY=1, MG_ATTN_PREFILL_V2=1, MG_L2_PF_DEEP_MB=0, **R4_OFF)
-R4 = dict(R3, MG_GEMM_WS=1, MG_PDL_EARLY_COMB=2)  # decode r4 defaults
+R4 = dict(R3, MG_GEMM_WS=1, MG_PDL_EARLY_COMB=2)  # decode r4 as built (its window reverted both to R3's values)
+R4D = dict(R3)  # the defaults decode r5 started from (= R3: ws off, combine release 1)
+R5 = dict(R3, MG_QKVG_FUSE=1, MG_ATTN_FCOMB=1, MG_GLUE_QBLK=1, MG_POST_XPRE=1)  # decode r5 defaults
 BENCH_OUT = os.path.join(ROOT, 'data', 'gpu_bench.json')
 ATTN_OUT = os.path.join(ROOT, 'data', 'attn_variants.json')
 SWEEP_CTX = (32768, 65536, 131072, 262144, 524288, (1 << 20) - 64)
@@ -2460,6 +2601,21 @@ class Layer:
                                self.ring, 0, None, None, None, None, None, 0, None, None, None, None, None, None, None,
                                None)
 
+    def qkvg(self):  # decode r5: GEMM + qkvg_post as one op (two kernels under MG_QKVG_FUSE=0), as model.Cuda
+        import musegine_ext as me
+
+        b, (w, s) = self.b, self.w['qkvg']
+        var = me.GEMM_DECODE | me.GEMM_WS
+        if self.glob:
+            pk, pks, pv, pvs = self.pages
+            self.ops.qkvg_gemm(w, s, b['h'], 0.01, var, b['acc'], NH, NKV, 3.87, 1e-5, None, self.pos, self.rs,
+                               self.flg, b['q'], b['gate'], None, 0, pk, pks, pv, pvs, self.tbl, 0, None, None, None,
+                               None, None, None, None, None)
+        else:
+            self.ops.qkvg_gemm(w, s, b['h'], 0.01, var, b['acc'], NH, NKV, 3.87, 1e-5, self.inv, self.pos, self.rs,
+                               self.flg, b['q'], b['gate'], self.ring, 0, None, None, None, None, None, 0, None, None,
+                               None, None, None, None, None, None)
+
     def gemm(self, name):
         import musegine_ext as me
 
@@ -2493,8 +2649,7 @@ class Layer:
         self.b['h'].copy_(self.h0)
 
     def run(self):
-        self.gemm('qkvg')
-        self.qkvg_post()
+        self.qkvg()
         self.attention()
         self.gemm('o')
         self.post('attn')
@@ -2723,6 +2878,83 @@ def bench_decode(dev, out_path=BENCH_DECODE_OUT):
                     gr.replay()
                 torch.cuda.synchronize()
             checks.append(exact(f'r4: layer {nm} x3: r4 graph == old eager', L.b['x'], want))
+            del L, gr
+            torch.cuda.empty_cache()
+    with open(out_path, 'w') as f:
+        json.dump(dict(rows=rows, checks=[dict(label=a, ok=b, detail=c) for a, b, c in checks]), f, indent=1)
+    bad = sum(not ok for _, ok, _ in checks)
+    print(f'{"ALL PASS" if not bad else f"{bad} FAILED"} -> {out_path}')
+    return 1 if bad else 0
+
+
+BENCH_DECODE5_OUT = os.path.join(ROOT, 'data', 'gpu_bench_decode5.json')
+
+
+def bench_decode5(dev, out_path=BENCH_DECODE5_OUT):
+    """--bench-decode5 (decode r5, glue fusion): the r4 defaults (R4D) vs r5 (R5) per fused edge (L2 cold), per whole
+    layer (graph, L2 warm as in a step), each r5 switch off alone at layer level; plus layers r5 graph x3 == every
+    switch off eager x3, bit for bit. -> data/gpu_bench_decode5.json"""
+    import json
+
+    import musegine_ext as me
+
+    ops, bn, rows, checks = me.ops, Bench(dev), [], []
+
+    def ab(name, fn, flush=True, pairs=((R4D, R5),)):
+        for old, new in pairs:
+            with env(**old):
+                t0 = bn.us(fn, flush)
+            with env(**new):
+                t1 = bn.us(fn, flush)
+            rows.append(dict(name=name, old_us=round(t0, 2), new_us=round(t1, 2)))
+            print(f'  {name:60s} old {t0:8.2f} us   new {t1:8.2f} us   x{t0 / max(t1, 1e-9):.2f}', flush=True)
+
+    torch.manual_seed(0)
+    with torch.no_grad():
+        S1, S4 = Layer(dev, ops, 1, False, 5000), Layer(dev, ops, 4, False, 5000)
+        G1s, G1 = Layer(dev, ops, 1, True, 3000), Layer(dev, ops, 1, True, 131072)
+        for nm, fn in (('qkvg(+post) T=1 sliding', S1.qkvg), ('qkvg(+post) T=4 sliding', S4.qkvg),
+                       ('qkvg(+post) T=1 global', G1s.qkvg),
+                       ('pair post_mlp -> qkvg(+post)', lambda: (S1.post('mlp'), S1.qkvg())),
+                       ('qkvg(+post) -> attention sliding', lambda: (S1.qkvg(), S1.attention())),
+                       ('attention sliding (+combine) -> gemm o', lambda: (S1.attention(), S1.gemm('o'))),
+                       ('attention global ctx 3000 (+combine) -> gemm o', lambda: (G1s.attention(), G1s.gemm('o'))),
+                       ('attention global ctx 128k (+combine) -> gemm o', lambda: (G1.attention(), G1.gemm('o'))),
+                       ('attention sliding B=4 (+combine) -> gemm o', lambda: (S4.attention(), S4.gemm('o'))),
+                       ('post_attn alone T=1', lambda: S1.post('attn')),
+                       ('pair gemm o -> post_attn', lambda: (S1.gemm('o'), S1.post('attn'))),
+                       ('pair post_attn -> gemm gu', lambda: (S1.post('attn'), S1.gemm('gu'))),
+                       ('o -> post_attn -> gu', lambda: (S1.gemm('o'), S1.post('attn'), S1.gemm('gu'))),
+                       ('post_attn alone T=4', lambda: S4.post('attn'))):
+            ab(f'r5: {nm}', fn)
+        layers = (('layer sliding B=1', S1.run), ('layer sliding B=4', S4.run), ('layer global ctx 3000 B=1', G1s.run),
+                  ('layer global ctx 131072 B=1', G1.run))
+        for nm, fn in layers:
+            ab(f'r5: {nm}', fn, flush=False)
+        for nm, fn in layers[:1] + layers[2:3]:
+            for k in R5_OFF:
+                ab(f'r5: {nm}, {k}=0 vs r5', fn, flush=False, pairs=((dict(R5, **{k: 0}), R5),))
+        del S4, G1s
+        torch.cuda.empty_cache()
+        for nm, glob, ctx in (('sliding', False, 5000), ('global ctx 3000', True, 3000), ('global 128k', True, 131072)):
+            L = Layer(dev, ops, 1, glob, ctx)
+            with env(**OLD):
+                L.reset()
+                for _ in range(3):
+                    L.run()
+                want = L.b['x'].clone()
+            with env(**R5):
+                L.reset()
+                L.run()  # warm
+                gr = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(gr, capture_error_mode='thread_local'):
+                    L.run()
+                L.reset()
+                for _ in range(3):
+                    gr.replay()
+                torch.cuda.synchronize()
+            checks.append(exact(f'r5: layer {nm} x3: r5 graph == old eager', L.b['x'], want))
+            print(f'  [{"PASS" if checks[-1][1] else "FAIL"}] {checks[-1][0]}: {checks[-1][2]}', flush=True)
             del L, gr
             torch.cuda.empty_cache()
     with open(out_path, 'w') as f:
@@ -3265,6 +3497,8 @@ def main():
     ap.add_argument('--attn-prof', action='store_true',
                     help='clock()-instrumented attention kernels, per-phase cycles -> data/gpu_attn_prof.json')
     ap.add_argument('--bench-gemm', action='store_true', help='prefill GEMMs old vs new -> data/gpu_bench_gemm.json')
+    ap.add_argument('--bench-decode5', action='store_true',
+                    help='decode r5: r4 defaults vs glue fusion per edge / layer / switch -> data/gpu_bench_decode5.json')
     ap.add_argument('--bench-decode', action='store_true',
                     help='decode r4: round 3 vs r4 decode GEMMs / edges / layers -> data/gpu_bench_decode.json')
     args = ap.parse_args()
@@ -3303,6 +3537,8 @@ def main():
         return bench_gemm(torch.device('cuda'))
     if args.bench_decode:
         return bench_decode(torch.device('cuda'))
+    if args.bench_decode5:
+        return bench_decode5(torch.device('cuda'))
     if args.ncu_target:
         return ncu_target(torch.device('cuda'), args.ncu_target)
     if args.attn_prof:

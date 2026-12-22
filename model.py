@@ -24,6 +24,7 @@ import json
 import os
 import time
 from dataclasses import dataclass
+from functools import partial
 
 import numpy as np
 import torch
@@ -641,6 +642,7 @@ class Cuda:
         # tree spec: the tree's nodes (spec.TREE, MG_TREE=0 off); verify rows of a draft tree attend through per-row
         # ancestor masks, which the coop / coop2 kernels apply (one CTA per decode row)
         self.tree = spec.TREE if VERIFY_CTA == 1 and os.environ.get('MG_ATTN_COOP', '3') != '0' else 0
+        self.fqkvg = os.environ.get('MG_QKVG_FUSE', '0') != '0'  # decode r5: one q|k|v|gate GEMM + epilogue op
         self.cc = os.environ.get('MG_GEMM_CC', '0') == '1'   # CUDA-core W4A4 at T <= 4 (not bit-equal to the MMA
         self.use_graphs = os.environ.get('MG_GRAPHS', '1') != '0'  # path: batched == alone needs it off)
         # perf round 2: eager (direct-mode) attention CTAs of 8 rows on the 8-warp kernel, row states in the dead
@@ -973,15 +975,20 @@ class Cuda:
         p8 = off and os.environ.get('MG_PROJ_FP8', '0') != '0'  # prefill perf r3 (default off: new numerics)
         for i in range(d.layers):
             Li = self.L[i]
+            # decode r5: q|k|v|gate GEMM + qkvg_post as one op (fused in csrc at decode sizes, same bits);
+            # MG_QKVG_FUSE=0 keeps the two ops
+            fq = self.fqkvg and not p8
             if p8:
                 self._proj8(Li['qkvg'], self.w8[i][0], h, acc, off, T, 'qkvg')
-            else:
+            elif not fq:
                 o.gemm_w4a16(Li['qkvg'][0], Li['qkvg'][1], h, Li['qkvg'][2], 0.0, EPI_PLAIN, None, acc,
                              self._var('qkvg', T))
+            qpost = (partial(o.qkvg_gemm, Li['qkvg'][0], Li['qkvg'][1], h, Li['qkvg'][2], self._var('qkvg', T))
+                     if fq else o.qkvg_post)
             if d.glob[i]:
                 gi = self.m.gidx[i]
-                o.qkvg_post(acc, d.nh, d.nkv, d.qk_scale, d.eps, None, pos, rst, flg, q, gate, None, 0, pk, pks, pv,
-                            pvs, tbl, gi, None, None, None, None, None, None, None, None)
+                qpost(acc, d.nh, d.nkv, d.qk_scale, d.eps, None, pos, rst, flg, q, gate, None, 0, pk, pks, pv,
+                      pvs, tbl, gi, None, None, None, None, None, None, None, None)
                 if off:
                     o.attention(q[:off], gate[:off], att[:off], pos[:off], rst[:off], cta_p, d.nkv, self.scale, 0,
                                 G_GLOBAL, ATTN_GLOBAL, pk, pks, pv, pvs, tbl, gi, None, 0, None, None, None, None,
@@ -1001,9 +1008,9 @@ class Cuda:
                                 tmk[r] if tmk is not None else None)
             else:
                 li = self.m.sliding[i]
-                o.qkvg_post(acc, d.nh, d.nkv, d.qk_scale, d.eps, self.inv, pos, rsr, flg, q, gate, rings, li, None,
-                            None, None, None, None, 0, None, None, ks if off else None, vs if off else None, None,
-                            None, None, None)
+                qpost(acc, d.nh, d.nkv, d.qk_scale, d.eps, self.inv, pos, rsr, flg, q, gate, rings, li, None,
+                      None, None, None, None, 0, None, None, ks if off else None, vs if off else None, None,
+                      None, None, None)
                 if off:
                     o.attention(q[:off], gate[:off], att[:off], pos[:off], rsr[:off], cta_p, d.nkv, self.scale,
                                 d.window, G_SLIDING, ATTN_SLIDING, None, None, None, None, None, 0, rings, li,

@@ -655,7 +655,7 @@ def test_emu_tree_spec_off_branch_paths(dengines, monkeypatch):
         cur['sp'] = self
         return take0(self, d, plan)
 
-    def oracle(cand, S, n, chain=(), z=None, gram=None):
+    def oracle(cand, S, n, chain=(), z=None, gram=None, cal=None, cut=None):
         a = cur['sp'].look
         L, ctx = a.L, a.a[:a.L].tolist()
         fut = next((f[L:] for f in full if f[:L] == ctx), [])
@@ -759,3 +759,28 @@ def test_emu_proj_fp8(engines, monkeypatch):
     c = e.m.cuda
     assert c.ops.calls.get('act_quant8', 0) > 0 and c.ops.calls.get('gemm_w4a16_x8', 0) > 0
     assert all(len(r.out) == 6 for r in rs) and c.replays > 0
+
+
+@need_ck
+def test_emu_tree_spec_adapt_equals_plain(dengines, monkeypatch):
+    """spec r5 (MG_SPEC_ADAPT=1): a lone greedy request builds calibrated 31-node trees that the per-round cut verifies
+    as 32 or 16 rows (forced to alternate here, so both buckets run), a seeded one keeps the old shape: tokens and
+    logits rows == spec off, each alone."""
+    specs = [[(ids(150, 1), dict(temperature=0.0, max_tokens=40))],
+             [(ids(90, 2), dict(temperature=1.0, top_k=50, top_p=0.9, seed=11, max_tokens=14))]]
+    refs = [_plain(dengines, s) for s in specs]
+    sizes, calls = [], [0]
+
+    def cut(val, ctx=0):
+        calls[0] += 1
+        m = len(val) if calls[0] % 2 else min(15, len(val))
+        sizes.append(m)
+        return m
+    monkeypatch.setattr(spec, 'ADAPT', True)
+    monkeypatch.setattr(spec, 'adapt_cut', cut)
+    monkeypatch.setattr(spec.Gate, 'want', lambda self: True)  # (the tiny random drafter would turn itself off)
+    monkeypatch.setattr(spec.Gate, 'pick', lambda self, conf, cap: (setattr(self, 'here', 1e9), min(cap, len(conf)))[1])
+    for s, ref in zip(specs, refs):
+        e, toks, rows = _tree_run(dengines, s)
+        _same(ref, (toks, rows))
+    assert any(m > 15 for m in sizes) and any(m == 15 for m in sizes), sizes

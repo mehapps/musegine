@@ -264,3 +264,32 @@ def test_tree_size_by_batch():
         for B in (2, 3, 4, 8):
             assert spec.tree_size(B, ctx, 31) == 15
         assert spec.tree_size(1, ctx, 15) == 15 and spec.tree_size(2, ctx, 0) == 0
+
+
+def test_spec_r5_calibrated_cut():
+    """spec r5: cal_logp == the logistic over cal_feats; a calibrated tree is still parents-first with values that never
+    beat a parent's; a 31-node tree cut to 15 is exactly the 15-node tree; adapt_cut keeps 31 only when the tail's
+    expected tokens pay for the 32-row round; tree_size gives 31 only to a lone adapt request."""
+    import math
+    import spec
+    g = torch.Generator().manual_seed(3)
+    cand = torch.stack([torch.randperm(500, generator=g)[:16] for _ in range(15)])
+    for scale in (0.5, 4.0):  # flat and peaked lattices
+        S = torch.randn(15, 16, 16, generator=g) * scale
+        w = torch.tensor(spec.CAL_W)
+        ref = torch.nn.functional.logsigmoid(spec.cal_feats(S) @ w[:-1] + w[-1])
+        assert torch.allclose(spec.cal_logp(S), ref, atol=1e-5) and (ref <= 0).all()
+        for cal in (None, spec.CAL_W):
+            t15 = spec.tree(cand, S, 15, cal=cal)
+            assert spec.tree(cand, S, 31, cal=cal, cut=lambda v: 15) == t15
+            vals = []
+            t31 = spec.tree(cand, S, 31, cal=cal, cut=lambda v: vals.extend(v) or len(v))
+            assert len(t31[0]) == 31 and vals == sorted(vals)  # (pop order = best first)
+            assert all(p < i for i, p in enumerate(t31[1]))
+    c15, c31 = spec.round_cost(15), spec.round_cost(31)
+    assert c31 > c15
+    peaked = [-math.log(0.99 ** (i + 1)) for i in range(15)] + [30.0] * 16  # the tail holds ~nothing
+    flat = [-math.log(0.3)] * 31
+    assert spec.adapt_cut(peaked) == 15 and spec.adapt_cut(flat) == 31 and spec.adapt_cut(flat[:9]) == 9
+    assert spec.tree_size(1, 512, 15, adapt=True) == 31 and spec.tree_size(2, 512, 15, adapt=True) == 15
+    assert spec.tree_size(1, 512, 0, adapt=True) == 0 and spec.tree_size(1, 512, 15) == 15
