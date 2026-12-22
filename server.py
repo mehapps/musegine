@@ -2,6 +2,7 @@
 ~40 µs less per request, same SSE cost, phase 1 measurement in §6).
 Run: .venv/bin/python server.py   (env MG_HOST, MG_PORT, MG_SERVED; MG_FAKE=1 serves the FakeEngine, for clients'
 plumbing tests without a GPU)"""
+import contextlib
 import gc
 import os
 
@@ -49,7 +50,17 @@ routes = [
     Route('/v1/messages', anthropic.messages, methods=['POST']),
     Route('/v1/messages/count_tokens', anthropic.count_tokens, methods=['POST']),
 ]
-app = Starlette(routes=routes)
+
+
+@contextlib.asynccontextmanager
+async def lifespan(app):
+    yield
+    if common.S.sched is not None:  # graceful shutdown: kept chats' parks and pages reach the SSD (window C fix)
+        import asyncio
+        await asyncio.get_running_loop().run_in_executor(None, common.S.sched.close)
+
+
+app = Starlette(routes=routes, lifespan=lifespan)
 
 
 def serve(eng):

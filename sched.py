@@ -92,11 +92,26 @@ class Scheduler:
     def __init__(self, eng, start=True):
         self.eng, self.cv, self.heap, self.n = eng, threading.Condition(), [], itertools.count()
         self.prefill, self.decoding = None, []
-        self.retry = 0.0
+        self.retry, self.stopped = 0.0, False
         if getattr(eng, 'on_launch', False) is None:
             eng.on_launch = Outbox.flush
+        self.thread = threading.Thread(target=self._worker, daemon=True, name='sched') if start else None
         if start:
-            threading.Thread(target=self._worker, daemon=True, name='sched').start()
+            self.thread.start()
+
+    def close(self, timeout=30.0):
+        """Server shutdown: stop the worker between iterations, then eng.close() (kept parks and pages to SSD, queued
+        writes land: window C fix). Skipped if the worker doesn't stop in time (the engine isn't thread-safe)."""
+        with self.cv:
+            self.stopped = True
+            self.cv.notify_all()
+        if self.thread is not None:
+            self.thread.join(timeout)
+            if self.thread.is_alive():
+                print('shutdown: scheduler still busy, cache not flushed', flush=True)
+                return
+        if hasattr(self.eng, 'close'):
+            self.eng.close()
 
     # ------------------------------------------------------------------ queue
     def submit(self, r):
@@ -120,7 +135,7 @@ class Scheduler:
         return ([self.prefill] if self.prefill is not None else []) + self.decoding
 
     def _worker(self):
-        while True:
+        while not self.stopped:
             try:
                 self.iterate()
             except Exception:  # requests report their own errors; the worker never dies
@@ -132,7 +147,7 @@ class Scheduler:
         if not self.running():
             Outbox.release()
         with self.cv:
-            while wait and not self.heap and not self.running():
+            while wait and not self.heap and not self.running() and not self.stopped:
                 self.cv.wait()
         for r in self.active():
             if r.cancel.is_set():

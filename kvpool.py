@@ -15,7 +15,7 @@ Interface the engine uses (engine_api.PrefixCache is the scheduler-side summary 
     pool.restore(keys, upto) -> (tbl, S, state)  # load it; the engine copies state into its rings, prefills keys[S:]
     pool.deepest(keys, upto)                 # deepest saved SSD state (snap_next's `last`; parks don't count)
     snap_next(L, P, a, last, B, hints=...)   # next snapshot position of a prefill (prefill chunks end there)
-    pool.poll() each engine step; pool.flush() / pool.close() at shutdown.
+    pool.poll() each engine step; pool.close() at shutdown (kept parks -> SSD, queued writes land).
 
 State = {'win': [min(P, W), 39, 2, NKV, HD] bf16 (sliding K post-RoPE / V for positions [P - rows, P)),
          'dwin': [min(P, W), 5, 2, 8, HD] bf16 (drafter window; optional), 'logits': [VOCAB] fp32 (parks only)}.
@@ -24,8 +24,9 @@ queries see only keys [S - 2048, S - 1], all inside the window.
 
 Prefix tree: chain-hashed full pages, key_i = H(key_{i-1}, token keys of page i), key_0 = H(weights id, edit id,
 FORMAT) (lesson 1). The cache holds one ref on every published page; a page nobody else references is evictable (LRU,
-deepest first) and is spilled to SSD first if it was published with keep=True. Nodes exist for GPU-resident pages;
-SSD presence is the extent index (page key -> file, slot). Tokens are re-checked on every hit.
+deepest first) and is spilled to SSD first if it was published with keep=True (kept pages are also written with every
+SSD state and kept park, so a restart finds them). Nodes exist for GPU-resident pages; SSD presence is the extent index
+(page key -> file, slot). Tokens are re-checked on every hit.
 
 SSD (cache_dir/<root hex>/): pages in extents of <= 16 consecutive pages of one chain (`<last page key>.ext`, spilled
 as a run inside one 16-page group of depth), states as `<P>-<key>.state`. Header (MAGIC, json with kind / weights /
@@ -645,6 +646,8 @@ class KVPool:
         P = len(keys)
         assert (e := check_state(state, P)) is None, e
         self.publish(tbl, keys, P, keep)
+        if keep:
+            self._spill_prefix(keys, P // PAGE)
         for pk in [pk for pk in self.parks if pk.P == P and torch.equal(pk.keys, keys)]:
             self._drop_park(pk)
         snap = self.fork(tbl, P)
@@ -683,8 +686,8 @@ class KVPool:
 
     def save_state(self, tbl, keys, state):
         """SSD window snapshot at P = len(keys): state (check_state; any device; 'logits' is not saved) + tbl's rows of
-        the partial last page; the full pages are published keep=True (they reach SSD when evicted). Queued for the
-        writer (the host copy is taken now: the caller may reuse the tensors and pages at once). -> saved or queued
+        the partial last page; the full pages are published keep=True and queued for SSD too (window C fix). Queued for
+        the writer (the host copy is taken now: the caller may reuse the tensors and pages at once). -> saved or queued
         (False: no room, or no cache dir)."""
         keys = _k(keys)
         if not self.dir:
@@ -692,6 +695,7 @@ class KVPool:
         P = len(keys)
         assert (e := check_state(state, P)) is None, e
         self.publish(tbl, keys, P, keep=True)
+        self._spill_prefix(keys, P // PAGE)
         k = self._state_key(keys, P, self.chain(keys, P // PAGE))
         path = os.path.join(self.dir, f'{P}-{k}.state')
         if path in self.files:
@@ -783,15 +787,21 @@ class KVPool:
         return next((P for P in Ps if self._state_key(keys, P, chain) in self.states[P]), 0)
 
     def persist(self, tbl, keys, n):
-        """Write tbl's full pages for keys[:n] to SSD now (published keep; skips pages already there; waits). Pages
-        normally reach SSD only when evicted; use this before a planned shutdown."""
+        """Write tbl's full pages for keys[:n] to SSD now (published keep; skips pages already there; waits)."""
         keys = _k(keys)
-        k = n // PAGE
         self.publish(tbl, keys, n, keep=True)
+        self._spill_prefix(keys, n // PAGE)
+        self.flush()
+
+    def _spill_prefix(self, keys, k):
+        """Queue extent writes for the first k published pages of keys not on SSD yet (window C fix: a state on SSD is
+        useless after a restart without its pages, so kept pages are written with every SSD state and kept park, not
+        only on eviction)."""
+        if not self.dir or not k:
+            return
         chain = self.chain(keys, k)
         self._spill([nd for i in range(k) if (i % EXTENT == EXTENT - 1 or i == k - 1)
                      and (nd := self.nodes.get(chain[i + 1])) is not None])
-        self.flush()
 
     # ------------------------------------------------------------------ disk
     def _meta_ok(self, meta, kind):
@@ -873,6 +883,9 @@ class KVPool:
             self._settle(p)
 
     def close(self):
+        """Shutdown: kept parks go to SSD (release_parked), every queued write lands, threads stop. Main thread."""
+        if self.dir:
+            self.release_parked()
         self.flush()
         if self.q is not None:
             self.q.put(None)

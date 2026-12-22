@@ -119,6 +119,28 @@ def test_warm_equals_cold_disk_spec(ck, tmp_path):
         e2.pool.close()
 
 
+def test_restart_restores_from_disk(ck, tmp_path):
+    """Window C fix: a kept agent chat, then a plain engine close (no manual eviction) and a NEW engine over the same
+    cache dir: the next turn restores from SSD (>= 90% cached, through the end-of-generation state) == cold, bit for
+    bit. Pages reach SSD with every SSD state / kept park, and close() pushes the kept parks out."""
+    d = str(tmp_path / 'c')
+    eng = mk(ck, d, snap_every=256)
+    p1 = ids(900, 21)
+    a = stop_after(eng, p1)
+    run(eng, [a])
+    assert a.stats['finish_reason'] == 'stop'
+    eng.close()
+    assert any(f.endswith('.ext') for _, _, fs in os.walk(d) for f in fs)
+    prompt = p1 + a.out + ids(30, 22)[1:]
+    e2 = mk(ck, d, snap_every=256)
+    w = rq(e2, prompt, max_tokens=4, seed=5)
+    lw = run(e2, [w])[w]
+    c, lc = plain(ck, prompt, mt=4, seed=5)
+    assert w.stats['src'] == 'disk' and w.cached == len(p1) + len(a.out) - 1 >= 0.9 * len(prompt), w.cached
+    assert w.out == c.out and same(lw, lc)
+    e2.close()
+
+
 def test_parks_released_under_pressure(ck, tmp_path):
     """A small pool full of parks admits a request that needs nearly every page: parks are pushed out (the kept chat
     to SSD), the request runs, and the kept chat later restores from SSD == cold."""
