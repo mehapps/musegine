@@ -1,11 +1,20 @@
 #!/usr/bin/env bash
 # LOCAL DRY-RUN CHECK before window C / the cutover. Starts nothing, needs no GPU: renders the compose config, lints the
 # deploy scripts, checks every host path the service mounts, the image vs this tree's csrc, the gateway config the
-# alias plan relies on (read only), and that the public deploy files hold no host details. Exit 0 = all OK.
+# alias plan relies on (read only), window C's private gateway + engine project (window_c.sh --dry-run: generated in
+# a temp dir, validated, deleted), and that the public deploy files hold no host details. Exit 0 = all OK.
+#   musegine/deploy/check.sh --window-c   only the window C dry run
 cd "$(dirname "$0")/../.." || exit 1
 . musegine/deploy/lib.sh
 fail=0
 ok() { echo "  ok   $*"; }; bad() { echo "  FAIL $*"; fail=1; }
+wc_dry() {
+  echo "window C private project (dry run)"
+  "$D/window_c.sh" --dry-run && ok "window_c.sh --dry-run: no qwengine alias, no cloudflare, no DB, 127.0.0.1 ports only" \
+    || bad "window_c.sh --dry-run"
+  "$D/window_c.sh" --list >/dev/null && ok "window_c.sh --list" || bad "window_c.sh --list"
+}
+if [ "${1:-}" = --window-c ]; then wc_dry; [ "$fail" = 0 ] && echo "CHECK PASSED" || echo "CHECK FAILED"; exit "$fail"; fi
 
 echo "compose config"
 if out=$("${COMPOSE[@]}" config --format json 2>&1); then
@@ -52,10 +61,10 @@ fi
 [ "$(grep -c 'api_base: http://qwengine:30000/v1' litellm.yaml)" -ge 1 ] \
   && ok "gateway config: api_base http://qwengine:30000/v1 (musegine answers under that alias)" \
   || bad "gateway config has no 'api_base: http://qwengine:30000/v1' line: the alias plan doesn't apply"
-[ -f .env ] && grep -q '^LITELLM_MASTER_KEY=' .env && ok ".env has the gateway key (window_c.py reads it)" || bad ".env lacks LITELLM_MASTER_KEY"
 command -v ffmpeg >/dev/null && ok "ffmpeg (window C video)" || bad "ffmpeg missing"
 running "$QW" && ok "$QW running (window C / cutover start from it)" || echo "  info $QW not running"
 running "$MG" && echo "  info $MG running (after the cutover: try.sh / canary.sh)" || ok "$MG not running"
+wc_dry
 echo "disk free: $(df -h --output=avail . | tail -1 | tr -d ' ') (musecache writes only above MG_CACHE_MIN_FREE_GB=30G)"
 [ "$fail" = 0 ] && echo "CHECK PASSED" || echo "CHECK FAILED"
 exit "$fail"

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Window C (ARCHITECTURE §13 row C): the release gate against the built image, serving on :30000 behind the gateway.
-Run through deploy/window_c.sh (canary.sh brings musegine up and puts qwengine back). Stops at the first failure
+"""Window C (ARCHITECTURE §13 row C): the release gate against the built image, behind a private gateway.
+Run through deploy/window_c.sh (prod qwengine stopped; musegine + a private LiteLLM on their own network, never the
+prod gateway; qwengine back after). Stops at the first failure
 (exit 1); WARN lines are reported, not fatal. Host-side, CPU only: HTTP, the tokenizer (fillers), PIL, ffmpeg.
 
   image    a 4096 x 4096 image (downsized to the processor's cap) with a code to read, then a json_schema request,
@@ -21,9 +22,9 @@ Run through deploy/window_c.sh (canary.sh brings musegine up and puts qwengine b
 Estimates: image 1, gateway 3, video 1, vip 2, queue 2, restore 6, needle 17: ~32 min.
 
   python deploy/window_c.py [--steps a,b] [--list]
-Env: MG_URL (http://127.0.0.1:30000), GATEWAY (http://127.0.0.1:4000; key LITELLM_MASTER_KEY from the environment or
-the compose project's .env, never printed), GATEWAY_MODEL (default: the first non-embedding model the gateway
-lists), MG_CONTAINER (llm-musegine-1), MG_PRIORITY (as the container got it; default 0), MG_MODEL (tokenizer dir)."""
+Env (window_c.sh sets them): MG_URL (http://127.0.0.1:30401), GATEWAY (the private one, http://127.0.0.1:4401; key
+LITELLM_MASTER_KEY from the environment, window_c.sh's throwaway, never printed), GATEWAY_MODEL (default: the first
+non-embedding model the gateway lists), MG_CONTAINER (musegine-wc-musegine-1), MG_PRIORITY (as the container got it; default 0), MG_MODEL (tokenizer dir)."""
 import argparse
 import base64
 import io
@@ -43,9 +44,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 PROJECT = os.path.dirname(ROOT)
 sys.path.insert(0, ROOT)
-URL = os.environ.get('MG_URL', 'http://127.0.0.1:30000')
-GW = os.environ.get('GATEWAY', 'http://127.0.0.1:4000')
-CONTAINER = os.environ.get('MG_CONTAINER', 'llm-musegine-1')
+URL = os.environ.get('MG_URL', 'http://127.0.0.1:30401')
+GW = os.environ.get('GATEWAY', 'http://127.0.0.1:4401')  # never prod's :4000
+CONTAINER = os.environ.get('MG_CONTAINER', 'musegine-wc-musegine-1')
 MODEL_DIR = os.environ.get('MG_MODEL', os.path.join(PROJECT, 'models', 'Muse-Glimmer-1.5-30B-NVFP4'))
 LOW = dict(temperature=0, reasoning_effort='low')  # (effort low: the model has no "off"; reasoning comes first)
 STEPS, WARN = {}, []
@@ -88,11 +89,7 @@ def log(*a):
 def key():
     if os.environ.get('LITELLM_MASTER_KEY'):
         return os.environ['LITELLM_MASTER_KEY']
-    with open(os.path.join(PROJECT, '.env')) as f:
-        for line in f:
-            if line.startswith('LITELLM_MASTER_KEY='):
-                return line.split('=', 1)[1].strip().strip('"\'')
-    raise Fail('LITELLM_MASTER_KEY not in the environment or the project .env')
+    raise Fail('LITELLM_MASTER_KEY not set: run through deploy/window_c.sh (the private gateway\'s key)')
 
 
 def req(path, body=None, gw=False, anthropic=False):

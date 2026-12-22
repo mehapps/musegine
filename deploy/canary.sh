@@ -1,23 +1,19 @@
 #!/usr/bin/env bash
-# LOCAL: run the dev tree (./musegine, or SRC=<dir>) as the live server for CMD's duration, then put prod back.
-# Two modes, picked from what is running:
-#   before the cutover (qwengine is prod): a GPU window. Takes the GPU lock, arms a failsafe timer (musegine stopped,
-#     qwengine started, at CANARY_MIN + 10 min even if this shell dies), stops qwengine, starts musegine on a snapshot
-#     (musegine-canary), runs CMD, then stops musegine and starts qwengine again. Prod is musegine for CMD's duration:
-#     the gateway reaches it under the alias `qwengine` (real traffic flows to it). Only with the user's OK per window.
-#   after the cutover (musegine is prod): recreates the container on musegine-canary (~1-2 min blip), runs CMD,
-#     recreates it on musegine-live (another blip). --keep-on-pass leaves the canary serving (then ship with try.sh).
+# LOCAL, after the cutover only: run the dev tree (./musegine, or SRC=<dir>) as the live server for CMD's duration, then
+# put prod back: recreates the musegine container on musegine-canary (~1-2 min blip), runs CMD, recreates it on
+# musegine-live (another blip). --keep-on-pass leaves the canary serving (then ship with try.sh).
+# Before the cutover it refuses: it would put musegine behind the prod gateway (real traffic). Window C runs through
+# window_c.sh (private gateway) instead.
 # Usage: musegine/deploy/canary.sh [--keep-on-pass] CMD [ARGS...]   (CMD runs from the project dir)
-#        musegine/deploy/canary.sh --restore    the failsafe: musegine stopped, qwengine started
 # Refuses while prod has running / queued requests (FORCE=1 overrides). CMD is cut off after CANARY_MIN (default 15)
 # minutes. MG_* overrides in the environment apply to the canary only.
 set -u
 cd "$(dirname "$0")/../.." || exit 1
 . musegine/deploy/lib.sh
-if [ "${1:-}" = --restore ]; then
-  mkdir -p logs; exec >> logs/musegine-canary-failsafe.log 2>&1
-  say "failsafe: back to qwengine"; qwengine_back; exit
+if running "$QW"; then
+  echo "$QW is prod (before the cutover): canary.sh would serve real traffic from musegine; use window_c.sh" >&2; exit 2
 fi
+
 keep=0; [ "${1:-}" = --keep-on-pass ] && { keep=1; shift; }
 [ $# -gt 0 ] || { echo "need a command" >&2; exit 2; }
 ts=$(date +%Y%m%d-%H%M%S); MIN=${CANARY_MIN:-15}; SRC=${SRC:-musegine}
@@ -28,33 +24,6 @@ mkdir -p logs
 sync "$SRC" musegine-canary
 echo "$(stamp "$SRC") $ts canary" > musegine-canary/LIVE_FROM
 clean() { for v in $(env | grep -oE '^MG_[A-Z0-9_]+'); do unset "$v"; done; }  # canary overrides stay with the canary
-
-if running "$QW"; then  # ---------------------------------------------------------- before the cutover: a GPU window
-  [ $keep = 0 ] || { echo "--keep-on-pass before the cutover is a cutover: use cutover.sh" >&2; exit 2; }
-  exec 9>/tmp/gpu.lock
-  flock -n 9 || { echo "GPU lock held (another window or render)" >&2; exit 1; }
-  qwpids=" $(docker top "$QW" -eo pid 2>/dev/null | tail -n +2 | tr '\n' ' ') "
-  others=$(gpu_apps | while IFS=', ' read -r pid name; do case "$qwpids" in *" $pid "*) ;; *) echo "$pid $name";; esac; done)
-  [ -z "$others" ] || { echo "GPU busy with: $others" >&2; exit 1; }
-  unit=musegine-canary-failsafe-$ts
-  systemd-run --user --quiet --unit="$unit" --on-active="$((MIN + 10))m" "$PWD/$D/canary.sh" --restore \
-    || { echo "failsafe timer not created; nothing changed" >&2; exit 1; }
-  restore() {
-    trap - EXIT INT TERM
-    docker logs "$MG" > "logs/musegine-canary-$ts.log" 2>&1; say "canary server log: logs/musegine-canary-$ts.log"
-    qwengine_back && systemctl --user stop "$unit.timer" 2>/dev/null
-  }
-  trap restore EXIT INT TERM
-  docker logs --tail 3000 "$QW" > "logs/qwengine-pre-canary-$ts.log" 2>&1
-  say "stopping qwengine; musegine canary up ($(cat musegine-canary/LIVE_FROM))"
-  docker stop "$QW" >/dev/null
-  gpu_free_wait || { say "GPU not free after stopping qwengine: $(gpu_apps)"; exit 1; }
-  up_musegine ./musegine-canary --force-recreate || { say "canary failed to come up"; docker logs --tail 50 "$MG"; exit 1; }
-  say "canary serving; running: $*"
-  timeout --kill-after=30 "${MIN}m" "$@"; rc=$?
-  say "test rc=$rc"
-  exit $rc                      # (restore runs on exit)
-fi
 
 # ------------------------------------------------------------------------------------ after the cutover: recreate
 running "$MG" || { echo "neither $QW nor $MG is running: nothing to canary against" >&2; exit 1; }

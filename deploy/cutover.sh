@@ -92,6 +92,7 @@ gpu_free_wait || die "GPU not free after stopping qwengine: $(gpu_apps)"
 
 say "starting musegine"
 for v in $(env | grep -oE '^MG_[A-Z0-9_]+'); do unset "$v"; done   # prod config = the compose defaults
+mkdir -p musecache  # (host user owns it; see window_c.sh)
 "${COMPOSE[@]}" up -d --no-deps --force-recreate musegine || die "compose up musegine failed"
 wait_healthy "$MG" 20 || die "musegine not healthy: $(health "$MG")"
 say "musegine healthy; nvidia-smi used: $(nvidia-smi --query-gpu=memory.used --format=csv,noheader)"
