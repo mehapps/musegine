@@ -31,12 +31,43 @@ struct GemmArgs {
   int pre;             // decode: k-steps past the register prefetch to pull into L2 before the PDL wait
   int tmaj;            // prefill: grid.x = token tiles, grid.y = row blocks (prefill perf; 0: the old order)
   float w8;            // w4a16_prefill8: 2^-wsh, the weight's e4m3 range shift (prefill perf r3)
+  // decode r6 (MG_XPF): k-steps [0, xn) of every row tile of the NEXT GEMM's weights to pull into L2 (zero: none).
+  // xtail 0: before this kernel's PDL wait (DRAM idles under the kernel before it); 1: after its mainloop.
+  const uint8_t* xw;
+  const uint8_t* xws;
+  int xtiles, xks, xn, xa4, xtail, xhint;
 };
 
 // perf round 1: before its PDL wait a decode GEMM asks L2 for the next `pre` k-steps of each of its row tiles (one
 // contiguous run per tile: codes 512 B, scales 64 B per step), so the DRAM idles of the latency-bound kernel before
 // it (glue, attention) fill with this GEMM's weights. A prefetch has no architectural effect: same bits.
 __device__ __forceinline__ void prefetch_l2(const void* a) { asm volatile("prefetch.global.L2 [%0];" ::"l"(a)); }
+__device__ __forceinline__ void prefetch_l2_last(const void* a) {
+  asm volatile("prefetch.global.L2::evict_last [%0];" ::"l"(a));
+}
+
+// decode r6: the next GEMM's first p.xn k-steps of every row tile (index.h xpf_lines), row tiles dealt to warps
+// wid, wid + nw, ...; consecutive lanes take consecutive lines. A prefetch has no architectural effect: same bits.
+__device__ __forceinline__ void xpf_issue(const GemmArgs& p, int wid, int nw) {
+  if (p.xn <= 0) return;
+  const int lane = threadIdx.x & 31;
+  for (int64_t rt = wid; rt < p.xtiles; rt += nw)
+#pragma unroll 1
+    for (int sc = 0; sc < 2; ++sc) {
+      int64_t f, c;
+      xpf_lines(rt, p.xks, 0, p.xn, p.xa4, sc, &f, &c);
+      const uint8_t* b = (sc ? p.xws : p.xw) + f * 128;
+      for (int64_t l = lane; l < c; l += 32) {
+        if (p.xhint) prefetch_l2_last(b + l * 128);
+        else prefetch_l2(b + l * 128);
+      }
+    }
+}
+// every warp of the grid (blockDim.x a multiple of 32)
+__device__ __forceinline__ void xpf_grid(const GemmArgs& p, bool tail) {
+  if (p.xn > 0 && (p.xtail != 0) == tail)
+    xpf_issue(p, int(blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)), int(gridDim.x * (blockDim.x >> 5)));
+}
 
 template <bool W4A4>
 __device__ __forceinline__ void prefetch_tiles(const GemmArgs& p, int64_t rt, int s0, int lane) {
@@ -159,6 +190,7 @@ __global__ void __launch_bounds__(WARPS * 32, 1) w4a4_decode(GemmArgs p) {
   if (p.pre > 0)
 #pragma unroll
     for (int r = 0; r < RT; ++r) prefetch_tiles<true>(p, rt0 + r, PF, lane);
+  xpf_grid(p, false);
   pdl_wait();
   // 32-bit row offsets (T * K / 2 < 2^31) keep the per-n-tile state at one register each; padding columns read a
   // valid row and are never stored
@@ -198,6 +230,7 @@ __global__ void __launch_bounds__(WARPS * 32, 1) w4a4_decode(GemmArgs p) {
       }
     }
   }
+  xpf_grid(p, true);
   pdl_launch();
   epilogue<EPI, true, RT, NT>(p, acc, rt0, 0, red, warp, WARPS, blockIdx.x);
 }
@@ -313,6 +346,7 @@ __device__ __forceinline__ void w4a16_decode_main(const GemmArgs& p, int64_t rt0
   if (p.pre > 0)
 #pragma unroll
     for (int r = 0; r < RT; ++r) prefetch_tiles<false>(p, rt0 + r, PF, lane);
+  xpf_grid(p, false);
   pdl_wait();
   const uint8_t* xbase = reinterpret_cast<const uint8_t*>(p.a) + 32 * t;
   uint32_t xoff[NT];
@@ -362,6 +396,7 @@ __global__ void __launch_bounds__(WARPS * 32, 1) w4a16_decode(GemmArgs p) {
   const int64_t rt0 = (int64_t(blockIdx.x) * WARPS + warp) * RT;
   float acc[RT][NT][4];
   w4a16_decode_main<RT, NT, PF>(p, rt0, acc);
+  xpf_grid(p, true);
   pdl_launch();
   epilogue<EPI, false, RT, NT>(p, acc, rt0, 0, nullptr, warp, WARPS, blockIdx.x);
 }
@@ -394,6 +429,7 @@ __global__ void __launch_bounds__((WS_P + 1) * 32) w4a16_decode_ws(GemmArgs p) {
   const int KS = p.K / 64, NU = KS / WS_P;
   const int64_t rt = blockIdx.x;
   auto frag = [&](int st, int w) { return reinterpret_cast<uint4*>(wsm + (st * WS_P + w) * SB) + lane; };
+  xpf_grid(p, false);
   if (warp < WS_P) {  // ------------------------------------------------------------------------------ producers
     const int w = warp;
     const uint4* wp = reinterpret_cast<const uint4*>(p.w) + (rt * KS + w) * 32 + lane;
@@ -464,6 +500,7 @@ __global__ void __launch_bounds__((WS_P + 1) * 32) w4a16_decode_ws(GemmArgs p) {
         }
       }
     }
+    if (p.xn > 0 && p.xtail) xpf_issue(p, int(blockIdx.x) * WS_P + warp, int(gridDim.x) * WS_P);
     pdl_launch();
     return;
   }

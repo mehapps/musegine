@@ -66,6 +66,10 @@ struct AttnArgs {
   int kv8_row[4], kv8_keys[4];
   int kv8_s0[4];  // cold prefill r11 (MG_ATTN_SLIDE8): sequence j's scratch rows are keys [kv8_s0[j], + P); global 0
   int fcomb;      // decode r5 (coop / coop2): the combine runs inside the attention kernel (coop_finish), no launch
+  // r12 (MG_ATTN_KSPLIT, attn_prefill8pp_kernel GP + attn_gfold8_kernel): the current piece's group states
+  // [T][nkv][gp_n][GP_STATE] fp32 (slot = group - kv8_k0 / GK), gp_s key splits a CTA row block (blockIdx.z)
+  float* gpart;
+  int gp_n, gp_s;
 };
 
 constexpr int ATT_WARPS = 4, ATT_KC = 64;  // warps per CTA, keys per sub-chunk
@@ -589,7 +593,10 @@ __global__ void __launch_bounds__(ATT_WARPS * 32, 1) attn_kernel(AttnArgs p) {
   float* my_glob = st_o<D>(glob, warp);
   auto rtok = [](int r) { return attn_row_tok(r, HPG); };
   auto rhead = [&](int r) { return attn_row_head(r, HPG, h); };
-  for (int r0 = 0; r0 < nrows; r0 += ATT_WARPS * TPW) {
+  // drafter r2 (block == 2): rows before the sequence's first row (the round's key-range anchor row) only give the
+  // CTA its first key (cta_keys), they are not attended: the 16 block rows take one pass instead of two
+  const int rbeg = (QM == QM_GQA && p.block == 2) ? max(c.z - c.x, 0) : 0;
+  for (int r0 = rbeg; r0 < nrows; r0 += ATT_WARPS * TPW) {
     const int wt0 = r0 + warp * TPW;  // this warp's first token; a warp without rows still helps load K / V
     const bool has = wt0 < nrows;
     uint32_t qa[D / 16][4];
@@ -749,6 +756,7 @@ __global__ void __launch_bounds__(D) attn_combine_kernel(AttnArgs p, const int32
     os[u] = p.part_o[j * D + d];
   }
   const int4 c = p.cta[row_cta[tok]];
+  if (p.block == 2 && tok < c.z) return;  // (drafter r2: an anchor row, not attended)
   const KeyRange kr = cta_keys<D, QM_GQA, KS_PAGES>(p, c);
   // groups past J were never computed (the engine sizes J for its longest context); never read past the slots
   const int n = min(int(group_of(kr.last, p.G) - group_of(kr.first, p.G)) + 1, p.J);
@@ -1768,7 +1776,13 @@ __device__ __forceinline__ void qk8h(uint32_t (&sc)[8][2], const uint32_t (&qa)[
 // *need = some alpha != 1 in the warp) for the next turn to apply right before P V of this sub-chunk; when sh is
 // given (FULL only) each row half's max is taken on the raw f16 pairs (HMNMX2 tree, then one fmaxf with -inf):
 // f32(max_f16) == max of the f32 conversions (exact, monotonic), and NaN is skipped as fmaxf skips it.
-template <bool FULL, bool FRESH = false, bool PVH = false, bool DR = false>
+// POLY / CR (cold prefill r12, FP8X 16 / 17, kref poly / cr): POLY (FULL only) takes the exps of the odd n-tiles
+// (keys 8..15 of every 16) on the FMA pipe (ex2p) and the rest on MUFU, so the 32 exps run on two pipes. CR
+// (FlashAttention-4's conditional rescale) moves m only when the max grows by more than CR_TAU: o, l and P stay
+// relative to the old m (exact up to the final o / l), P <= 2^(8 + CR_TAU) = 430 < 448 keeps e4m3 finite, and the
+// o rescale (and its wait on this warp's P V) runs only on the sub-chunks that move a max.
+constexpr float CR_TAU = 0.75f;
+template <bool FULL, bool FRESH = false, bool PVH = false, bool DR = false, bool POLY = false, bool CR = false>
 __device__ __forceinline__ void softmax8f(WarpState<128>& s, float (&sc)[8][4], uint32_t (&pa)[2][4],
                                           const bool (&vis)[8][2][2], const float (&c2v)[2], float* fml = nullptr,
                                           const uint32_t (*part)[2] = nullptr, float* back = nullptr,
@@ -1776,6 +1790,7 @@ __device__ __forceinline__ void softmax8f(WarpState<128>& s, float (&sc)[8][4], 
                                           const uint32_t (*sh)[2] = nullptr) {
   static_assert(!(PVH && FRESH), "PVH: no DEFER");
   static_assert(!(PVH && DR), "DR: f32 P V only");
+  static_assert(!((POLY || CR) && (FRESH || PVH || DR)), "POLY / CR: = 10's softmax");
   constexpr int D = 128;
   float fm0[2] = {-INFINITY, -INFINITY}, fl0[2] = {0.f, 0.f};
   float* sm = FRESH ? fm0 : s.m;
@@ -1809,7 +1824,8 @@ __device__ __forceinline__ void softmax8f(WarpState<128>& s, float (&sc)[8][4], 
   for (int h = 0; h < 2; ++h) {
     cmax[h] = fmaxf(cmax[h], __shfl_xor_sync(0xffffffffu, cmax[h], 1));
     cmax[h] = fmaxf(cmax[h], __shfl_xor_sync(0xffffffffu, cmax[h], 2));
-    const float mnew = fmaxf(sm[h], cmax[h] * c2v[h]);  // (c2 > 0: max(raw) c2 == max(raw c2))
+    float mnew = fmaxf(sm[h], cmax[h] * c2v[h]);  // (c2 > 0: max(raw) c2 == max(raw c2))
+    if constexpr (CR) mnew = mnew > sm[h] + CR_TAU ? mnew : sm[h];  // (m = -inf: any live max moves it)
     const bool live = mnew != -INFINITY;
     alpha[h] = sm[h] == mnew ? 1.f : ex2a(sm[h] - mnew);  // (max held or no row yet: exactly 1, so a sub-chunk
                                                             // a row can't see is a no-op; m_old = -inf: 2^-inf = 0)
@@ -1820,7 +1836,10 @@ __device__ __forceinline__ void softmax8f(WarpState<128>& s, float (&sc)[8][4], 
 #pragma unroll
   for (int nt = 0; nt < 8; ++nt)
 #pragma unroll
-    for (int i = 0; i < 4; ++i) ps[nt][i] = ex2a(fmaf(sc[nt][i], c2v[i >> 1], nb[i >> 1]));
+    for (int i = 0; i < 4; ++i) {
+      const float x = fmaf(sc[nt][i], c2v[i >> 1], nb[i >> 1]);
+      ps[nt][i] = POLY && FULL && (nt & 1) ? ex2p(x) : ex2a(x);  // (FULL: every x finite)
+    }
   float psum[2];
   auto sum_p = [&] {
 #pragma unroll
@@ -2401,6 +2420,15 @@ __global__ void __launch_bounds__(PF_WARPS * 32, 1) attn_prefill8x_kernel(AttnAr
 // the next turn (after the next QK^T, which touches no state), so outputs equal v1 / v2 bit for bit.
 // (sm_120 has TMA and setmaxnreg but no wgmma; a TMA producer warp would save ~32 cp.async issues per warp per
 // sub-chunk out of ~750, not worth a warp's registers.)
+// r12: a warp's group state (smem, fp8 swizzled columns) -> its partial slot, raw (attn_gfold8_kernel reads it back
+// as fold_smem_smem<D, true> reads my_grp); the closing __syncwarp orders the reads before the next reset's writes
+__device__ __forceinline__ void gp_store(const AttnArgs& p, int64_t row, int h, int slot, const float* st) {
+  float4* dst = reinterpret_cast<float4*>(p.gpart + ((row * p.nkv + h) * p.gp_n + slot) * GP_STATE);
+  const float4* src = reinterpret_cast<const float4*>(st);
+  for (int x = threadIdx.x & 31; x < GP_STATE / 4; x += 32) dst[x] = src[x];
+  __syncwarp();
+}
+
 __device__ __forceinline__ void nbar_sync(int id) { asm volatile("bar.sync %0, 256;" ::"r"(id) : "memory"); }
 __device__ __forceinline__ void nbar_arrive(int id) { asm volatile("bar.arrive %0, 256;" ::"r"(id) : "memory"); }
 
@@ -2438,12 +2466,23 @@ __device__ __forceinline__ void nbar_arrive(int id) { asm volatile("bar.arrive %
 // state in the warp's smem state (my_grp), each split folded straight into it (the fold into a reset group state is
 // the identity; as attn_prefill_kernel PF, no row_ws traffic every 512 keys). Numerics kref.attn_prefill_fp8(fast,
 // window, G = 1).
+// r12: bit 13 GP (MG_ATTN_KSPLIT; with 3 / 10: VAR 8192 / 8280): the piece's key groups of a CTA row block are dealt
+// to p.gp_s CTAs (blockIdx.z, index.h gp_lo); each leaves every group state it closes in p.gpart (the bytes the
+// group fold would read from my_grp) instead of folding it into row_ws, and attn_gfold8_kernel then folds them into
+// row_ws ascending (fold_smem_smem, the same call on the same values) and writes the output on the last piece. A
+// group's state never depends on the row state (my_grp restarts at every group), so outputs == unsplit bit for bit.
+// cold prefill r12 (new numerics, kref attn_prefill_fp8 fast + poly / cr): bit 14 POLY (softmax8f POLY: half the exps
+// of a fully visible sub-chunk as an FMA-pipe polynomial), bit 15 CR (softmax8f CR: conditional o rescale).
+// MG_ATTN_FP8X 16 = 10 + POLY + CR (VAR 49240; GP 57432; --attn-prof 49244), 17 = 10 + POLY (16472).
 template <int VAR>
 __global__ void __launch_bounds__(PF_WARPS * 32, 1) attn_prefill8pp_kernel(AttnArgs p) {
   constexpr bool ILV = VAR & 1, SKIP = (VAR & 2) != 0, PROF = (VAR & 4) != 0, BULK = (VAR & 8) != 0;
   constexpr bool F16 = (VAR & 16) != 0, I8 = (VAR & 32) != 0, FAST = F16 || I8;
   constexpr bool VT = (VAR & 64) != 0, LEAN = (VAR & 128) != 0, DEFER = (VAR & 256) != 0, PVH = (VAR & 512) != 0;
-  constexpr bool DR = (VAR & 1024) != 0, DRF = (VAR & 2048) != 0, SL = (VAR & 4096) != 0;
+  constexpr bool DR = (VAR & 1024) != 0, DRF = (VAR & 2048) != 0, SL = (VAR & 4096) != 0, GP = (VAR & 8192) != 0;
+  constexpr bool POLY = (VAR & 16384) != 0, CR = (VAR & 32768) != 0;
+  static_assert(!(POLY || CR) || (F16 && VT && !DEFER && !PVH && !DR && !SL), "POLY / CR (FP8X 16 / 17) = 10 + ..");
+  static_assert(!GP || (!SL && !DEFER && !DR && !PVH && !PROF), "GP (r12): 3 / 10's group fold only");
   static_assert(!SL || (F16 && VT && !DEFER && !PVH && !DR), "SL (MG_ATTN_SLIDE8) = 10 on a sliding layer");
   static_assert(!DR || (F16 && VT && !DEFER && !PVH), "DR (FP8X 14 / 15) = 10 + deferred rescale");
   static_assert(!DRF || DR, "DRF: with DR");
@@ -2485,6 +2524,12 @@ __global__ void __launch_bounds__(PF_WARPS * 32, 1) attn_prefill8pp_kernel(AttnA
   jg0 = max(jg0, k0 / GK);
   jg1 = min(jg1, (k0 + p.kv8_P) / GK - 1);
   if (jg0 > jg1) return;
+  if constexpr (GP) {  // r12: this split's share of the piece's groups
+    const int a = jg0, ng = jg1 - jg0 + 1, z = int(blockIdx.z);
+    jg0 = a + gp_lo(z, ng, p.gp_s);
+    jg1 = a + gp_lo(z + 1, ng, p.gp_s) - 1;
+    if (jg0 > jg1) return;
+  }
   const int stride = p.nkv * 128;
   const uint8_t* kb = BULK ? p.kv8 + (int64_t(j) * p.nkv + h) * p.kv8_P * 128  // (BULK: row kp - k0 at x 128)
                            : p.kv8 + (int64_t(j) * p.kv8_P * p.nkv + h) * 128;
@@ -2519,7 +2564,7 @@ __global__ void __launch_bounds__(PF_WARPS * 32, 1) attn_prefill8pp_kernel(AttnA
     if constexpr (I8) load_qi8(p, c, tk, h, cb, qa, c2v);
     else load_q8(p, c, tk, h, qa);
     float* my_glob = SL ? my_grp : p.row_ws + ((int64_t(c.x) + tk) * p.nkv + h) * (16 * (D + 2));
-    if (!SL && has && init) reset_smem_state<D>(my_glob);  // (SL: my_grp is reset at kp0 == cs below)
+    if (!SL && !GP && has && init) reset_smem_state<D>(my_glob);  // (SL: my_grp is reset at kp0 == cs below)
     WarpState<D> st;
     const int cs = max(jg0 * GK, first & ~(ATT_KC - 1));
     const int ce = min(last, (jg1 + 1) * GK - 1);
@@ -2628,7 +2673,11 @@ __global__ void __launch_bounds__(PF_WARPS * 32, 1) attn_prefill8pp_kernel(AttnA
             add_part(st, *reinterpret_cast<const uint32_t(*)[16][2]>(&part), back);
         }
         if ((kp0 % SPLIT) == 0 || !more) fold_into_smem<D, true, FAST>(my_grp, st);
-        if (!SL && (gk0 || !more)) fold_smem_smem<D, true, FAST>(my_glob, my_grp);
+        if constexpr (GP) {  // r12: the closed group's state (sub-chunk i - 1's group) to its slot
+          if (gk0 || !more) gp_store(p, int64_t(c.x) + tk, h, (kp0 - ATT_KC) / GK - k0 / GK, my_grp);
+        } else if (!SL && (gk0 || !more)) {
+          fold_smem_smem<D, true, FAST>(my_glob, my_grp);
+        }
       }
       pr.lap(3);
       if constexpr (DRF) {
@@ -2656,7 +2705,7 @@ __global__ void __launch_bounds__(PF_WARPS * 32, 1) attn_prefill8pp_kernel(AttnA
               } else if (defer) {
                 softmax8f<true, DEFER>(st, sc, pa, vis, c2v, fml);
               } else {
-                softmax8f<true, false, PVH>(st, sc, pa, vis, c2v, nullptr, part, back, addp);
+                softmax8f<true, false, PVH, false, POLY, CR>(st, sc, pa, vis, c2v, nullptr, part, back, addp);
               }
             } else {
               if (defer) softmax8<true, SKIP, LEAN, DEFER>(st, sc, pa, vis, scale, fml);
@@ -2680,7 +2729,7 @@ __global__ void __launch_bounds__(PF_WARPS * 32, 1) attn_prefill8pp_kernel(AttnA
               } else if (defer) {
                 softmax8f<false, DEFER>(st, sc, pa, vis, c2v, fml);
               } else {
-                softmax8f<false, false, PVH>(st, sc, pa, vis, c2v, nullptr, part, back, addp);
+                softmax8f<false, false, PVH, false, POLY, CR>(st, sc, pa, vis, c2v, nullptr, part, back, addp);
               }
             } else {
               if (defer) softmax8<false, SKIP, false, DEFER>(st, sc, pa, vis, scale, fml);
@@ -2700,10 +2749,39 @@ __global__ void __launch_bounds__(PF_WARPS * 32, 1) attn_prefill8pp_kernel(AttnA
       }
       pr.lap(4);
     }
-    if (has && fin) write_out8<!FAST, SL>(p, c, tk, h, my_glob);  // (SL: my_glob = my_grp, swizzled columns)
+    if (!GP && has && fin) write_out8<!FAST, SL>(p, c, tk, h, my_glob);  // (SL: my_glob = my_grp, swizzled columns)
   }
   pr.lap(5);
   pr.flush(0, nsub);
+  pdl_launch();
+}
+
+// r12 (MG_ATTN_KSPLIT): grid (ncta, nkv), one warp per token of the CTA row block, after attn_prefill8pp_kernel GP
+// on the same piece. Per row: the unsplit kernel's row-state work in its order: reset on the row's first piece
+// (init), fold_smem_smem<D, true, FAST> of each group state of this piece ascending (the same values as from my_grp),
+// write_out8<!FAST> on its last piece (fin). FAST: variant 10 (log2 units), else 3.
+template <bool FAST>
+__global__ void __launch_bounds__(PF_WARPS * 32) attn_gfold8_kernel(AttnArgs p) {
+  constexpr int D = 128;
+  const int warp = threadIdx.x >> 5, h = blockIdx.y;
+  pdl_wait();
+  const int4 c = p.cta[blockIdx.x];
+  const KeyRange kr = cta_keys<D, QM_GQA, KS_PAGES>(p, c);
+  const int GK = p.G * SPLIT, k0 = p.kv8_k0;
+  int jg0 = int(group_of(kr.first, p.G)), jg1 = int(group_of(kr.last, p.G));
+  const bool init = jg0 * GK >= k0, fin = (jg1 + 1) * GK <= k0 + p.kv8_P;
+  jg0 = max(jg0, k0 / GK);
+  jg1 = min(jg1, (k0 + p.kv8_P) / GK - 1);
+  if (jg0 <= jg1) {
+    for (int tk = warp; tk < c.y - c.x; tk += PF_WARPS) {
+      const int64_t row = int64_t(c.x) + tk;
+      float* my_glob = p.row_ws + (row * p.nkv + h) * GP_STATE;
+      float* part = p.gpart + (row * p.nkv + h) * p.gp_n * GP_STATE;
+      if (init) reset_smem_state<D>(my_glob);
+      for (int g = jg0; g <= jg1; ++g) fold_smem_smem<D, true, FAST>(my_glob, part + (g - k0 / GK) * GP_STATE);
+      if (fin) write_out8<!FAST>(p, c, tk, h, my_glob);
+    }
+  }
   pdl_launch();
 }
 
@@ -2955,7 +3033,8 @@ struct Coop3Smem {
   static constexpr int KB = COOP2_ST * COOP_RAWB;      // bf16 K, then V, of the current sub-chunk
   static constexpr int RED = KB + ATT_KC * 256;        // per-warp row max
   static constexpr int BASE = RED + ATT_WARPS * 16 * 4;  // unit prefix sums per row [C3_MAXR + 1], + last flag
-  static constexpr int BYTES = BASE + (C3_MAXR + 2) * 4;
+  static constexpr int SC = BASE + (C3_MAXR + 2) * 4;  // r13 (B2): the sub-chunk's scaled, masked scores [16][64]
+  static constexpr int BYTES = SC + 16 * 64 * 4;
 };
 static_assert(Coop3Smem::BYTES == attn_coop3_smem(), "smem.h attn_coop3_smem");
 static_assert(16 * 64 * 4 <= 2 * ATT_KC * 32, "coop3: fp32 p [16][64] fits its stage's K codes");
@@ -3101,7 +3180,16 @@ __device__ __forceinline__ void c3_fold(float (&go)[4][4], float (&gm)[2], float
 
 // PROF (MG_ATTN_PROF): phases 0 wait for the stage + barrier, 1 issue (+ cursor), 2 K dequant + barrier, 3 QK^T +
 // row max + barrier, 4 V dequant + p + barrier, 5 psum + P V, 6 unit end (fold / handoff); g_attn_prof row 2
-template <bool TREE, bool PROF>
+// r13 (B2, MG_ATTN_COOP3_B2=1 default; 0 = the r6 body above): 2 CTA barriers a sub-chunk instead of 4. Warp w
+// dequantizes exactly the keys 16 w .. 16 w + 15 its QK^T reads (store_pages' dkey = tid / 2), so "K in" is a
+// __syncwarp; V lands in those same rows, which only warp w read as K, so V needs no "every warp done with K"
+// barrier either. The row max no longer goes through red: each warp leaves its 16 keys' scaled, masked scores in
+// SC, and after the one barrier (scores + V of every warp in) every warp takes the max over all 64 (exact, any
+// order) and computes p for all 64 keys itself (the same expf(s - mnew) per element the owner warp wrote to pf), in
+// pf's read order, so psum / the bf16 P fragments / P V get the same values in the same order: partials == r6 ==
+// coop2 bit for bit. Costs 4x the expf (32 a lane a sub-chunk, MUFU) for 2 barriers. PROF phases: 0 wait + barrier,
+// 1 issue, 2 K dequant (+ syncwarp), 3 QK^T + scores, 4 V dequant + barrier, 5 max + p + psum + P V, 6 unit end.
+template <bool TREE, bool PROF, bool B2 = false>
 __global__ void __launch_bounds__(ATT_WARPS * 32, 2) attn_coop3_kernel(AttnArgs p) {
   constexpr int D = 128, HPG = 16, NST = COOP2_ST;
   extern __shared__ __align__(16) uint8_t smem[];
@@ -3154,22 +3242,27 @@ __global__ void __launch_bounds__(ATT_WARPS * 32, 2) attn_coop3_kernel(AttnArgs 
       const int kp0 = I.kp0;
       uint8_t* raw = smem + sti * COOP_RAWB;
       const int64_t slot0 = int64_t(pgI) * PAGE + (kp0 % PAGE);
+      // r12b: a 64-aligned sub-chunk stays in its page, so kv_row(slot0 + key) = kv_row(slot0) + key x (layer-major
+      // 1, token-major Gl): one kv_row per sub-chunk instead of one per copy, the same addresses (tree keys as before)
+      const int64_t row0 = kv_row(slot0, p.Gl, p.glayer, p.lmaj), rstep = p.lmaj ? 1 : p.Gl;
 #pragma unroll
       for (int u = 0; u < 4; ++u) {
         const int i = tid + u * ATT_WARPS * 32, kv = i >> 8, key = (i >> 2) & 63, ch = i & 3;
         const int kp = kp0 + key;
         const bool ok = kp >= I.r.first && kp <= I.r.last;
-        const int64_t sl =
-            TREE && ok && kp >= I.r.tanchor ? page_slot(I.r.trow, tree_key(kp, I.r.qpos, I.r.tm)) : slot0 + key;
-        const int64_t b = kv_row(sl, p.Gl, p.glayer, p.lmaj) * p.nkv + I.h;
+        const int64_t row = TREE && ok && kp >= I.r.tanchor
+                                ? kv_row(page_slot(I.r.trow, tree_key(kp, I.r.qpos, I.r.tm)), p.Gl, p.glayer, p.lmaj)
+                                : row0 + key * rstep;
+        const int64_t b = row * p.nkv + I.h;
         cp_async16_z(raw + kv * 4096 + key * 64 + ch * 16, (kv ? p.pv : p.pk) + (ok ? b * 64 + ch * 16 : 0), ok);
       }
       {
         const int kv = tid >> 6, key = tid & 63, kp = kp0 + key;
         const bool ok = kp >= I.r.first && kp <= I.r.last;
-        const int64_t sl =
-            TREE && ok && kp >= I.r.tanchor ? page_slot(I.r.trow, tree_key(kp, I.r.qpos, I.r.tm)) : slot0 + key;
-        const int64_t b = kv_row(sl, p.Gl, p.glayer, p.lmaj) * p.nkv + I.h;
+        const int64_t row = TREE && ok && kp >= I.r.tanchor
+                                ? kv_row(page_slot(I.r.trow, tree_key(kp, I.r.qpos, I.r.tm)), p.Gl, p.glayer, p.lmaj)
+                                : row0 + key * rstep;
+        const int64_t b = row * p.nkv + I.h;
         cp_async8_z(raw + 8192 + kv * 512 + key * 8, (kv ? p.pvs : p.pks) + (ok ? b * 8 : 0), ok);
       }
       sti = sti + 1 == NST ? 0 : sti + 1;
@@ -3222,7 +3315,8 @@ __global__ void __launch_bounds__(ATT_WARPS * 32, 2) attn_coop3_kernel(AttnArgs 
       store_blocks<4>(&cc[0].x, *reinterpret_cast<const uint32_t*>(raw + 8192 + dkey * 8 + dhf * 4), dok, kb, dkey,
                       dhf * 8);
     }
-    __syncthreads();  // K in
+    if constexpr (B2) __syncwarp();  // (r13: this warp's own key rows)
+    else __syncthreads();            // K in
     pr.lap(2);
     if (fresh) {
       fresh = false;
@@ -3241,90 +3335,172 @@ __global__ void __launch_bounds__(ATT_WARPS * 32, 2) attn_coop3_kernel(AttnArgs 
     }
     const int kl = kp0 + ATT_KC - 1;
     const bool full = kp0 >= first && kl <= last && visible(qpos, kl, p.window) && visible(qpos, kp0, p.window);
-    float cmax[2] = {-INFINITY, -INFINITY};
+    if constexpr (B2) {  // r13: 2 barriers a sub-chunk (see above)
+      float* scb = reinterpret_cast<float*>(smem + Coop3Smem::SC);
 #pragma unroll
-    for (int a = 0; a < 2; ++a)
+      for (int a = 0; a < 2; ++a)
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const int kp = kp0 + 8 * (2 * warp + a) + 2 * t + (i & 1);
-        const bool vis = full || (kp >= first && kp <= last && visible(qpos, kp, p.window));
-        const float v = vis ? __fmul_rn(sc[a][i], p.scale) : -INFINITY;
-        sc[a][i] = v;
-        cmax[i >> 1] = fmaxf(cmax[i >> 1], v);
+        for (int hh = 0; hh < 2; ++hh) {
+          float2 v;
+#pragma unroll
+          for (int e = 0; e < 2; ++e) {
+            const int kp = kp0 + 8 * (2 * warp + a) + 2 * t + e;
+            const bool vis = full || (kp >= first && kp <= last && visible(qpos, kp, p.window));
+            (e ? v.y : v.x) = vis ? __fmul_rn(sc[a][2 * hh + e], p.scale) : -INFINITY;
+          }
+          *reinterpret_cast<float2*>(scb + c3_pidx(g + 8 * hh, 8 * (2 * warp + a) + 2 * t)) = v;
+        }
+      pr.lap(3);
+      __syncwarp();  // (this warp's QK^T ldmatrix reads of its rows are done before V lands in them)
+      {
+        const uint4 cc[2] = {*reinterpret_cast<const uint4*>(raw + 4096 + dkey * 64 + dhf * 32),
+                             *reinterpret_cast<const uint4*>(raw + 4096 + dkey * 64 + dhf * 32 + 16)};
+        store_blocks<4>(&cc[0].x, *reinterpret_cast<const uint32_t*>(raw + 8704 + dkey * 8 + dhf * 4), dok, kb, dkey,
+                        dhf * 8);
       }
+      __syncthreads();  // every warp's scores and V rows are in
+      pr.lap(4);
+      float s8[8][4], cm[2] = {-INFINITY, -INFINITY};
 #pragma unroll
-    for (int hh = 0; hh < 2; ++hh) {
-      cmax[hh] = fmaxf(cmax[hh], __shfl_xor_sync(0xffffffffu, cmax[hh], 1));
-      cmax[hh] = fmaxf(cmax[hh], __shfl_xor_sync(0xffffffffu, cmax[hh], 2));
-    }
-    if (t == 0) {
-      red[warp * 16 + g] = cmax[0];
-      red[warp * 16 + g + 8] = cmax[1];
-    }
-    __syncthreads();  // every warp's max is in; every warp is done reading K
-    pr.lap(3);
-    {
-      const uint4 cc[2] = {*reinterpret_cast<const uint4*>(raw + 4096 + dkey * 64 + dhf * 32),
-                           *reinterpret_cast<const uint4*>(raw + 4096 + dkey * 64 + dhf * 32 + 16)};
-      store_blocks<4>(&cc[0].x, *reinterpret_cast<const uint32_t*>(raw + 8704 + dkey * 8 + dhf * 4), dok, kb, dkey,
-                      dhf * 8);
-    }
-    float mnew[2], alpha[2];
-    bool live[2];
-#pragma unroll
-    for (int hh = 0; hh < 2; ++hh) {
-      const int r = g + 8 * hh;
-      const float cm = fmaxf(fmaxf(fmaxf(red[r], red[16 + r]), red[32 + r]), red[48 + r]);
-      mnew[hh] = fmaxf(sm_[hh], cm);
-      live[hh] = mnew[hh] != -INFINITY;
-      alpha[hh] = sm_[hh] == -INFINITY ? 0.f : expf(sm_[hh] - mnew[hh]);
-    }
-#pragma unroll
-    for (int a = 0; a < 2; ++a)
+      for (int nt = 0; nt < 8; ++nt) {
+        const float2 lo2 = *reinterpret_cast<const float2*>(scb + c3_pidx(g, 8 * nt + 2 * t));
+        const float2 hi2 = *reinterpret_cast<const float2*>(scb + c3_pidx(g + 8, 8 * nt + 2 * t));
+        s8[nt][0] = lo2.x, s8[nt][1] = lo2.y, s8[nt][2] = hi2.x, s8[nt][3] = hi2.y;
+        cm[0] = fmaxf(cm[0], fmaxf(lo2.x, lo2.y));
+        cm[1] = fmaxf(cm[1], fmaxf(hi2.x, hi2.y));
+      }
+      float mnew[2], alpha[2];
+      bool live[2];
 #pragma unroll
       for (int hh = 0; hh < 2; ++hh) {
-        float2 v;
-        v.x = (live[hh] && sc[a][2 * hh] != -INFINITY) ? expf(sc[a][2 * hh] - mnew[hh]) : 0.f;
-        v.y = (live[hh] && sc[a][2 * hh + 1] != -INFINITY) ? expf(sc[a][2 * hh + 1] - mnew[hh]) : 0.f;
-        *reinterpret_cast<float2*>(pf + c3_pidx(g + 8 * hh, 8 * (2 * warp + a) + 2 * t)) = v;
+        cm[hh] = fmaxf(cm[hh], __shfl_xor_sync(0xffffffffu, cm[hh], 1));
+        cm[hh] = fmaxf(cm[hh], __shfl_xor_sync(0xffffffffu, cm[hh], 2));
+        mnew[hh] = fmaxf(sm_[hh], cm[hh]);
+        live[hh] = mnew[hh] != -INFINITY;
+        alpha[hh] = sm_[hh] == -INFINITY ? 0.f : expf(sm_[hh] - mnew[hh]);
       }
-    __syncthreads();  // every key's p and V are in
-    pr.lap(4);
-    float psum[2] = {0.f, 0.f};
-    uint32_t pa[4][4];
+      float psum[2] = {0.f, 0.f};
+      uint32_t pa[4][4];
 #pragma unroll
-    for (int nt = 0; nt < 8; ++nt) {
-      const float2 lo2 = *reinterpret_cast<const float2*>(pf + c3_pidx(g, 8 * nt + 2 * t));
-      const float2 hi2 = *reinterpret_cast<const float2*>(pf + c3_pidx(g + 8, 8 * nt + 2 * t));
-      const float pv[4] = {lo2.x, lo2.y, hi2.x, hi2.y};
+      for (int nt = 0; nt < 8; ++nt) {
+        float pv[4];
 #pragma unroll
-      for (int i = 0; i < 4; ++i) psum[i >> 1] = __fadd_rn(psum[i >> 1], pv[i]);
-      pa[nt >> 1][(nt & 1) * 2 + 0] = pack_bf16x2(pv[0], pv[1]);
-      pa[nt >> 1][(nt & 1) * 2 + 1] = pack_bf16x2(pv[2], pv[3]);
+        for (int i = 0; i < 4; ++i)
+          pv[i] = (live[i >> 1] && s8[nt][i] != -INFINITY) ? expf(s8[nt][i] - mnew[i >> 1]) : 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) psum[i >> 1] = __fadd_rn(psum[i >> 1], pv[i]);
+        pa[nt >> 1][(nt & 1) * 2 + 0] = pack_bf16x2(pv[0], pv[1]);
+        pa[nt >> 1][(nt & 1) * 2 + 1] = pack_bf16x2(pv[2], pv[3]);
+      }
+#pragma unroll
+      for (int hh = 0; hh < 2; ++hh) {
+        psum[hh] = __fadd_rn(psum[hh], __shfl_xor_sync(0xffffffffu, psum[hh], 1));
+        psum[hh] = __fadd_rn(psum[hh], __shfl_xor_sync(0xffffffffu, psum[hh], 2));
+        if (live[hh]) {
+          sl_[hh] = __fadd_rn(__fmul_rn(sl_[hh], alpha[hh]), psum[hh]);
+          sm_[hh] = mnew[hh];
+        }
+      }
+#pragma unroll
+      for (int a = 0; a < 4; ++a)
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+          if (live[i >> 1]) so[a][i] = __fmul_rn(so[a][i], alpha[i >> 1]);
+#pragma unroll
+      for (int kk = 0; kk < 4; ++kk)
+#pragma unroll
+        for (int a = 0; a < 4; a += 2) {
+          uint32_t r[4];
+          ldmatrix_x4_trans(r, kb + swz(16 * kk + (mi & 1) * 8 + mr, 4 * warp + a + (mi >> 1)));
+          mma_bf16(so[a], pa[kk][0], pa[kk][1], pa[kk][2], pa[kk][3], r[0], r[1]);
+          mma_bf16(so[a + 1], pa[kk][0], pa[kk][1], pa[kk][2], pa[kk][3], r[2], r[3]);
+        }
+    } else {
+      float cmax[2] = {-INFINITY, -INFINITY};
+  #pragma unroll
+      for (int a = 0; a < 2; ++a)
+  #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const int kp = kp0 + 8 * (2 * warp + a) + 2 * t + (i & 1);
+          const bool vis = full || (kp >= first && kp <= last && visible(qpos, kp, p.window));
+          const float v = vis ? __fmul_rn(sc[a][i], p.scale) : -INFINITY;
+          sc[a][i] = v;
+          cmax[i >> 1] = fmaxf(cmax[i >> 1], v);
+        }
+  #pragma unroll
+      for (int hh = 0; hh < 2; ++hh) {
+        cmax[hh] = fmaxf(cmax[hh], __shfl_xor_sync(0xffffffffu, cmax[hh], 1));
+        cmax[hh] = fmaxf(cmax[hh], __shfl_xor_sync(0xffffffffu, cmax[hh], 2));
+      }
+      if (t == 0) {
+        red[warp * 16 + g] = cmax[0];
+        red[warp * 16 + g + 8] = cmax[1];
+      }
+      __syncthreads();  // every warp's max is in; every warp is done reading K
+      pr.lap(3);
+      {
+        const uint4 cc[2] = {*reinterpret_cast<const uint4*>(raw + 4096 + dkey * 64 + dhf * 32),
+                             *reinterpret_cast<const uint4*>(raw + 4096 + dkey * 64 + dhf * 32 + 16)};
+        store_blocks<4>(&cc[0].x, *reinterpret_cast<const uint32_t*>(raw + 8704 + dkey * 8 + dhf * 4), dok, kb, dkey,
+                        dhf * 8);
+      }
+      float mnew[2], alpha[2];
+      bool live[2];
+  #pragma unroll
+      for (int hh = 0; hh < 2; ++hh) {
+        const int r = g + 8 * hh;
+        const float cm = fmaxf(fmaxf(fmaxf(red[r], red[16 + r]), red[32 + r]), red[48 + r]);
+        mnew[hh] = fmaxf(sm_[hh], cm);
+        live[hh] = mnew[hh] != -INFINITY;
+        alpha[hh] = sm_[hh] == -INFINITY ? 0.f : expf(sm_[hh] - mnew[hh]);
+      }
+  #pragma unroll
+      for (int a = 0; a < 2; ++a)
+  #pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+          float2 v;
+          v.x = (live[hh] && sc[a][2 * hh] != -INFINITY) ? expf(sc[a][2 * hh] - mnew[hh]) : 0.f;
+          v.y = (live[hh] && sc[a][2 * hh + 1] != -INFINITY) ? expf(sc[a][2 * hh + 1] - mnew[hh]) : 0.f;
+          *reinterpret_cast<float2*>(pf + c3_pidx(g + 8 * hh, 8 * (2 * warp + a) + 2 * t)) = v;
+        }
+      __syncthreads();  // every key's p and V are in
+      pr.lap(4);
+      float psum[2] = {0.f, 0.f};
+      uint32_t pa[4][4];
+  #pragma unroll
+      for (int nt = 0; nt < 8; ++nt) {
+        const float2 lo2 = *reinterpret_cast<const float2*>(pf + c3_pidx(g, 8 * nt + 2 * t));
+        const float2 hi2 = *reinterpret_cast<const float2*>(pf + c3_pidx(g + 8, 8 * nt + 2 * t));
+        const float pv[4] = {lo2.x, lo2.y, hi2.x, hi2.y};
+  #pragma unroll
+        for (int i = 0; i < 4; ++i) psum[i >> 1] = __fadd_rn(psum[i >> 1], pv[i]);
+        pa[nt >> 1][(nt & 1) * 2 + 0] = pack_bf16x2(pv[0], pv[1]);
+        pa[nt >> 1][(nt & 1) * 2 + 1] = pack_bf16x2(pv[2], pv[3]);
+      }
+  #pragma unroll
+      for (int hh = 0; hh < 2; ++hh) {
+        psum[hh] = __fadd_rn(psum[hh], __shfl_xor_sync(0xffffffffu, psum[hh], 1));
+        psum[hh] = __fadd_rn(psum[hh], __shfl_xor_sync(0xffffffffu, psum[hh], 2));
+        if (live[hh]) {
+          sl_[hh] = __fadd_rn(__fmul_rn(sl_[hh], alpha[hh]), psum[hh]);
+          sm_[hh] = mnew[hh];
+        }
+      }
+  #pragma unroll
+      for (int a = 0; a < 4; ++a)
+  #pragma unroll
+        for (int i = 0; i < 4; ++i)
+          if (live[i >> 1]) so[a][i] = __fmul_rn(so[a][i], alpha[i >> 1]);
+  #pragma unroll
+      for (int kk = 0; kk < 4; ++kk)
+  #pragma unroll
+        for (int a = 0; a < 4; a += 2) {
+          uint32_t r[4];
+          ldmatrix_x4_trans(r, kb + swz(16 * kk + (mi & 1) * 8 + mr, 4 * warp + a + (mi >> 1)));
+          mma_bf16(so[a], pa[kk][0], pa[kk][1], pa[kk][2], pa[kk][3], r[0], r[1]);
+          mma_bf16(so[a + 1], pa[kk][0], pa[kk][1], pa[kk][2], pa[kk][3], r[2], r[3]);
+        }
     }
-#pragma unroll
-    for (int hh = 0; hh < 2; ++hh) {
-      psum[hh] = __fadd_rn(psum[hh], __shfl_xor_sync(0xffffffffu, psum[hh], 1));
-      psum[hh] = __fadd_rn(psum[hh], __shfl_xor_sync(0xffffffffu, psum[hh], 2));
-      if (live[hh]) {
-        sl_[hh] = __fadd_rn(__fmul_rn(sl_[hh], alpha[hh]), psum[hh]);
-        sm_[hh] = mnew[hh];
-      }
-    }
-#pragma unroll
-    for (int a = 0; a < 4; ++a)
-#pragma unroll
-      for (int i = 0; i < 4; ++i)
-        if (live[i >> 1]) so[a][i] = __fmul_rn(so[a][i], alpha[i >> 1]);
-#pragma unroll
-    for (int kk = 0; kk < 4; ++kk)
-#pragma unroll
-      for (int a = 0; a < 4; a += 2) {
-        uint32_t r[4];
-        ldmatrix_x4_trans(r, kb + swz(16 * kk + (mi & 1) * 8 + mr, 4 * warp + a + (mi >> 1)));
-        mma_bf16(so[a], pa[kk][0], pa[kk][1], pa[kk][2], pa[kk][3], r[0], r[1]);
-        mma_bf16(so[a + 1], pa[kk][0], pa[kk][1], pa[kk][2], pa[kk][3], r[2], r[3]);
-      }
     pr.lap(5);
     ++nsub;
     if (kp0 + ATT_KC > C.ce) {  // unit end: fold the split into its group, or hand it over

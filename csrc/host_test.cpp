@@ -507,6 +507,66 @@ static void test_c3() {
   }
 }
 
+// r12 (MG_ATTN_KSPLIT): gp_lo deals each group once, ascending; replaying the kernels' piece / split / slot formulas
+// with group ids as states, the fold kernel's per-row sequence (reset, folds, output) == the unsplit kernel's
+static void test_gp() {
+  for (int ng = 1; ng <= 70; ++ng)
+    for (int S = 1; S <= 40; ++S) {
+      int next = 0;
+      for (int s = 0; s < S; ++s) {
+        const int a = gp_lo(s, ng, S), b = gp_lo(s + 1, ng, S);
+        CHECK(a == next && b >= a && (S > ng || b > a), "gp_lo ng %d S %d split %d: [%d, %d)", ng, S, s, a, b);
+        next = b;
+      }
+      CHECK(next == ng, "gp_lo ng %d S %d covers %d", ng, S, next);
+    }
+  for (int trial = 0; trial < 300; ++trial) {
+    const int GK = 4096, gpp = 1 + int(rng() % 9), P = gpp * GK, S = 2 + int(rng() % 12);
+    const int last = int(rng() % (40 * GK)), keys = last + 1;  // (a CTA row block: keys [0, last])
+    std::vector<int> want, got;                                // -1 reset, g fold group g, -2 output
+    for (int k0 = 0; k0 < keys; k0 += P) {
+      int jg0 = 0, jg1 = last / GK;
+      const bool init = jg0 * GK >= k0, fin = (jg1 + 1) * GK <= k0 + P;
+      jg0 = std::max(jg0, k0 / GK);
+      jg1 = std::min(jg1, (k0 + P) / GK - 1);
+      if (jg0 > jg1) continue;
+      if (init) want.push_back(-1);  // unsplit: folds at each group end of [jg0, jg1]
+      for (int g = jg0; g <= jg1; ++g) want.push_back(g);
+      if (fin) want.push_back(-2);
+      std::vector<int> slot(gpp, -9), wr(gpp, 0);
+      for (int z = 0; z < S; ++z) {  // GP kernel: split z's groups, each closed group's state to its slot
+        const int a = jg0 + gp_lo(z, jg1 - jg0 + 1, S), b = jg0 + gp_lo(z + 1, jg1 - jg0 + 1, S) - 1;
+        for (int g = a; g <= b; ++g) slot[g - k0 / GK] = g, wr[g - k0 / GK]++;
+      }
+      if (init) got.push_back(-1);  // fold kernel
+      for (int g = jg0; g <= jg1; ++g) {
+        CHECK(wr[g - k0 / GK] == 1, "gp slot of group %d written %d times", g, wr[g - k0 / GK]);
+        got.push_back(slot[g - k0 / GK]);
+      }
+      if (fin) got.push_back(-2);
+    }
+    CHECK(got == want && !want.empty() && want.back() == -2, "gp fold sequence (keys %d, P %d, S %d)", keys, P, S);
+  }
+  CHECK(gp_splits(510, 170, 64, 32, 2040, 2) == 1, "gp_splits: a 2,040-row chunk stays unsplit");
+  CHECK((int64_t(64) << 20) / (int64_t(2040) * 2 * GP_STATE * 4) < 2, "r12b: 2,040 rows never fit 2 group slots");
+  for (int lm = 0; lm < 2; ++lm)  // r12b (coop3 issue): kv_row(slot0 + key) == kv_row(slot0) + key x step in a sub-chunk
+    for (int64_t slot0 = 0; slot0 < 4 * PAGE; slot0 += 64)
+      for (int key = 0; key < 64; ++key)
+        CHECK(kv_row(slot0 + key, 13, 5, lm) == kv_row(slot0, 13, 5, lm) + key * (lm ? 1 : 13), "kv_row step lm %d", lm);
+  for (int C : {2, 26, 76}) {  // (4 / 100 / 300 rows at 256k: split, and the model's time at most 1/2 / 1/3 / 0.6)
+    const int s = gp_splits(C, 170, 64, 32, 4 * C, 2);
+    const double r = gp_cost(C, 170, 64, 32, 4 * C, 2, s) / gp_cost(C, 170, 64, 32, 4 * C, 2, 1);
+    CHECK(s > 1 && r <= (C == 2 ? 0.1 : C == 26 ? 0.34 : 0.6), "gp_splits C %d -> %d (x%.2f)", C, s, 1 / r);
+  }
+  CHECK(gp_splits(2, 170, 1, 32, 4, 2) == 1, "gp_splits: one group");
+  for (int C = 1; C <= 600; C += 7)
+    for (int NG : {2, 5, 33, 256}) {
+      const int s = gp_splits(C, 170, NG, 12, 8 * C / 2, 2);
+      CHECK(s >= 1 && s <= std::min(12, NG), "gp_splits C %d NG %d -> %d", C, NG, s);
+      CHECK(C < 170 || s == 1 || C % 170 != 0, "gp_splits full waves C %d -> %d", C, s);
+    }
+}
+
 static std::vector<float> read_f32(const char* path) {
   FILE* f = std::fopen(path, "rb");
   if (!f) std::exit(2);
@@ -554,6 +614,30 @@ static void test_f8_state_layout() {
   }
 }
 
+// decode r6: xpf_lines covers exactly the bytes of k-steps [s0, s0 + n) of a tile (no line outside the buffer, every
+// byte of the range in a returned line), for both scale layouts and the real decode shapes
+static void test_xpf() {
+  const int KSs[] = {64, 104, 312};
+  for (int KS : KSs)
+    for (int a4 = 0; a4 < 2; ++a4)
+      for (int sc = 0; sc < 2; ++sc) {
+        const int64_t tiles = 5, size = tiles * KS * (sc ? 64 : 512);
+        for (int64_t rt = 0; rt < tiles; ++rt)
+          for (int s0 = 0; s0 < KS; s0 += 7)
+            for (int n = 0; s0 + n <= KS; n += 5) {
+              int64_t f, c;
+              xpf_lines(rt, KS, s0, n, a4, sc, &f, &c);
+              int64_t lo, hi;  // the range's bytes (W4A16 scales: whole 256-B units)
+              if (!sc) lo = (rt * KS + s0) * 512, hi = lo + int64_t(n) * 512;
+              else if (a4) lo = (rt * KS + s0) * 64, hi = lo + int64_t(n) * 64;
+              else lo = (rt * (KS / 4) + s0 / 4) * 256, hi = n ? (rt * (KS / 4) + (s0 + n - 1) / 4 + 1) * 256 : lo;
+              CHECK(n == 0 ? c == 0 : (f * 128 <= lo && (f + c) * 128 >= hi && f * 128 + 128 > lo &&
+                                       (f + c - 1) * 128 < hi && (f + c - 1) * 128 < size),
+                    "xpf KS %d a4 %d sc %d rt %lld s0 %d n %d", KS, a4, sc, (long long)rt, s0, n);
+            }
+      }
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) return 2;
   std::string mode = argv[1];
@@ -567,6 +651,8 @@ int main(int argc, char** argv) {
     test_f8_state_layout();
     test_slots();
     test_c3();
+    test_gp();
+    test_xpf();
     std::printf(fails ? "%d failures\n" : "ok\n", fails);
     return fails ? 1 : 0;
   }

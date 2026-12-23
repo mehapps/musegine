@@ -499,7 +499,18 @@ def attn_fp8_mode():
 def attn_fp8_fast():
     """MG_ATTN_FP8X 7 (cold prefill r7) and its exact twins 10 / 12 (r8) / 14 / 15 (r10), or 13 (r9, + fast_pv), with
     MG_ATTN_FP8=1: the GPU's eager global rows run attn_prefill_fp8 fast."""
-    return attn_fp8_mode() == 1 and os.environ.get('MG_ATTN_FP8X', '3').strip() in ('7', '10', '12', '13', '14', '15')
+    return attn_fp8_mode() == 1 and os.environ.get('MG_ATTN_FP8X', '3').strip() in ('7', '10', '12', '13', '14', '15',
+                                                                                   '16', '17')
+
+
+def attn_fp8_poly():
+    """MG_ATTN_FP8X 16 / 17 with MG_ATTN_FP8=1 (cold prefill r12): attn_prefill_fp8 fast + poly."""
+    return attn_fp8_mode() == 1 and os.environ.get('MG_ATTN_FP8X', '3').strip() in ('16', '17')
+
+
+def attn_fp8_cr():
+    """MG_ATTN_FP8X=16 with MG_ATTN_FP8=1 (cold prefill r12): attn_prefill_fp8 fast + cr."""
+    return attn_fp8_mode() == 1 and os.environ.get('MG_ATTN_FP8X', '3').strip() == '16'
 
 
 def attn_fp8_fast_pv():
@@ -564,6 +575,23 @@ def _pv_f16(P, V):
     return acc.float()
 
 
+EX2P_C = (0.9999281167984009, 0.6932609677314758, 0.24261054396629333, 0.05517132207751274)  # common.cuh ex2p
+CR_TAU = 0.75  # cr (attn.cuh CR_TAU): m moves only when the max grows by more than this (log2 units)
+
+
+def ex2_poly(x):
+    """common.cuh ex2p (cold prefill r12, poly): 2^x for finite fp32 x on the FMA pipe. x = max(x, -126); t = x +
+    1.5 x 2^23 (fp32, RN: j = rint(x) in t's low bits); f = x - (t - 1.5 x 2^23) (exact); p = Horner fma of EX2P_C;
+    bits(p) + (bits(t) << 23) (mod 2^32: the exponent + j)."""
+    x = x.float().clamp_min(-126.0)
+    M = torch.tensor(12582912.0)
+    t = x + M
+    f = x - (t - M)
+    c0, c1, c2, c3 = (torch.tensor(c) for c in EX2P_C)
+    p = _fma32(_fma32(_fma32(c3.expand_as(f), f, c2.expand_as(f)), f, c1.expand_as(f)), f, c0.expand_as(f))
+    return (p.view(torch.int32) + (t.view(torch.int32) << 23)).view(torch.float32)
+
+
 def e4m3s(x):
     """fp32 x (any sign) -> e4m3, RTNE, saturating at +-448 (cvt.rn.satfinite)."""
     return x.clamp(-448.0, 448.0).to(F8)
@@ -581,7 +609,7 @@ def _psum_kernel_order(p):
 
 
 def attn_prefill_fp8(q, qpos, k, v, kpos, gate=None, scale=None, G=8, qk8=True, fast=False, i8=False, fast_pv=False,
-                     window=None):
+                     window=None, poly=False, cr=False):
     """#8 global prefill attention, fp8 variant (MG_ATTN_FP8=1: qk8; =2: P V only). Arguments as `attention` (causal,
     no window); k / v are the NVFP4 page values (exact in bf16), kpos contiguous ascending.
       Q8 = e4m3s(q * 8), K8 = e4m3s(k * 32) (qk8; else q, k as bf16), V8 = e4m3s(v) (exact for |v| <= 448 except the
@@ -609,13 +637,19 @@ def attn_prefill_fp8(q, qpos, k, v, kpos, gate=None, scale=None, G=8, qk8=True, 
       2^-u only moves P's e4m3 subnormal edge up by u (the sub-chunk holds keys with p >= 2^(u - 3) of the max then).
     window (MG_ATTN_SLIDE8, cold prefill r11; sliding layers, G = 1, with fast): key t visible to row p iff 0 <= p - t
       < window as well; k / v are the bf16 ring / scratch rows (RoPE'd k), rounded to e4m3 as above. The kernel folds
-      each split straight into the row state: the fold into a reset group state is the identity, so G = 1 here."""
+      each split straight into the row state: the fold into a reset group state is the identity, so G = 1 here.
+    poly (MG_ATTN_FP8X 16 / 17, cold prefill r12; with fast): on a sub-chunk all 64 of whose keys the row sees, the P
+      of keys c + 8..15 of every 16 (the kernel's odd n-tiles) come from ex2_poly (FMA pipe) instead of 2^ (MUFU).
+    cr (MG_ATTN_FP8X=16, cold prefill r12; with fast): conditional rescale, mn = max(m, max raw * c2) only if that is
+      > m + CR_TAU, else mn = m (alpha 1); P, l, o stay relative to the kept m (exact up to the final o / l), P <=
+      2^(8 + CR_TAU) < 448."""
     Tq, nh, d = q.shape
     nkv, g = k.shape[1], nh // k.shape[1]
     kp0, kp1 = int(kpos[0]), int(kpos[-1])
     assert kp1 - kp0 + 1 == len(kpos), 'attn_prefill_fp8: contiguous keys'
     sc = f32(d ** -0.5) if scale is None else f32(scale)
     assert not fast_pv or (fast and not i8), 'attn_prefill_fp8: fast_pv is a fast variant'
+    assert not (poly or cr) or (fast and not i8 and not fast_pv and not window), 'attn_prefill_fp8: poly / cr = fp8x 10 +'
     fast = fast or i8
     ex = torch.exp2 if fast else torch.exp
     if i8:
@@ -679,10 +713,16 @@ def attn_prefill_fp8(q, qpos, k, v, kpos, gate=None, scale=None, G=8, qk8=True, 
                 s = torch.where(vis, raw, ninf)
                 m, l, o = (x[sel] for x in st['spl'])  # noqa: E741
                 mn = torch.maximum(m, s.amax(-1) * c2s)
+                if cr:
+                    mn = torch.where(mn > m + CR_TAU, mn, m)
                 live = mn > ninf
                 alpha = torch.where(m == mn, 1.0, torch.exp2(m - torch.where(live, mn, 0.0)))
                 nb = torch.where(live, 8.0 - mn, ninf)
-                p = torch.exp2(_fma32(s, c2s[:, None].expand_as(s), nb[:, None].expand_as(s)))
+                x = _fma32(s, c2s[:, None].expand_as(s), nb[:, None].expand_as(s))
+                p = torch.exp2(x)
+                if poly:  # (fully visible sub-chunks: every x finite)
+                    pm = vis.all(-1)[:, None] & ((torch.arange(ATTN_SUB) & 8) != 0)[None]
+                    p = torch.where(pm, ex2_poly(torch.where(pm, x, 0.0)), p)
                 if fast_pv:
                     ps = _psum_tree(p)
                     u = pvh_shift(ps)
@@ -932,6 +972,30 @@ def top_ids(x, k):
     """ids of the k largest of x (last dim), descending, ties by lowest id (window A fix: torch.topk's CPU tie order
     is arbitrary)."""
     return torch.sort(x, stable=True, descending=True).indices[..., :k]
+
+
+def drafter_walk(S, cand, seed, step, t, jj, ids, conf, Z=None):
+    """#11 draft selection for A requests (model.Cuda._walk_run; dflash2.RingDrafter._walk): S fp32 [A, 15, 16, 16],
+    cand int64 [A, 15, 16], seed / step int64 [A], t fp32 [A] temperatures, jj = arange(15) -> ids int64 [A, 15] (row
+    j = S[j, prev]; greedy argmax, or at T > 0 argmax(row / T - log(-log(u))) with the target sampler's uniforms of
+    (seed, step + j) at the candidates, dflash2.coupled_u), conf fp32 [A, 15] = max softmax(row), Z (tree spec) = the
+    walk's rows for every predecessor. Written in place. The CUDA op drafter_walk is these torch ops, bit for bit
+    (torch's CUDA softmax / argmax reduction orders; csrc/drafter.cuh)."""
+    M = 0xFFFFFFFF
+    A = S.shape[0]
+    key = _fmix((((step[:, None] + jj) & M) * 0x9E3779B1 + _fmix(seed)[:, None]) & M)
+    hsh = _fmix((cand * 0x85EBCA77 + key[..., None]) & M)
+    nz = torch.log(-torch.log(((hsh >> 9).float() + 0.5) * 1.1920928955078125e-07))
+    hot, tt = (t > 0)[:, None], t[:, None]
+    prev = torch.zeros(A, 1, 1, dtype=torch.long, device=S.device)
+    if Z is not None:
+        Z.copy_(torch.where(hot[:, :, None, None], S / tt[:, :, None, None] - nz[:, :, None, :], S))
+    for j in range(15):
+        row = S[:, j].gather(1, prev.expand(A, 1, 16))[:, 0]
+        conf[:, j] = row.softmax(-1).amax(-1)
+        p = torch.where(hot, row / tt - nz[:, j], row).argmax(-1)
+        ids[:, j] = cand[:, j].gather(1, p[:, None])[:, 0]
+        prev = p.view(A, 1, 1)
 
 
 def codebook_scores(u, g, pred_rows, cand_rows):

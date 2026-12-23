@@ -50,6 +50,7 @@ VE_F32, VE_RESID, VE_GELU_BF16, VE_F32_DEC = 0, 1, 2, 3
 GEMM_AUTO, GEMM_DECODE, GEMM_CUDA_CORE, GEMM_PREFILL = 0, 1, 2, 3
 GEMM_PF_DEEP = 128  # perf round 2 variant bit: deep L2 prefetch (MG_L2_PF_DEEP_MB)
 GEMM_WS = 256  # decode r4 variant bit: warp-specialized W4A16 decode kernel (T <= 16; MG_GEMM_WS=0 off)
+GEMM_WS_ON = 512  # drafter r2 variant bit (with GEMM_WS): the warp-specialized kernel whatever MG_GEMM_WS
 REPACK_W4A4, REPACK_W4A4_SCALES, REPACK_W4A16, REPACK_W4A16_SCALES = 0, 1, 2, 3
 ROWS_PLAIN, ROWS_SWIGLU = 0, 1
 ATTN_GLOBAL, ATTN_SLIDING, ATTN_VIT, ATTN_DRAFTER = 0, 1, 2, 3

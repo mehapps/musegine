@@ -1,0 +1,267 @@
+{
+ "load": {
+  "ok": true,
+  "seconds": 11.2,
+  "result": {
+   "seconds": 11.1,
+   "pool_tokens": 2097152,
+   "graphs": 12,
+   "free_gib": 3.68
+  }
+ },
+ "drafter": {
+  "ok": true,
+  "seconds": 0.4,
+  "result": {
+   "A=1": {
+    "replay_ms": 2.336,
+    "eager_ms": 2.429,
+    "ops_sum_ms": 2.776,
+    "launches": 82,
+    "by_op_ms": {
+     "gemm:dgu": 0.56,
+     "gemm:lm_head": 0.467,
+     "gemm:ddown": 0.435,
+     "attention:drafter:decode": 0.312,
+     "vit_gemm": 0.224,
+     "drafter_conv": 0.216,
+     "gemm:dqkv": 0.162,
+     "drafter_resnorm": 0.129,
+     "gemm:o": 0.115,
+     "topk_rows": 0.04,
+     "drafter_embed": 0.03,
+     "drafter_qkv_post": 0.029,
+     "codebook_scores": 0.02,
+     "drafter_walk": 0.02,
+     "swiglu_bf16": 0.015
+    },
+    "replay_kernels_us": 2377.7,
+    "replay_kernel_launches": 95.0,
+    "kernels": [
+     [
+      "void mg::w4a16_decode<1, 2, 2, 0, 8>(mg::GemmArgs)",
+      982.14,
+      6.0
+     ],
+     [
+      "void mg::w4a16_decode_ws<2, 0>(mg::GemmArgs)",
+      672.22,
+      15.0
+     ],
+     [
+      "void mg::attn_kernel<128, 0, 1, 4>(mg::AttnArgs)",
+      240.74,
+      5.0
+     ],
+     [
+      "void mg::bf16_skinny_kernel<2, 8>(mg::VGemmArgs)",
+      200.08,
+      11.0
+     ],
+     [
+      "void mg::drafter_resnorm_kernel<26>(float const*, float*, float const*, float, int, __nv_b",
+      50.94,
+      11.0
+     ],
+     [
+      "mg::drafter_conv2_kernel(float const*, float const*, long, long, long, float const*, long,",
+      48.19,
+      10.0
+     ],
+     [
+      "mg::topk_part_kernel(float const*, int, int, int, int, unsigned int*)",
+      25.96,
+      1.0
+     ],
+     [
+      "mg::drafter_qkv_post_kernel(mg::QkvPostArgs)",
+      24.49,
+      5.0
+     ],
+     [
+      "mg::topk_merge_kernel(unsigned int const*, int, int, float*, long*)",
+      22.8,
+      1.0
+     ],
+     [
+      "mg::drafter_conv_kernel(float const*, float const*, long, long, long, float const*, long, ",
+      21.49,
+      10.0
+     ],
+     [
+      "mg::swiglu_bf16_kernel(float const*, int, int, __nv_bfloat16*)",
+      20.88,
+      5.0
+     ],
+     [
+      "mg::codebook_scores2_kernel(float const*, float const*, __nv_bfloat16 const*, __nv_bfloat1",
+      18.02,
+      1.0
+     ],
+     [
+      "mg::drafter_walk_kernel(float const*, long const*, long const*, long const*, float const*,",
+      17.37,
+      1.0
+     ],
+     [
+      "void mg::attn_combine_kernel<128>(mg::AttnArgs, int const*)",
+      14.71,
+      5.0
+     ],
+     [
+      "mg::drafter_embed_kernel(int const*, unsigned char const*, unsigned char const*, int, floa",
+      14.56,
+      1.0
+     ],
+     [
+      "Memcpy DtoH (Device -> Pinned)",
+      2.25,
+      4.0
+     ],
+     [
+      "Memcpy HtoD (Pinned -> Device)",
+      0.83,
+      3.0
+     ]
+    ],
+    "drafts_r2_eq_old": {
+     "T=0.0": {
+      "new_eq_old": true,
+      "replay_eq_old": true
+     },
+     "T=1.0": {
+      "new_eq_old": true,
+      "replay_eq_old": true
+     }
+    }
+   },
+   "A=4": {
+    "replay_ms": 3.926,
+    "eager_ms": 3.99,
+    "ops_sum_ms": 4.004,
+    "launches": 82,
+    "by_op_ms": {
+     "gemm:dgu": 0.93,
+     "gemm:lm_head": 0.803,
+     "gemm:ddown": 0.755,
+     "vit_gemm": 0.303,
+     "attention:drafter:decode": 0.281,
+     "gemm:dqkv": 0.274,
+     "gemm:o": 0.182,
+     "drafter_conv": 0.142,
+     "drafter_resnorm": 0.089,
+     "topk_rows": 0.082,
+     "drafter_qkv_post": 0.057,
+     "swiglu_bf16": 0.036,
+     "drafter_embed": 0.03,
+     "codebook_scores": 0.02,
+     "drafter_walk": 0.02
+    },
+    "replay_kernels_us": 3837.5,
+    "replay_kernel_launches": 101.0,
+    "kernels": [
+     [
+      "void mg::w4a16_decode<1, 8, 4, 0, 4>(mg::GemmArgs)",
+      2087.47,
+      20.0
+     ],
+     [
+      "void mg::w4a16_decode<1, 8, 4, 0, 8>(mg::GemmArgs)",
+      799.77,
+      1.0
+     ],
+     [
+      "void mg::bf16_skinny_kernel<8, 8>(mg::VGemmArgs)",
+      308.27,
+      11.0
+     ],
+     [
+      "void mg::attn_kernel<128, 0, 1, 4>(mg::AttnArgs)",
+      244.43,
+      5.0
+     ],
+     [
+      "mg::topk_part_kernel(float const*, int, int, int, int, unsigned int*)",
+      66.09,
+      1.0
+     ],
+     [
+      "mg::drafter_conv2_kernel(float const*, float const*, long, long, long, float const*, long,",
+      59.04,
+      10.0
+     ],
+     [
+      "mg::drafter_qkv_post_kernel(mg::QkvPostArgs)",
+      51.44,
+      5.0
+     ],
+     [
+      "void mg::drafter_resnorm_kernel<26>(float const*, float*, float const*, float, int, __nv_b",
+      47.67,
+      11.0
+     ],
+     [
+      "mg::drafter_conv_kernel(float const*, float const*, long, long, long, float const*, long, ",
+      33.06,
+      10.0
+     ],
+     [
+      "mg::swiglu_bf16_kernel(float const*, int, int, __nv_bfloat16*)",
+      28.81,
+      5.0
+     ],
+     [
+      "mg::topk_merge_kernel(unsigned int const*, int, int, float*, long*)",
+      24.36,
+      1.0
+     ],
+     [
+      "void mg::attn_combine_kernel<128>(mg::AttnArgs, int const*)",
+      21.63,
+      5.0
+     ],
+     [
+      "mg::codebook_scores2_kernel(float const*, float const*, __nv_bfloat16 const*, __nv_bfloat1",
+      18.69,
+      1.0
+     ],
+     [
+      "mg::drafter_walk_kernel(float const*, long const*, long const*, long const*, float const*,",
+      17.36,
+      1.0
+     ],
+     [
+      "mg::drafter_embed_kernel(int const*, unsigned char const*, unsigned char const*, int, floa",
+      14.94,
+      1.0
+     ],
+     [
+      "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native:",
+      9.75,
+      6.0
+     ],
+     [
+      "Memcpy DtoH (Device -> Pinned)",
+      3.84,
+      4.0
+     ],
+     [
+      "Memcpy HtoD (Pinned -> Device)",
+      0.84,
+      3.0
+     ]
+    ],
+    "drafts_r2_eq_old": {
+     "T=0.0": {
+      "new_eq_old": true,
+      "replay_eq_old": true
+     },
+     "T=1.0": {
+      "new_eq_old": true,
+      "replay_eq_old": true
+     }
+    }
+   }
+  }
+ }
+}

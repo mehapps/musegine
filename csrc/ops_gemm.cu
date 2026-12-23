@@ -6,6 +6,8 @@
 #include "ops.h"
 #include "smem.h"
 
+#include <unordered_map>
+
 namespace mg {
 
 QkvgArgs qkvg_args(const Tensor& acc, int64_t nh, int64_t nkv, double qk_scale, double eps, const OptT& inv,
@@ -274,7 +276,66 @@ int l2_pre(int N, int KS, int pf, bool deep) {
   return int(std::min<int64_t>(KS - pf, (mb << 20) / per_step));
 }
 
+// decode r6 (MG_XPF): cross-kernel L2 prefetch links, set at load by model.Cuda (xpf_link) and applied at every
+// decode launch (a graph keeps what it captured). A link on weight w makes w's decode GEMM prefetch the first steps
+// of the next GEMM's weights (before its PDL wait, or after its mainloop for tail links: MG_XPF >= 2), and extends
+// the next GEMM's own L2 prefetch past them; own_mb overrides w's own budget (MG_L2_PF_MB). Hints only: same bits.
+struct XpfLink {
+  const uint8_t* w = nullptr;
+  const uint8_t* ws = nullptr;
+  int tiles = 0, ks = 0, a4 = 0, n = 0, tail = 0, own_mb = 0;
+};
+std::unordered_map<const void*, XpfLink> g_xpf;   // this GEMM's weight -> what it prefetches
+std::unordered_map<const void*, XpfLink> g_xpf_in;  // the next GEMM's weight -> the link that feeds it
+
+// p.pre already set from l2_pre; KS / pf of this GEMM
+void xpf_apply(GemmArgs& p, int pf) {
+  const int mode = env_int("MG_XPF", 0);  // window decode6: 1 neutral, 2+ws +0.6 ms -> off
+  if (mode <= 0) return;
+  const int KS = p.K / 64;
+  auto it = g_xpf.find(p.w);
+  if (it != g_xpf.end()) {
+    const XpfLink& L = it->second;
+    if (L.own_mb > 0 && env_int("MG_L2_PF_MB", 8) > 0)
+      p.pre = int(std::min<int64_t>(KS - pf, (int64_t(L.own_mb) << 20) / (int64_t(p.N / 16) * 576)));
+    if (L.n > 0 && (!L.tail || mode >= 2)) {
+      p.xw = L.w; p.xws = L.ws; p.xtiles = L.tiles; p.xks = L.ks; p.xn = L.n; p.xa4 = L.a4; p.xtail = L.tail;
+      p.xhint = env_int("MG_XPF_HINT", 1);
+    }
+  }
+  auto in = g_xpf_in.find(p.w);
+  if (in != g_xpf_in.end() && p.pre > 0 && (!in->second.tail || mode >= 2))
+    p.pre = std::min(KS - pf, p.pre + in->second.n);  // (the first steps are L2 hits by then)
+}
+
 }  // namespace
+
+// decode r6: w's decode GEMM prefetches k-steps [0, n) of every row tile of nw / nws (K = the next GEMM's K, a4 its
+// scale layout), n from mb MB of codes + scales; tail 1 = after its mainloop (MG_XPF >= 2 only). nw None: own_mb
+// only (0 and no next: the link is removed). Host-side registry, read at launch.
+void xpf_link(const Tensor& w, const OptT& nw, const OptT& nws, int64_t K, int64_t a4, int64_t mb, int64_t tail,
+              int64_t own_mb) {
+  MG_CHECK_CUDA(w);
+  XpfLink L;
+  L.own_mb = int(own_mb);
+  if (nw.has_value()) {
+    TORCH_CHECK(nws.has_value() && K % 256 == 0 && nw->numel() % (K / 2) == 0 && nws->numel() * 8 == nw->numel(),
+                "xpf_link: nw codes [N, K/2], nws scales [N, K/16], K % 256");
+    const int64_t N = nw->numel() / (K / 2);
+    TORCH_CHECK(N % 16 == 0, "xpf_link: N % 16");
+    L.w = ptr<const uint8_t>(*nw); L.ws = ptr<const uint8_t>(*nws);
+    L.tiles = int(N / 16); L.ks = int(K / 64); L.a4 = int(a4 != 0); L.tail = int(tail != 0);
+    L.n = int(std::min<int64_t>(L.ks, (std::max<int64_t>(mb, 0) << 20) / ((N / 16) * 576)));
+  }
+  const void* key = w.data_ptr();
+  auto old = g_xpf.find(key);
+  if (old != g_xpf.end() && old->second.w != nullptr) g_xpf_in.erase(old->second.w);
+  if (!nw.has_value() && own_mb <= 0) { g_xpf.erase(key); return; }
+  g_xpf[key] = L;
+  if (L.w != nullptr && L.n > 0) g_xpf_in[L.w] = L;
+}
+
+void xpf_clear() { g_xpf.clear(); g_xpf_in.clear(); }
 
 // prefill perf r3 (MG_PROJ_FP8): e4m3 activations for the W4A16 prefill GEMMs (gemm.cuh act_quant8_kernel)
 void act_quant8(const Tensor& x, const Tensor& x8, const Tensor& gs) {
@@ -345,6 +406,7 @@ void gemm_w4a4(const Tensor& w, const Tensor& ws, const Tensor& a, const Tensor&
   if (variant & 64) pf = 4;
   TORCH_CHECK((K / 64) % pf == 0, "gemm_w4a4: prefetch must divide K / 64");
   if (kind == 1 && (epi != EPI_SWIGLU || nt_of(T) <= 4)) p.pre = l2_pre(N, K / 64, pf, variant & 128);
+  if (kind == 1 && (epi != EPI_SWIGLU || nt_of(T) <= 4)) xpf_apply(p, pf);
   if (kind == 1) {
     TORCH_CHECK(T <= 64, "gemm_w4a4 decode: T <= 64");
     if (epi == EPI_SWIGLU) w4a4_dec_cfg<EPI_SWIGLU>(p, 16, pf);
@@ -395,6 +457,8 @@ void qkvg_gemm(const Tensor& w, const Tensor& ws, const Tensor& x, double ws2, i
   p.w = ptr<const uint8_t>(w); p.ws = ptr<const uint8_t>(ws); p.a = x.data_ptr(); p.out = acc.data_ptr();
   p.T = T; p.N = N; p.K = K; p.ws2 = float(ws2);
   p.pre = l2_pre(N, K / 64, pf, variant & 128);
+  xpf_apply(p, pf);  // (pre-wait links only take effect here: w4a16_qkvg has no tail prefetch)
+  p.xn = p.xtail ? 0 : p.xn;
   const c10::cuda::CUDAGuard guard(w.device());
   const dim3 grid(unsigned(N / (16 * warps)));
   const int nt = nt_of(T);
@@ -429,8 +493,12 @@ void gemm_w4a16(const Tensor& w, const Tensor& ws, const Tensor& x, double ws2, 
   pick_decode(N, K / 64, &warps, &pf);
   if (cfg) warps = cfg == 1 ? 2 : 4;
   if (variant & 64) pf = 4;
-  const bool wsk = kind == 1 && (variant & 256) && nt_of(T) <= 2 && (K / 64) % WS_P == 0 && env_int("MG_GEMM_WS", 0);
+  // drafter r2: variant bit 512 (with 256) = the ws kernel whatever MG_GEMM_WS (data/drafter_variants.json picks it per
+  // drafter matrix by measurement; same bits either way)
+  const bool wsk = kind == 1 && (variant & 256) && nt_of(T) <= 2 && (K / 64) % WS_P == 0 &&
+                   (env_int("MG_GEMM_WS", 0) || (variant & 512));
   if (kind == 1) p.pre = l2_pre(N, K / 64, wsk ? WS_PP * WS_P : pf, variant & 128);
+  if (kind == 1) xpf_apply(p, wsk ? WS_PP * WS_P : pf);
   if (kind == 1) {
     TORCH_CHECK(T <= 64, "gemm_w4a16 decode: T <= 64");
     TORCH_CHECK(epi != EPI_BIAS, "gemm_w4a16 decode: no BIAS variant (ViT runs prefill)");

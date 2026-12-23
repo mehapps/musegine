@@ -1,0 +1,177 @@
+{
+ "load": {
+  "ok": true,
+  "seconds": 24.2,
+  "result": {
+   "seconds": 24.2,
+   "weights_s": 20.4,
+   "pool_tokens": 2097152,
+   "graphs": 12,
+   "failed": {},
+   "capture_s": 0.5,
+   "bytes": {
+    "weights": 15675865344,
+    "drafter": 1870902272,
+    "workspace": 532550720,
+    "tables": 366564
+   },
+   "drafter": "CudaDrafter",
+   "drafter_graphs": 4,
+   "extend_graphs": 12,
+   "free_gib": 3.68,
+   "allocated_gib": 26.74,
+   "reserve": {
+    "rings": 421724160,
+    "workspace": 532550720,
+    "logits": 103448576,
+    "graphs": 268435456,
+    "drafter": 413766400
+   }
+  },
+  "free_gib": 3.68,
+  "peak_gib": null
+ },
+ "tokens": {
+  "ok": true,
+  "seconds": 0.2,
+  "result": [
+   {
+    "got": [
+     328,
+     19669,
+     200023,
+     10064,
+     2818,
+     17001,
+     1509,
+     10894
+    ],
+    "want": [
+     328,
+     19669,
+     200023,
+     10064,
+     2818,
+     17001,
+     1509,
+     10894
+    ],
+    "first_diff": null,
+    "gap": null,
+    "ok": true
+   },
+   {
+    "got": [
+     328,
+     19669,
+     200023,
+     3668,
+     373,
+     220,
+     1087,
+     492
+    ],
+    "want": [
+     328,
+     19669,
+     200023,
+     3668,
+     373,
+     220,
+     1087,
+     492
+    ],
+    "first_diff": null,
+    "gap": null,
+    "ok": true
+   }
+  ],
+  "free_gib": 3.61,
+  "peak_gib": 0.06
+ },
+ "batched": {
+  "ok": true,
+  "seconds": 2.0,
+  "result": {
+   "alone_eq_batched": [
+    true,
+    true,
+    true,
+    true
+   ],
+   "spec_eq_plain": true,
+   "replays": 46,
+   "host_sampled": 0
+  },
+  "free_gib": 3.61,
+  "peak_gib": 0.06
+ },
+ "prefill": {
+  "ok": true,
+  "seconds": 4.0,
+  "result": {
+   "chunk at 0": {
+    "s": 0.193,
+    "tok_s": 10626
+   },
+   "chunk at 32768": {
+    "s": 0.236,
+    "tok_s": 8666
+   },
+   "chunk at 131072": {
+    "s": 0.363,
+    "tok_s": 5649
+   },
+   "cold prompt": {
+    "tokens": 8192,
+    "s": 0.82,
+    "tok_s": 10012
+   }
+  },
+  "free_gib": 3.47,
+  "peak_gib": 0.13
+ },
+ "needle": {
+  "ok": true,
+  "seconds": 88.5,
+  "result": [
+   {
+    "tokens": 260270,
+    "depth": 0.5,
+    "s": 43.4,
+    "answer": "7316492",
+    "hit": true
+   },
+   {
+    "tokens": 260270,
+    "depth": 0.9,
+    "s": 43.9,
+    "answer": "5520871",
+    "hit": true
+   }
+  ],
+  "free_gib": 3.31,
+  "peak_gib": 0.15
+ },
+ "copy": {
+  "ok": true,
+  "seconds": 10.5,
+  "result": {
+   "tokens": 60660,
+   "target": "Record 0320: fjord granite quartz harbor fjord iris nectar basalt marble delta raven umber iris cedar quartz tundra lumen harbor iris tundra pewter harbor kelp marble xenon velvet marble nectar iris granite ember sable yarrow yarrow willow marble lumen raven sable yarrow (checksum 939778).",
+   "fp8": {
+    "s": 8.7,
+    "exact": true,
+    "answer": "Record 0320: fjord granite quartz harbor fjord iris nectar basalt marble delta raven umber iris cedar quartz tundra lumen harbor iris tundra pewter harbor kelp marble xenon velvet marble nectar iris granite ember sable yarrow yarrow willow marble lumen raven sable yarrow (checksum 939778)."
+   },
+   "bf16": {
+    "s": 1.7,
+    "exact": true,
+    "answer": "Record 0320: fjord granite quartz harbor fjord iris nectar basalt marble delta raven umber iris cedar quartz tundra lumen harbor iris tundra pewter harbor kelp marble xenon velvet marble nectar iris granite ember sable yarrow yarrow willow marble lumen raven sable yarrow (checksum 939778)."
+   },
+   "answers_equal": true
+  },
+  "free_gib": 3.24,
+  "peak_gib": 0.08
+ }
+}

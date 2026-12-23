@@ -1,0 +1,485 @@
+{
+ "load": {
+  "ok": true,
+  "seconds": 25.1,
+  "result": {
+   "seconds": 25.1,
+   "pool_tokens": 2097152,
+   "graphs": 12,
+   "free_gib": 3.68
+  }
+ },
+ "drafter": {
+  "ok": true,
+  "seconds": 0.4,
+  "result": {
+   "A=1": {
+    "replay_ms": 2.959,
+    "eager_ms": 4.588,
+    "ops_sum_ms": 3.314,
+    "launches": 91,
+    "by_op_ms": {
+     "gemm:dgu": 0.563,
+     "attention:drafter:decode": 0.55,
+     "gemm:lm_head": 0.471,
+     "gemm:ddown": 0.408,
+     "head_norm_rope": 0.27,
+     "vit_gemm": 0.227,
+     "gemm:dqkv": 0.192,
+     "topk_rows": 0.186,
+     "drafter_conv": 0.147,
+     "prenorm": 0.129,
+     "gemm:o": 0.102,
+     "drafter_embed": 0.03,
+     "codebook_scores": 0.02,
+     "swiglu_bf16": 0.017
+    },
+    "replay_kernels_us": 2932.6,
+    "replay_kernel_launches": 361.0,
+    "kernels": [
+     [
+      "void mg::w4a16_decode<1, 2, 2, 0, 8>(mg::GemmArgs)",
+      1147.68,
+      16.0
+     ],
+     [
+      "void mg::w4a16_decode<1, 2, 4, 0, 8>(mg::GemmArgs)",
+      509.58,
+      5.0
+     ],
+     [
+      "void mg::attn_kernel<128, 0, 1, 4>(mg::AttnArgs)",
+      463.23,
+      5.0
+     ],
+     [
+      "mg::topk_rows_kernel(float const*, int, int, float*, long*)",
+      187.12,
+      1.0
+     ],
+     [
+      "void mg::bf16_skinny_kernel<2, 8>(mg::VGemmArgs)",
+      166.91,
+      11.0
+     ],
+     [
+      "mg::head_norm_rope_kernel(mg::HeadArgs)",
+      49.64,
+      15.0
+     ],
+     [
+      "mg::swiglu_bf16_kernel(float const*, int, int, __nv_bfloat16*)",
+      46.21,
+      5.0
+     ],
+     [
+      "mg::drafter_conv_kernel(float const*, float const*, long, long, long, float const*, long, ",
+      38.59,
+      20.0
+     ],
+     [
+      "memcpy32_post",
+      37.49,
+      54.0
+     ],
+     [
+      "void at::native::reduce_kernel<512, 1, at::native::ReduceOp<float, at::native::ArgMaxOps<f",
+      25.41,
+      15.0
+     ],
+     [
+      "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<float>, std:",
+      22.71,
+      25.0
+     ],
+     [
+      "void mg::attn_combine_kernel<128>(mg::AttnArgs, int const*)",
+      22.61,
+      5.0
+     ],
+     [
+      "void mg::prenorm_kernel<26, 1>(float const*, float const*, float, mg::NormOut)",
+      19.21,
+      11.0
+     ],
+     [
+      "void at::native::reduce_kernel<512, 1, at::native::ReduceOp<float, at::native::func_wrappe",
+      18.77,
+      15.0
+     ],
+     [
+      "mg::codebook_scores_kernel(float const*, float const*, __nv_bfloat16 const*, __nv_bfloat16",
+      17.68,
+      1.0
+     ],
+     [
+      "void at::native::_scatter_gather_elementwise_kernel<128, 8, at::native::_cuda_scatter_gath",
+      17.58,
+      15.0
+     ],
+     [
+      "void at::native::_scatter_gather_elementwise_kernel<128, 8, at::native::_cuda_scatter_gath",
+      17.36,
+      15.0
+     ],
+     [
+      "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native:",
+      15.3,
+      16.0
+     ],
+     [
+      "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native:",
+      15.12,
+      16.0
+     ],
+     [
+      "mg::drafter_embed_kernel(int const*, unsigned char const*, unsigned char const*, int, floa",
+      15.07,
+      1.0
+     ],
+     [
+      "void (anonymous namespace)::softmax_warp_forward<float, float, float, 4, false, false, 32>",
+      12.97,
+      15.0
+     ],
+     [
+      "void at::native::vectorized_elementwise_kernel<2, at::native::AUnaryFunctor<long, long, lo",
+      10.38,
+      12.0
+     ],
+     [
+      "void at::native::vectorized_elementwise_kernel<2, at::native::BUnaryFunctor<long, long, lo",
+      8.71,
+      10.0
+     ],
+     [
+      "void at::native::vectorized_elementwise_kernel<4, at::native::converting_copy_kernel_cuda<",
+      8.32,
+      10.0
+     ],
+     [
+      "void at::native::vectorized_elementwise_kernel<4, at::native::converting_copy_kernel_cuda<",
+      8.25,
+      10.0
+     ],
+     [
+      "void at::native::vectorized_elementwise_kernel<2, at::native::BinaryFunctor<long, long, lo",
+      7.79,
+      9.0
+     ],
+     [
+      "void at::native::vectorized_elementwise_kernel<2, at::native::AUnaryFunctor<long, long, lo",
+      6.94,
+      8.0
+     ],
+     [
+      "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native:",
+      2.79,
+      3.0
+     ],
+     [
+      "Memcpy DtoH (Device -> Pinned)",
+      2.27,
+      4.0
+     ],
+     [
+      "void at::native::vectorized_elementwise_kernel<4, at::native::log_kernel_cuda(at::TensorIt",
+      2.12,
+      2.0
+     ],
+     [
+      "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native:",
+      1.47,
+      1.0
+     ],
+     [
+      "void at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda(at::Tenso",
+      1.36,
+      1.0
+     ],
+     [
+      "void at::native::vectorized_elementwise_kernel<4, at::native::compare_scalar_kernel<float>",
+      1.15,
+      1.0
+     ],
+     [
+      "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native:",
+      0.99,
+      1.0
+     ],
+     [
+      "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctorOnSelf_add<float>",
+      0.92,
+      1.0
+     ],
+     [
+      "void at::native::vectorized_elementwise_kernel<4, at::native::AUnaryFunctor<float, float, ",
+      0.89,
+      1.0
+     ],
+     [
+      "void at::native::vectorized_elementwise_kernel<4, at::native::neg_kernel_cuda(at::TensorIt",
+      0.88,
+      1.0
+     ],
+     [
+      "Memcpy HtoD (Pinned -> Device)",
+      0.84,
+      3.0
+     ],
+     [
+      "Memset (Unknown)",
+      0.26,
+      1.0
+     ]
+    ],
+    "drafts_r2_eq_old": {
+     "T=0.0": {
+      "new_eq_old": true,
+      "replay_eq_old": true
+     },
+     "T=1.0": {
+      "new_eq_old": true,
+      "replay_eq_old": true
+     }
+    }
+   },
+   "A=4": {
+    "replay_ms": 4.55,
+    "eager_ms": 4.733,
+    "ops_sum_ms": 4.422,
+    "launches": 91,
+    "by_op_ms": {
+     "gemm:dgu": 0.97,
+     "gemm:lm_head": 0.801,
+     "gemm:ddown": 0.747,
+     "attention:drafter:decode": 0.513,
+     "vit_gemm": 0.306,
+     "gemm:dqkv": 0.287,
+     "topk_rows": 0.212,
+     "gemm:o": 0.174,
+     "drafter_conv": 0.13,
+     "head_norm_rope": 0.119,
+     "prenorm": 0.076,
+     "swiglu_bf16": 0.035,
+     "drafter_embed": 0.033,
+     "codebook_scores": 0.021
+    },
+    "replay_kernels_us": 4907.5,
+    "replay_kernel_launches": 361.0,
+    "kernels": [
+     [
+      "void mg::w4a16_decode<1, 8, 4, 0, 8>(mg::GemmArgs)",
+      1743.25,
+      6.0
+     ],
+     [
+      "void mg::w4a16_decode<1, 8, 2, 0, 8>(mg::GemmArgs)",
+      1672.68,
+      15.0
+     ],
+     [
+      "void mg::attn_kernel<128, 0, 1, 4>(mg::AttnArgs)",
+      469.81,
+      5.0
+     ],
+     [
+      "void mg::bf16_skinny_kernel<8, 8>(mg::VGemmArgs)",
+      273.62,
+      11.0
+     ],
+     [
+      "mg::topk_rows_kernel(float const*, int, int, float*, long*)",
+      208.85,
+      1.0
+     ],
+     [
+      "mg::drafter_conv_kernel(float const*, float const*, long, long, long, float const*, long, ",
+      71.27,
+      20.0
+     ],
+     [
+      "mg::head_norm_rope_kernel(mg::HeadArgs)",
+      66.87,
+      15.0
+     ],
+     [
+      "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native:",
+      32.18,
+      21.0
+     ],
+     [
+      "void mg::attn_combine_kernel<128>(mg::AttnArgs, int const*)",
+      30.52,
+      5.0
+     ],
+     [
+      "mg::swiglu_bf16_kernel(float const*, int, int, __nv_bfloat16*)",
+      29.04,
+      5.0
+     ],
+     [
+      "void at::native::reduce_kernel<512, 1, at::native::ReduceOp<float, at::native::ArgMaxOps<f",
+      25.56,
+      15.0
+     ],
+     [
+      "void mg::prenorm_kernel<26, 1>(float const*, float const*, float, mg::NormOut)",
+      21.76,
+      11.0
+     ],
+     [
+      "void at::native::reduce_kernel<512, 1, at::native::ReduceOp<float, at::native::func_wrappe",
+      19.56,
+      15.0
+     ],
+     [
+      "void at::native::_scatter_gather_elementwise_kernel<128, 8, at::native::_cuda_scatter_gath",
+      18.0,
+      15.0
+     ],
+     [
+      "void at::native::_scatter_gather_elementwise_kernel<128, 8, at::native::_cuda_scatter_gath",
+      17.75,
+      15.0
+     ],
+     [
+      "mg::codebook_scores_kernel(float const*, float const*, __nv_bfloat16 const*, __nv_bfloat16",
+      17.49,
+      1.0
+     ],
+     [
+      "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native:",
+      15.96,
+      16.0
+     ],
+     [
+      "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native:",
+      15.5,
+      16.0
+     ],
+     [
+      "mg::drafter_embed_kernel(int const*, unsigned char const*, unsigned char const*, int, floa",
+      15.28,
+      1.0
+     ],
+     [
+      "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<float>, std:",
+      14.63,
+      10.0
+     ],
+     [
+      "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native:",
+      13.68,
+      17.0
+     ],
+     [
+      "void (anonymous namespace)::softmax_warp_forward<float, float, float, 4, false, false, 32>",
+      13.57,
+      15.0
+     ],
+     [
+      "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native:",
+      13.29,
+      16.0
+     ],
+     [
+      "void at::native::vectorized_elementwise_kernel<4, at::native::converting_copy_kernel_cuda<",
+      11.96,
+      10.0
+     ],
+     [
+      "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native:",
+      11.92,
+      15.0
+     ],
+     [
+      "void at::native::vectorized_elementwise_kernel<4, at::native::converting_copy_kernel_cuda<",
+      10.63,
+      10.0
+     ],
+     [
+      "void at::native::vectorized_elementwise_kernel<2, at::native::AUnaryFunctor<long, long, lo",
+      10.58,
+      12.0
+     ],
+     [
+      "void at::native::vectorized_elementwise_kernel<2, at::native::BUnaryFunctor<long, long, lo",
+      8.77,
+      10.0
+     ],
+     [
+      "void at::native::vectorized_elementwise_kernel<2, at::native::BinaryFunctor<long, long, lo",
+      8.15,
+      9.0
+     ],
+     [
+      "void at::native::vectorized_elementwise_kernel<2, at::native::AUnaryFunctor<long, long, lo",
+      7.17,
+      8.0
+     ],
+     [
+      "Memcpy DtoH (Device -> Pinned)",
+      3.81,
+      4.0
+     ],
+     [
+      "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native:",
+      3.0,
+      3.0
+     ],
+     [
+      "void at::native::vectorized_elementwise_kernel<4, at::native::log_kernel_cuda(at::TensorIt",
+      2.53,
+      2.0
+     ],
+     [
+      "void at::native::unrolled_elementwise_kernel<at::native::direct_copy_kernel_cuda(at::Tenso",
+      1.68,
+      1.0
+     ],
+     [
+      "memcpy128",
+      1.17,
+      1.0
+     ],
+     [
+      "void at::native::vectorized_elementwise_kernel<4, at::native::compare_scalar_kernel<float>",
+      1.16,
+      1.0
+     ],
+     [
+      "void at::native::vectorized_elementwise_kernel<4, at::native::AUnaryFunctor<float, float, ",
+      0.98,
+      1.0
+     ],
+     [
+      "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctorOnSelf_add<float>",
+      0.96,
+      1.0
+     ],
+     [
+      "void at::native::vectorized_elementwise_kernel<4, at::native::neg_kernel_cuda(at::TensorIt",
+      0.93,
+      1.0
+     ],
+     [
+      "memcpy32_post",
+      0.86,
+      1.0
+     ]
+    ],
+    "drafts_r2_eq_old": {
+     "T=0.0": {
+      "new_eq_old": true,
+      "replay_eq_old": true
+     },
+     "T=1.0": {
+      "new_eq_old": true,
+      "replay_eq_old": true
+     }
+    }
+   }
+  }
+ }
+}

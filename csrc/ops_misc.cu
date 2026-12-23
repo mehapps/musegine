@@ -10,7 +10,7 @@ void sample(const Tensor& logits, const Tensor& temp, const Tensor& top_p, const
             const Tensor& rep, const Tensor& freq, const Tensor& pres, const Tensor& seed, const Tensor& step,
             const OptT& bias, const OptT& counts, const OptT& seen, const OptT& bits, const OptT& ban,
             const OptT& lp_k, const Tensor& token, const OptT& thr, const OptT& lp_tok, const OptT& lp_ids,
-            const OptT& lp_val) {
+            const OptT& lp_val, const OptT& ws, int64_t mode) {
   MG_CHECK_CUDA(logits);
   MG_CHECK_DT(logits, at::kFloat);
   const int rows = int(logits.size(0)), V = int(logits.size(1));
@@ -37,6 +37,34 @@ void sample(const Tensor& logits, const Tensor& temp, const Tensor& top_p, const
   p.token = ptr<int32_t>(token); p.thr = optr<float>(thr); p.lp_tok = optr<float>(lp_tok);
   p.lp_ids = optr<int32_t>(lp_ids); p.lp_val = optr<float>(lp_val);
   if (lp_k.has_value()) TORCH_CHECK(lp_tok.has_value() && lp_ids.has_value() && lp_val.has_value(), "sample: logprob outputs");
+  // spec r6: ws (>= rows samp2_row_bytes) -> the multi-CTA passes (same token / thr), logprobs after them on
+  // sampler_kernel's 1,024-thread layout (sampler2_lp_kernel); MG_SAMPLE_V2=0 keeps sampler_kernel. mode: 1 some row
+  // samples, 2 some row needs the radix threshold, 4 some row has top_p < 1.
+  if (ws.has_value() && env_int("MG_SAMPLE_V2", 1)) {
+    MG_CHECK_CUDA((*ws));
+    TORCH_CHECK(ws->numel() * ws->element_size() >= rows * samp2_row_bytes(), "sample: ws < rows x ",
+                samp2_row_bytes(), " B");
+    uint8_t* w = reinterpret_cast<uint8_t*>(ws->data_ptr());
+    C10_CUDA_CHECK(cudaMemsetAsync(w, 0, size_t(rows) * samp2_row_bytes(), c10::cuda::getCurrentCUDAStream()));
+    const int cs = (V + SAMP2_C - 1) / SAMP2_C;
+    const dim3 g(unsigned((V + cs - 1) / cs), unsigned(rows)), b(SAMP2_T);
+    launch(sampler2_kernel<0>, g, b, 0, p, w, cs);
+    if (mode & 2) {
+      launch(sampler2_kernel<1>, g, b, 0, p, w, cs);
+      launch(sampler2_kernel<2>, g, b, 0, p, w, cs);
+      launch(sampler2_kernel<3>, g, b, 0, p, w, cs);
+      launch(sampler2_kernel<4>, g, b, 0, p, w, cs);
+    }
+    if (mode & 4) {
+      launch(sampler2_kernel<5>, g, b, 0, p, w, cs);
+      launch(sampler2_kernel<6>, g, b, 0, p, w, cs);
+      launch(sampler2_kernel<7>, g, b, 0, p, w, cs);
+    }
+    if (mode & 1) launch(sampler2_kernel<8>, g, b, 0, p, w, cs);
+    launch(sampler2_final_kernel, dim3(rows), b, 0, p, static_cast<const uint8_t*>(w), int(g.x));
+    if (lp_k.has_value()) launch(sampler2_lp_kernel, dim3(rows), dim3(SMP_THREADS), 0, p, static_cast<const uint8_t*>(w), int(g.x));
+    return;
+  }
   launch(sampler_kernel, dim3(rows), dim3(SMP_THREADS), 0, p);
 }
 

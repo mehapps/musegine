@@ -308,6 +308,7 @@ class DevSampler:
         self.tok, self.lpt = torch.zeros(rows, dtype=torch.int32, device=dev), torch.zeros(rows, device=dev)
         self.lpi = torch.zeros(rows, LP_MAX, dtype=torch.int32, device=dev)
         self.lpv = torch.zeros(rows, LP_MAX, device=dev)
+        self.sws = torch.zeros(rows * 16384, dtype=torch.uint8, device=dev)  # (spec r6: the multi-CTA sampler's workspace)
         self.htok = torch.zeros(rows, dtype=torch.int32, pin_memory=pin)
         self.hlp = (torch.zeros(rows, pin_memory=pin), torch.zeros(rows, LP_MAX, dtype=torch.int32, pin_memory=pin),
                     torch.zeros(rows, LP_MAX, pin_memory=pin))
@@ -407,10 +408,15 @@ class DevSampler:
             self.dm[:n].copy_(self.hm[:n], non_blocking=True)
         L = c.logits_buf[:n]
         df, dk, dl = self.df, self.dk, self.dl
+        # spec r6: the multi-CTA sampler (same tokens / logprobs); mode = what this step's rows need
+        t, tp, tk = nf[0, :n], nf[1, :n], nk[0, :n]
+        hot = t > 0
+        mode = (int(hot.any()) | 2 * int((hot & (((tk > 0) & (tk < self.V)) | (tp < 1))).any())
+                | 4 * int((hot & (tp < 1)).any()))
         c.mark('s0')
         self.ops.sample(L, df[0, :n], df[1, :n], dk[0, :n], df[2, :n], df[3, :n], df[4, :n], df[5, :n], dl[0, :n],
-                        dl[1, :n], dl[2, :n], None, None, dl[3, :n], self.db[:n], dk[1, :n], self.tok[:n], None,
-                        self.lpt[:n], self.lpi[:n], self.lpv[:n])
+                        dl[1, :n], dl[2, :n], None, None, dl[3, :n], self.db[:n], dk[1, :n] if any_lp else None,
+                        self.tok[:n], None, self.lpt[:n], self.lpi[:n], self.lpv[:n], self.sws, mode)
         c.mark('s1')
         self.htok[:n].copy_(self.tok[:n], non_blocking=True)
         if any_lp:
@@ -541,6 +547,14 @@ def fmt_steps(s):
             for key, r in s.items()]
 
 
+EARLY_EXTEND = os.environ.get('MG_EARLY_EXTEND', '0') != '0'  # spec r6 (Engine._early_extend); 0 = extend after the feed  (window spec6b: no gain, off)
+
+
+def _ext_key(items):
+    """Comparable form of drafter extend items (sequence, first position, rows / kept rows)."""
+    return [(id(it[0]), it[1], tuple(it[3]) if len(it) > 3 else len(it[2])) for it in items]
+
+
 class Engine(ea.Engine):
     def __init__(self, model_dir=MODEL_DIR, edit=None, pool_tokens=None, slots=None, cache_dir=kvpool.CACHE_DIR,
                  chunk=None, mix_chunk=512, snap_min=kvpool.SNAP_MIN, snap_every=kvpool.SNAP_EVERY, threads=None,
@@ -561,6 +575,7 @@ class Engine(ea.Engine):
         self.spec = SPEC if spec is None else spec
         self.sstats = [] if os.environ.get('MG_SPEC_STATS', '0') != '0' else None  # spec perf: per-step records
         self.tstats = [] if os.environ.get('MG_STEP_STATS', '0') != '0' else None  # host phases per step
+        self.early = [0, 0]  # spec r6: early extends launched, re-extended after the feed kept fewer rows
         self._ph = None
         dpath = os.environ.get('MG_DRAFTER', model_dir + '-assistant') if drafter is None else drafter
         dpath = dpath if self.spec and dpath and os.path.isdir(dpath) else None
@@ -745,6 +760,7 @@ class Engine(ea.Engine):
         self._mark('launch')
         # decode / verify rows: sample in order, keep drafts while the sample equals the draft
         dev = self.samp.run(rows) if self.samp is not None and rows else None
+        early = self._early_extend(rows, dev) if pf is None else None
         ext, o = [], 0
         for gi, (r, d, ids, g) in enumerate(rows):
             n0, k0 = r._n, len(r.out)
@@ -786,7 +802,11 @@ class Engine(ea.Engine):
         self._mark('feed')
         if pf is not None and pf.taps is not None:
             ext.append((prefill._s, pf.pos0, pf.taps))
-        self._extend(ext)
+        if early is not None and _ext_key(early) == _ext_key(ext):
+            self.dr.grow(ext)  # (launched before the feed: the rows the feed kept are the predicted ones)
+        else:  # (a request stopped / changed inside its rows: extend the kept rows again; the early rows past them
+            self.early[1] += early is not None  # lie beyond the context end, >= R - 2048 - 32 slots from any row read)
+            self._extend(ext)
         self._mark('extend')
         if rec is not None:
             self.sstats.append(dict(t0=t0, t1=time.perf_counter(), pf=pf is not None, reqs=rec,
@@ -903,7 +923,9 @@ class Engine(ea.Engine):
                 # decode r4: 31 nodes at B = 1 while the 32-row verify is cheap enough, else 15 (spec.tree_size)
                 # spec r5 (MG_SPEC_ADAPT=1): greedy trees take calibrated values, and a lone one a per-round 15 / 31 cut
                 tok = self._tree_ok(r)
-                sp.adapt = spec.ADAPT and tok and r.sp.temperature <= 0
+                # spec r7 (MG_SPEC_ADAPT_T=1): sampled requests take the cut too, on uncalibrated values
+                sp.cal = r.sp.temperature <= 0
+                sp.adapt = spec.ADAPT and tok and (sp.cal or spec.ADAPT_T)
                 sp.tree_n = spec.tree_size(len(dec), r._n, self.m.cuda.tree, sp.adapt) if tok else 0
                 # host + tools spec: grammar states of this round's draft rows (tree pruning, forced runs, row masks)
                 sp.gram = grammar.Drafts(r.cons) if hasattr(r.cons, 'fork') else None
@@ -970,6 +992,41 @@ class Engine(ea.Engine):
             if not alive or j == len(d) or t != d[j] or len(r.pending) != 1:
                 return j + 1
         return len(d) + 1
+
+    def _early_extend(self, rows, dev):
+        """spec r6: the drafter extend of the rows the device-sampled tokens keep (equality with the drafts / tree
+        path), launched before the host feeds them, so feed / acceptance time hides under the extend and the next
+        drafter round. Exact: the feed can only keep these rows or fewer (a stop / end / injected output); the step
+        re-extends the kept rows when it kept fewer (Engine.step). -> the launched items, or None (not launched)."""
+        if dev is None or self.dr is None or not hasattr(self.dr, 'extend_dev') or not EARLY_EXTEND:
+            return None
+        items = []
+        for gi, (r, d, ids, g) in enumerate(rows):
+            if g.taps is None:
+                continue
+            if dev[gi] is None or len(ids) != len(d) + 1:
+                return None
+            toks = [t for t, _ in dev[gi]]
+            if getattr(g, 'tree', None) is not None:
+                kids = {}
+                for i, p in enumerate(r._sp.tree[0]):
+                    kids.setdefault(p, {})[d[i]] = i
+                node, kept = -1, [0]
+                while (nxt := kids.get(node, {}).get(toks[node + 1])) is not None:
+                    kept.append(nxt + 1)
+                    node = nxt
+                items.append((r._s, r._n, g.taps, kept))
+            else:
+                k = next((j + 1 for j in range(len(d)) if toks[j] != d[j]), len(d) + 1)
+                items.append((r._s, r._n, g.taps[:k]))
+        try:
+            if items and self.dr.extend_dev(items):
+                self.early[0] += 1
+                return items
+            return None
+        except torch.OutOfMemoryError:
+            self._free_vram()
+            return None
 
     def _extend(self, items):
         """Drafter context += the target's taps of rows whose K/V stayed. OOM: those contexts restart after them."""

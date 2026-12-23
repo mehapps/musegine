@@ -14,17 +14,23 @@ namespace {
 // with QK^T in s8 -> s32 (r7b, kref.attn_prefill_fp8 i8); 9 = 6 + V transposed + lean softmax (r8, == 3 bit for
 // bit), 10 = 7 + V transposed (r8, == 7 bit for bit), 11 / 12 = 9 / 10 with each split's fold deferred behind the
 // next softmax (r8, == 3 / == 7); 13 = 10 + f16-accumulate P V per sub-chunk (r9, kref fast_pv: own numerics);
-// 14 = 10 + the o rescale deferred into the next turn, 15 = 14 + the split fold there too (r10, == 7 bit for bit); a
-// fallback, like every variant's, is
+// 14 = 10 + the o rescale deferred into the next turn, 15 = 14 + the split fold there too (r10, == 7 bit for bit);
+// 16 = 10 + half the softmax exps as an FMA polynomial + conditional o rescale, 17 = 10 + the polynomial only (r12,
+// kref fast + poly / cr: own numerics); a fallback, like every variant's, is
 // attn_prefill8_kernel's numerics;
 // 2 = attn_prefill8x_kernel pipelined, 1 = two stages; 0 = attn_prefill8_kernel). The e4m3 K / V scratch (MG_KV8_MB,
 // default 64) comes from the caching allocator; keys go in pieces of P (a multiple of the 4,096-key group) per sequence, each piece = kv8_fill + one
 // attention launch, the row states carrying over in row_ws. Same bits as attn_prefill8_kernel<true>, so it falls
 // back to that kernel (false) when the scratch can't hold one group per sequence, can't be allocated, or the stream
 // is capturing.
-bool run_prefill8x(AttnArgs p, int ncta, int heads_y) {
+// r12 (MG_ATTN_KSPLIT, default 1; 0 = the unsplit launches): with variants 3 / 10 a call whose CTAs fill the GPU
+// poorly (a short chunk at long context: an agent turn's suffix, a prompt's tail chunk, 1 CTA per SM) splits each CTA
+// row block's key groups over S CTAs (index.h gp_splits / gp_lo): attn_prefill8pp_kernel GP leaves the group states
+// in a scratch (MG_KV8_MB too; pieces shrink to what it holds) and attn_gfold8_kernel folds them into row_ws per
+// piece; same bits. MG_ATTN_KSPLIT_S forces S (tests).
+bool run_prefill8x(AttnArgs p, int ncta, int heads_y, int T) {
   const int v = env_int("MG_ATTN_FP8X", 3);
-  if (v < 1 || v > 15) return false;
+  if (v < 1 || v > 17) return false;
   cudaStreamCaptureStatus cap;
   C10_CUDA_CHECK(cudaStreamIsCapturing(c10::cuda::getCurrentCUDAStream(), &cap));
   if (cap != cudaStreamCaptureStatusNone) return false;
@@ -32,8 +38,38 @@ bool run_prefill8x(AttnArgs p, int ncta, int heads_y) {
   int64_t keys = 0;
   for (int j = 0; j < p.kv8_n; ++j) keys = std::max<int64_t>(keys, p.kv8_keys[j]);
   const int64_t cap_b = int64_t(std::max(env_int("MG_KV8_MB", 64), 0)) << 20;
-  const int64_t P = std::min((keys + GK - 1) / GK * GK, cap_b / per_key / GK * GK);
+  int64_t P = std::min((keys + GK - 1) / GK * GK, cap_b / per_key / GK * GK);
   if (P < GK || keys >= (int64_t(1) << 30)) return false;
+  const bool prof = env_int("MG_ATTN_PROF", 0) != 0;  // (cold prefill r4: the clock()-instrumented ping-pong, v = 3 / 7 to 15)
+  int S = 1;
+  // r12b: the group states' scratch cap, MG_KSPLIT_MB (default = MG_KV8_MB): larger lets 512-1,500-row calls split
+  const int64_t gcap = int64_t(std::max(env_int("MG_KSPLIT_MB", int(cap_b >> 20)), 0)) << 20;
+  if ((v == 3 || v == 10 || v == 16) && !prof && env_int("MG_ATTN_KSPLIT", 1)) {
+    static const int slots = [] {
+      int dev = 0, sms = 0, occ = 0;
+      C10_CUDA_CHECK(cudaGetDevice(&dev));
+      C10_CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+      MG_ALLOW_SMEM(attn_prefill8pp_kernel<88 | 8192>, Pf8xSmem::BYTES);
+      C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, attn_prefill8pp_kernel<88 | 8192>,
+                                                                   PF_WARPS * 32, Pf8xSmem::BYTES));
+      return std::max(occ, 1) * sms;
+    }();
+    const int64_t gmax = std::min<int64_t>(P / GK, gcap / (int64_t(T) * p.nkv * GP_STATE * 4));
+    const int ng = int((keys + GK - 1) / GK), sf = env_int("MG_ATTN_KSPLIT_S", 0);
+    S = sf > 0 ? int(std::min<int64_t>(sf, gmax)) : gp_splits(ncta * heads_y, slots, ng, int(gmax), T, p.nkv);
+  }
+  at::Tensor gps;
+  if (S > 1) {
+    try {  // (the cap, as the kv8 scratch: one size for the caching allocator)
+      gps = at::empty({gcap}, at::TensorOptions().dtype(at::kByte).device(at::kCUDA));
+      P = std::min(P, gcap / (int64_t(T) * p.nkv * GP_STATE * 4) * GK);
+      p.gpart = reinterpret_cast<float*>(gps.data_ptr<uint8_t>());
+      p.gp_n = int(P / GK);
+      p.gp_s = S;
+    } catch (const c10::OutOfMemoryError&) {
+      S = 1;
+    }
+  }
   at::Tensor scr;
   try {
     // (always the cap: one size, so the caching allocator reuses one block; P x per_key <= cap_b. Sizes in 2 MB
@@ -69,7 +105,12 @@ bool run_prefill8x(AttnArgs p, int ncta, int heads_y) {
   MG_ALLOW_SMEM(attn_prefill8pp_kernel<1116>, Pf8xSmem::BYTES);
   MG_ALLOW_SMEM(attn_prefill8pp_kernel<3160>, Pf8xSmem::BYTES);
   MG_ALLOW_SMEM(attn_prefill8pp_kernel<3164>, Pf8xSmem::BYTES);
-  const bool prof = env_int("MG_ATTN_PROF", 0) != 0;  // (cold prefill r4: the clock()-instrumented ping-pong, v = 3 / 7 to 15)
+  MG_ALLOW_SMEM(attn_prefill8pp_kernel<8192>, Pf8xSmem::BYTES);
+  MG_ALLOW_SMEM(attn_prefill8pp_kernel<88 | 8192>, Pf8xSmem::BYTES);
+  MG_ALLOW_SMEM(attn_prefill8pp_kernel<49240>, Pf8xSmem::BYTES);
+  MG_ALLOW_SMEM(attn_prefill8pp_kernel<49244>, Pf8xSmem::BYTES);
+  MG_ALLOW_SMEM(attn_prefill8pp_kernel<49240 | 8192>, Pf8xSmem::BYTES);
+  MG_ALLOW_SMEM(attn_prefill8pp_kernel<16472>, Pf8xSmem::BYTES);
   for (int64_t k0 = 0; k0 < keys; k0 += P) {
     p.kv8_k0 = int(k0);
     const dim3 fg(unsigned((std::min(P, keys - k0) + ATT_KC - 1) / ATT_KC), p.kv8_n, p.nkv);
@@ -79,7 +120,23 @@ bool run_prefill8x(AttnArgs p, int ncta, int heads_y) {
     else if (v == 7) launch(kv8_fill_kernel<true, 1>, fg, dim3(256), 0, p);
     else if (v == 6) launch(kv8_fill_kernel<true, 0>, fg, dim3(256), 0, p);
     else launch(kv8_fill_kernel<false, 0>, fg, dim3(256), 0, p);
-    if (prof && v == 14) launch(attn_prefill8pp_kernel<1116>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+    if (S > 1) {  // r12: S key splits per CTA row block, then the ordered fold of the piece's group states
+      if (v == 16) {
+        launch(attn_prefill8pp_kernel<49240 | 8192>, dim3(ncta, heads_y, S), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+        launch(attn_gfold8_kernel<true>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), 0, p);
+      } else if (v == 10) {
+        launch(attn_prefill8pp_kernel<88 | 8192>, dim3(ncta, heads_y, S), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+        launch(attn_gfold8_kernel<true>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), 0, p);
+      } else {
+        launch(attn_prefill8pp_kernel<8192>, dim3(ncta, heads_y, S), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+        launch(attn_gfold8_kernel<false>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), 0, p);
+      }
+      continue;
+    }
+    if (prof && v == 16) launch(attn_prefill8pp_kernel<49244>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+    else if (v == 16) launch(attn_prefill8pp_kernel<49240>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+    else if (v == 17) launch(attn_prefill8pp_kernel<16472>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+    else if (prof && v == 14) launch(attn_prefill8pp_kernel<1116>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
     else if (prof && v == 15) launch(attn_prefill8pp_kernel<3164>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
     else if (v == 14) launch(attn_prefill8pp_kernel<1112>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
     else if (v == 15) launch(attn_prefill8pp_kernel<3160>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
@@ -145,26 +202,28 @@ bool run_slide8(AttnArgs p, int ncta, int heads_y, int T) {
 
 // decode attn r6: attn_coop3_kernel on gridDim.x persistent CTAs = 2 per SM (the occupancy the 45 KB / <= 255
 // registers allow, capped at C3_PMAX; MG_ATTN_COOP3_P overrides). The tree instantiation only with masks.
-template <bool TREE, bool PROF>
+template <bool TREE, bool PROF, bool B2>
 void launch_coop3_t(const AttnArgs& p) {
-  MG_ALLOW_SMEM((attn_coop3_kernel<TREE, PROF>), Coop3Smem::BYTES);
-  MG_PREFER_SMEM((attn_coop3_kernel<TREE, PROF>));
+  MG_ALLOW_SMEM((attn_coop3_kernel<TREE, PROF, B2>), Coop3Smem::BYTES);
+  MG_PREFER_SMEM((attn_coop3_kernel<TREE, PROF, B2>));
   static const int full = [] {
     int dev = 0, sms = 0, occ = 0;
     C10_CUDA_CHECK(cudaGetDevice(&dev));
     C10_CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-    C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, attn_coop3_kernel<TREE, PROF>, ATT_WARPS * 32,
-                                                                 Coop3Smem::BYTES));
+    C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, attn_coop3_kernel<TREE, PROF, B2>,
+                                                                 ATT_WARPS * 32, Coop3Smem::BYTES));
     return std::min(C3_PMAX, std::max(occ, 1) * sms);
   }();
   const int pe = env_int("MG_ATTN_COOP3_P", 0);
-  launch(attn_coop3_kernel<TREE, PROF>, dim3(pe > 0 ? std::min(pe, C3_PMAX) : full), dim3(ATT_WARPS * 32),
+  launch(attn_coop3_kernel<TREE, PROF, B2>, dim3(pe > 0 ? std::min(pe, C3_PMAX) : full), dim3(ATT_WARPS * 32),
          Coop3Smem::BYTES, p);
 }
+// r13: MG_ATTN_COOP3_B2 (default 0: window r13 measured it x0.82-0.95 vs r6) the 2-barrier body, 0 the r6 body; same partials
 template <bool PROF>
 void launch_coop3(const AttnArgs& p) {
-  if (p.tmask != nullptr) launch_coop3_t<true, PROF>(p);
-  else launch_coop3_t<false, PROF>(p);
+  const bool b2 = env_int("MG_ATTN_COOP3_B2", 0) != 0;
+  if (p.tmask != nullptr) b2 ? launch_coop3_t<true, PROF, true>(p) : launch_coop3_t<true, PROF, false>(p);
+  else b2 ? launch_coop3_t<false, PROF, true>(p) : launch_coop3_t<false, PROF, false>(p);
 }
 
 template <int D, int QM, int KS, int HPG>
@@ -181,7 +240,7 @@ void run_attn(AttnArgs p, int ncta, int heads_y, int jz, const int32_t* row_cta,
         const int f8 = env_int("MG_ATTN_FP8", 0);
         if (f8 == 1 || f8 == 2) {
           TORCH_CHECK(p.window == 0, "attention fp8: global layers (no window)");
-          if (f8 == 1 && p.kv8_n > 0 && run_prefill8x(p, ncta, heads_y)) return;
+          if (f8 == 1 && p.kv8_n > 0 && run_prefill8x(p, ncta, heads_y, T)) return;
           if (f8 == 1) {
             MG_ALLOW_SMEM(attn_prefill8_kernel<true>, Pf8Smem<true>::BYTES);
             launch(attn_prefill8_kernel<true>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8Smem<true>::BYTES, p);
@@ -375,7 +434,8 @@ void attention(const Tensor& q, const OptT& gate, const Tensor& out, const OptT&
                 ring.has_value(), "attention sliding / drafter: shapes (16 or 4 q heads per kv head)");
     p.ring = optr<const __nv_bfloat16>(ring); p.R = int(ring->size(1)); p.SW = int(ring->size(2)); p.layer = int(layer);
     p.k_scr = optr<const __nv_bfloat16>(k_scr); p.v_scr = optr<const __nv_bfloat16>(v_scr);
-    p.block = kind == 3 ? 1 : 0;
+    // drafter r2 (MG_DR2_ATTN, default MG_DRAFTER_R2 = 1): 2 = rows before cta z (the anchor row) only set the key range
+    p.block = kind == 3 ? (env_int("MG_DR2_ATTN", env_int("MG_DRAFTER_R2", 1)) ? 2 : 1) : 0;
     if (nh == 16 * nkv) run_attn<128, QM_GQA, KS_RING, 16>(p, ncta, int(nkv), jz, optr<const int32_t>(row_cta), T, nh);
     else run_attn<128, QM_GQA, KS_RING, 4>(p, ncta, int(nkv), jz, optr<const int32_t>(row_cta), T, nh);
   } else {

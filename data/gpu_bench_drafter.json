@@ -1,0 +1,270 @@
+{
+ "rows": [
+  {
+   "name": "gemm dqkv T=16 decode vs best",
+   "old_us": 32.9,
+   "new_us": 21.8,
+   "variant": 769
+  },
+  {
+   "name": "gemm dqkv T=32 decode vs best",
+   "old_us": 49.8,
+   "new_us": 48.4,
+   "variant": 97
+  },
+  {
+   "name": "gemm dqkv T=64 decode vs best",
+   "old_us": 86.3,
+   "new_us": 74.7,
+   "variant": 97
+  },
+  {
+   "name": "gemm do T=16 decode vs best",
+   "old_us": 20.4,
+   "new_us": 13.7,
+   "variant": 897
+  },
+  {
+   "name": "gemm do T=32 decode vs best",
+   "old_us": 28.7,
+   "new_us": 28.1,
+   "variant": 97
+  },
+  {
+   "name": "gemm do T=64 decode vs best",
+   "old_us": 54.0,
+   "new_us": 46.3,
+   "variant": 97
+  },
+  {
+   "name": "gemm dgu T=16 decode vs best",
+   "old_us": 111.4,
+   "new_us": 110.6,
+   "variant": 17
+  },
+  {
+   "name": "gemm dgu T=32 decode vs best",
+   "old_us": 140.2,
+   "new_us": 136.7,
+   "variant": 65
+  },
+  {
+   "name": "gemm dgu T=64 decode vs best",
+   "old_us": 209.2,
+   "new_us": 191.7,
+   "variant": 97
+  },
+  {
+   "name": "gemm ddown T=16 decode vs best",
+   "old_us": 101.1,
+   "new_us": 76.6,
+   "variant": 897
+  },
+  {
+   "name": "gemm ddown T=32 decode vs best",
+   "old_us": 155.5,
+   "new_us": 153.9,
+   "variant": 97
+  },
+  {
+   "name": "gemm ddown T=64 decode vs best",
+   "old_us": 257.8,
+   "new_us": 226.1,
+   "variant": 97
+  },
+  {
+   "name": "gemm dlm T=15 decode vs best",
+   "old_us": 480.3,
+   "new_us": 477.6,
+   "variant": 17
+  },
+  {
+   "name": "gemm dlm T=30 decode vs best",
+   "old_us": 529.3,
+   "new_us": 529.3,
+   "variant": 1
+  },
+  {
+   "name": "gemm dlm T=60 decode vs best",
+   "old_us": 862.4,
+   "new_us": 861.3,
+   "variant": 65
+  },
+  {
+   "name": "gemm dfc T=4 decode vs best",
+   "old_us": 118.3,
+   "new_us": 97.3,
+   "variant": 897
+  },
+  {
+   "name": "gemm dfc T=8 decode vs best",
+   "old_us": 135.7,
+   "new_us": 107.2,
+   "variant": 769
+  },
+  {
+   "name": "gemm dfc T=16 decode vs best",
+   "old_us": 171.7,
+   "new_us": 131.1,
+   "variant": 769
+  },
+  {
+   "name": "gemm dfc T=32 decode vs best",
+   "old_us": 265.2,
+   "new_us": 259.3,
+   "variant": 97
+  },
+  {
+   "name": "gemm dfc T=64 decode vs best",
+   "old_us": 432.4,
+   "new_us": 374.3,
+   "variant": 97
+  },
+  {
+   "name": "gemm dkv T=4 decode vs best",
+   "old_us": 19.0,
+   "new_us": 13.2,
+   "variant": 897
+  },
+  {
+   "name": "gemm dkv T=8 decode vs best",
+   "old_us": 20.5,
+   "new_us": 13.4,
+   "variant": 897
+  },
+  {
+   "name": "gemm dkv T=16 decode vs best",
+   "old_us": 28.8,
+   "new_us": 15.0,
+   "variant": 897
+  },
+  {
+   "name": "gemm dkv T=32 decode vs best",
+   "old_us": 40.1,
+   "new_us": 40.0,
+   "variant": 769
+  },
+  {
+   "name": "gemm dkv T=64 decode vs best",
+   "old_us": 75.0,
+   "new_us": 64.4,
+   "variant": 97
+  },
+  {
+   "name": "dr2: top-16 A=1",
+   "old_us": 189.41,
+   "new_us": 36.85
+  },
+  {
+   "name": "dr2: walk A=1 (T 0.7, tree Z)",
+   "old_us": 186.02,
+   "new_us": 25.27
+  },
+  {
+   "name": "dr2: residual add + norm + fp32 copy A=1",
+   "old_us": 3.59,
+   "new_us": 3.51
+  },
+  {
+   "name": "dr2: q|k|v epilogue A=1",
+   "old_us": 11.14,
+   "new_us": 4.12
+  },
+  {
+   "name": "dr2: conv + bf16 copy A=1",
+   "old_us": 2.52,
+   "new_us": 1.44
+  },
+  {
+   "name": "dr2: drafter attention + combine A=1 (anchor row skipped)",
+   "old_us": 99.86,
+   "new_us": 55.16
+  },
+  {
+   "name": "dr2: top-16 A=4",
+   "old_us": 190.4,
+   "new_us": 76.71
+  },
+  {
+   "name": "dr2: walk A=4 (T 0.7, tree Z)",
+   "old_us": 194.99,
+   "new_us": 25.54
+  },
+  {
+   "name": "dr2: residual add + norm + fp32 copy A=4",
+   "old_us": 4.49,
+   "new_us": 3.62
+  },
+  {
+   "name": "dr2: q|k|v epilogue A=4",
+   "old_us": 16.15,
+   "new_us": 9.8
+  },
+  {
+   "name": "dr2: conv + bf16 copy A=4",
+   "old_us": 4.11,
+   "new_us": 2.88
+  },
+  {
+   "name": "dr2: drafter attention + combine A=4 (anchor row skipped)",
+   "old_us": 103.94,
+   "new_us": 59.48
+  },
+  {
+   "name": "r6: sampler greedy rows=1",
+   "old_us": 37.06,
+   "new_us": 5.45
+  },
+  {
+   "name": "r6: sampler T=1 top_p 0.95 rows=1",
+   "old_us": 1956.23,
+   "new_us": 116.78
+  },
+  {
+   "name": "r6: sampler greedy rows=16",
+   "old_us": 40.22,
+   "new_us": 11.91
+  },
+  {
+   "name": "r6: sampler T=1 top_p 0.95 rows=16",
+   "old_us": 1976.9,
+   "new_us": 242.76
+  },
+  {
+   "name": "r6: sampler greedy rows=32",
+   "old_us": 40.36,
+   "new_us": 18.63
+  },
+  {
+   "name": "r6: sampler T=1 top_p 0.95 rows=32",
+   "old_us": 1982.51,
+   "new_us": 403.86
+  }
+ ],
+ "variants": {
+  "dqkv:16": 769,
+  "dqkv:32": 97,
+  "dqkv:64": 97,
+  "do:16": 897,
+  "do:32": 97,
+  "do:64": 97,
+  "dgu:16": 17,
+  "dgu:32": 65,
+  "dgu:64": 97,
+  "ddown:16": 897,
+  "ddown:32": 97,
+  "ddown:64": 97,
+  "dlm:16": 17,
+  "dlm:32": 1,
+  "dlm:64": 65,
+  "dfc:8": 769,
+  "dfc:16": 769,
+  "dfc:32": 97,
+  "dfc:64": 97,
+  "dkv:8": 897,
+  "dkv:16": 897,
+  "dkv:32": 769,
+  "dkv:64": 97
+ },
+ "checks": []
+}

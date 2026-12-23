@@ -1,0 +1,162 @@
+{
+ "load": {
+  "ok": true,
+  "seconds": 8.8,
+  "result": {
+   "seconds": 8.8,
+   "weights_s": 5.8,
+   "pool_tokens": 2097152,
+   "graphs": 12,
+   "failed": {},
+   "capture_s": 0.3,
+   "bytes": {
+    "weights": 15675865344,
+    "drafter": 1870902272,
+    "workspace": 532550720,
+    "tables": 366564
+   },
+   "drafter": "CudaDrafter",
+   "drafter_graphs": 4,
+   "extend_graphs": 12,
+   "free_gib": 3.68,
+   "allocated_gib": 26.75,
+   "reserve": {
+    "rings": 421724160,
+    "workspace": 532550720,
+    "logits": 103448576,
+    "graphs": 268435456,
+    "drafter": 414257920
+   }
+  },
+  "free_gib": 3.68,
+  "peak_gib": null
+ },
+ "tokens": {
+  "ok": true,
+  "seconds": 0.2,
+  "result": [
+   {
+    "got": [
+     328,
+     19669,
+     200023,
+     10064,
+     2818,
+     17001,
+     1509,
+     10894
+    ],
+    "want": [
+     328,
+     19669,
+     200023,
+     10064,
+     2818,
+     17001,
+     1509,
+     10894
+    ],
+    "first_diff": null,
+    "gap": null,
+    "ok": true
+   },
+   {
+    "got": [
+     328,
+     19669,
+     200023,
+     3668,
+     373,
+     220,
+     1087,
+     492
+    ],
+    "want": [
+     328,
+     19669,
+     200023,
+     3668,
+     373,
+     220,
+     1087,
+     492
+    ],
+    "first_diff": null,
+    "gap": null,
+    "ok": true
+   }
+  ],
+  "free_gib": 3.68,
+  "peak_gib": 0.0
+ },
+ "batched": {
+  "ok": true,
+  "seconds": 2.1,
+  "result": {
+   "alone_eq_batched": [
+    true,
+    true,
+    true,
+    true
+   ],
+   "spec_eq_plain": true,
+   "replays": 46,
+   "host_sampled": 0
+  },
+  "free_gib": 3.68,
+  "peak_gib": 0.0
+ },
+ "decode": {
+  "ok": true,
+  "seconds": 4.0,
+  "result": {
+   "short B=1": {
+    "ms": 11.422,
+    "tok_s": 87.5,
+    "graph": true
+   },
+   "short B=2": {
+    "ms": 11.571,
+    "tok_s": 172.8,
+    "graph": true
+   },
+   "short B=4": {
+    "ms": 11.828,
+    "tok_s": 338.2,
+    "graph": true
+   },
+   "128k B=1": {
+    "ms": 11.859,
+    "tok_s": 84.3,
+    "graph": true
+   },
+   "128k B=2": {
+    "ms": 12.403,
+    "tok_s": 161.2,
+    "graph": true
+   },
+   "128k B=4": {
+    "ms": 13.375,
+    "tok_s": 299.1,
+    "graph": true
+   },
+   "1M B=1": {
+    "ms": 14.856,
+    "tok_s": 67.3,
+    "graph": true
+   },
+   "1M B=2": {
+    "ms": 17.796,
+    "tok_s": 112.4,
+    "graph": true
+   },
+   "1M B=4": {
+    "ms": 23.562,
+    "tok_s": 169.8,
+    "graph": true
+   }
+  },
+  "free_gib": 3.68,
+  "peak_gib": 0.0
+ }
+}

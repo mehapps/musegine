@@ -61,10 +61,10 @@ sys.path.insert(0, ROOT)
 FULL = dict(B=(1, 2, 4, 8), gen=256, plen=2048, restore=(61440, 256000), new=2048, agent0=61440, turns=6, tool=1536,
             spec_gen=256, long_spec=131072, prio=(61440, 20480, 200), image=1792, video_s=300, queue=(178000, 20000),
             needle=1_000_000, needle_mt=256, soak=int(os.environ.get('MG_B_SOAK_S', 1800)), slots=8,
-            cold=(65536, 262144, 524288, 1_040_000))
+            cold=(65536, 262144, 524288, 1_040_000), agentlong=(131072, 262144), suffix=(1, 64, 300, 1500))
 TINY = dict(B=(1, 2, 4), gen=6, plen=200, restore=(600, 1300), new=60, agent0=500, turns=3, tool=40, spec_gen=10,
             long_spec=900, prio=(900, 300, 30), image=112, video_s=2, queue=(900, 200), needle=2600, needle_mt=6, soak=20, slots=4,
-            cold=(600, 1300))
+            cold=(600, 1300), agentlong=(900,), suffix=(1, 30))
 TARGET = {'B4': 380, 'B8': 700, 'code': 200, 'prose': 145, 'tools': 450, 'reasoning': 440}
 WORDS = ('amber basalt cedar delta ember fjord granite harbor iris juniper kelp lumen meadow nectar onyx prairie quartz '
          'river sierra tundra umber valley willow xenon yarrow zephyr').split()
@@ -267,6 +267,40 @@ def agent(ctx):
         ids = ids + r.out + filler(tok, S['tool'], 200 + t)
 
 
+@step('agentlong', 3)
+def agentlong(ctx):
+    """r12: agent turns at 128k / 256k with short suffixes (1 / 64 / 300 / 1,500 tokens), the fp8 prefill key split
+    off vs on (MG_ATTN_KSPLIT 0 / 1, read per launch): same tokens and logprobs, TTFT of each. Each turn restores the
+    base prompt's end-of-generation park; its own end-of-prompt park is dropped before the other mode's run. Run with
+    the prod attention (MG_ATTN_FP8=1 MG_ATTN_FP8X=10): the split is an fp8-path change."""
+    S, eng, tok = ctx.S, ctx.eng, ctx.tok
+    for L in S['agentlong']:
+        base = filler(tok, L, 300 + L % 97)
+        r1 = requests_for(ctx, [base], 32, keep=True, min_tokens=8, bias={EOT: 1e4})[0]
+        drive(ctx, [r1])
+        check(r1.stats.get('finish_reason') == 'stop', 'base turn did not end naturally')
+        for n in S['suffix']:
+            ids, got, tt = base + r1.out + filler(tok, n, 400 + n), {}, {}
+            for ks in ('0', '1'):
+                old = os.environ.get('MG_ATTN_KSPLIT')
+                os.environ['MG_ATTN_KSPLIT'] = ks
+                try:
+                    w = requests_for(ctx, [ids], 16)[0]
+                    got[ks] = drive(ctx, [w])[w]
+                finally:
+                    if old is None:
+                        del os.environ['MG_ATTN_KSPLIT']
+                    else:
+                        os.environ['MG_ATTN_KSPLIT'] = old
+                for pk in [pk for pk in eng.pool.parks if pk.P == len(w.ids)]:
+                    eng.pool._drop_park(pk)
+                check(w.cached >= len(base), f'{L} + {n}: the base park was not restored (cached {w.cached})')
+                tt[ks] = (w.t_first - w.t_start, len(w.ids) - w.cached)
+            same(got['1'], got['0'], f'{L} + {n}: key split on vs off')
+            log(f'  {L} + {n}: suffix prefill {tt["1"][1]} rows, TTFT split off {tt["0"][0]:.3f} s, on {tt["1"][0]:.3f} s'
+                f' (x{tt["0"][0] / max(tt["1"][0], 1e-9):.2f})')
+
+
 def chats(tok):
     """Category prompts as chat token ids (no BOS: requests_for adds it), ending with the assistant header."""
     from chat.render import render
@@ -342,7 +376,8 @@ def spec_step(ctx):
         log(f'  spec B={B}: {rate(rs):.1f} tok/s aggregate')
     c = ctx.eng.m.cuda
     if c is not None:  # (the drafter rounds / extends replayed their graphs: no eager fallback mid-measurement)
-        log(f'  drafter rounds: {c.dreplays} graph replays, {c.deager} eager; extends: {c.ereplays} replays')
+        log(f'  drafter rounds: {c.dreplays} graph replays, {c.deager} eager; extends: {c.ereplays} replays; early '
+            f'extends (spec r6): {ctx.eng.early[0]} launched, {ctx.eng.early[1]} re-extended')
         if c.deager:
             log(f'  WARNING: {c.deager} drafter rounds ran eager (spec speeds understated): {c.failed}')
     long = filler(tok, S['long_spec'], 5) + cs['code']

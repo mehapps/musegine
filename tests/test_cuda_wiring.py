@@ -42,7 +42,7 @@ need_ck = pytest.mark.skipif(not os.path.isdir(tiny.REAL), reason='checkpoint (t
 def test_constants_match_extension():
     import musegine_ext as me
     for n in ('EPI_PLAIN', 'EPI_SWIGLU', 'EPI_SOFTCAP', 'GEMM_AUTO', 'GEMM_DECODE', 'GEMM_CUDA_CORE', 'GEMM_PREFILL',
-              'GEMM_PF_DEEP', 'GEMM_WS', 'ROWS_PLAIN', 'ROWS_SWIGLU', 'ATTN_GLOBAL', 'ATTN_SLIDING', 'G_GLOBAL', 'G_SLIDING'):
+              'GEMM_PF_DEEP', 'GEMM_WS', 'GEMM_WS_ON', 'ROWS_PLAIN', 'ROWS_SWIGLU', 'ATTN_GLOBAL', 'ATTN_SLIDING', 'G_GLOBAL', 'G_SLIDING'):
         assert getattr(model, n) == getattr(me, n), n
     assert (model.REPACK_W4A4, model.REPACK_W4A16) == (me.REPACK_W4A4, me.REPACK_W4A16)
     assert model.R - kvpool.W >= 2 * max(model.BUCKETS_W)  # verify rows never clobber a live ring slot
@@ -599,6 +599,25 @@ def test_emu_drafter_graphs_equal_eager(dengines):
     assert ta == tb and da == db and ra > 0 and ea_ > 0 and rb == eb == 0 and xb > 0
 
 
+def test_emu_drafter_r2_equals_old(dengines, monkeypatch):
+    """drafter r2 (ARCHITECTURE §8 "drafter r2"): the old round (MG_DRAFTER_R2=0: separate norm / copy ops, three
+    head_norm_rope + copies, torch walk, one-stage top-16) and the new one draft the same ids / conf and emit the same
+    tokens, batched, greedy and seeded, graphs and eager, with the tree's lattice scores on."""
+    specs = [(ids(120, 7), dict(temperature=0.0, max_tokens=10)), (ids(80, 8), dict(seed=3, max_tokens=10)),
+             (ids(60, 9), dict(temperature=0.7, seed=4, max_tokens=8))]
+    got = []
+    for r2 in ('0', '1'):
+        monkeypatch.setenv('MG_DRAFTER_R2', r2)
+        e = dengines('emu', tree=15)
+        rs = [rq(e, p, **sp) for p, sp in specs]
+        _, drafts, _ = drun(e, rs)
+        got.append(([r.out for r in rs], drafts, e.m.cuda.ops.calls.get('drafter_walk', 0),
+                    e.m.cuda.ops.calls.get('drafter_resnorm', 0)))
+    (ta, da, wa_, na), (tb, db, wb, nb) = got
+    assert ta == tb and da == db
+    assert wa_ == na == 0 and wb > 0 and nb > 0  # (the old path ran none of the new ops, the new path ran them)
+
+
 # Tree spec (ARCHITECTURE §8 "tree spec"): verify rows of a draft tree on the emulated CUDA path. Every token and every
 # logits row the sampler used equals plain decoding's (spec off): a tree row's attention reads the context plus its
 # own path (tmask -> index.h tree_key), RoPE at its depth, K / V at anchor + row, the kept path moved into place.
@@ -762,10 +781,11 @@ def test_emu_proj_fp8(engines, monkeypatch):
 
 
 @need_ck
-def test_emu_tree_spec_adapt_equals_plain(dengines, monkeypatch):
+@pytest.mark.parametrize('adapt_t', [False, True])
+def test_emu_tree_spec_adapt_equals_plain(dengines, monkeypatch, adapt_t):
     """spec r5 (MG_SPEC_ADAPT=1): a lone greedy request builds calibrated 31-node trees that the per-round cut verifies
-    as 32 or 16 rows (forced to alternate here, so both buckets run), a seeded one keeps the old shape: tokens and
-    logits rows == spec off, each alone."""
+    as 32 or 16 rows (forced to alternate here, so both buckets run), a seeded one keeps the old shape (spec r7,
+    MG_SPEC_ADAPT_T=1: the seeded one takes the cut too, uncalibrated): tokens and logits rows == spec off, alone."""
     specs = [[(ids(150, 1), dict(temperature=0.0, max_tokens=40))],
              [(ids(90, 2), dict(temperature=1.0, top_k=50, top_p=0.9, seed=11, max_tokens=14))]]
     refs = [_plain(dengines, s) for s in specs]
@@ -777,10 +797,14 @@ def test_emu_tree_spec_adapt_equals_plain(dengines, monkeypatch):
         sizes.append(m)
         return m
     monkeypatch.setattr(spec, 'ADAPT', True)
+    monkeypatch.setattr(spec, 'ADAPT_T', adapt_t)
     monkeypatch.setattr(spec, 'adapt_cut', cut)
     monkeypatch.setattr(spec.Gate, 'want', lambda self: True)  # (the tiny random drafter would turn itself off)
     monkeypatch.setattr(spec.Gate, 'pick', lambda self, conf, cap: (setattr(self, 'here', 1e9), min(cap, len(conf)))[1])
-    for s, ref in zip(specs, refs):
+    for i, (s, ref) in enumerate(zip(specs, refs)):
+        n0 = len(sizes)
         e, toks, rows = _tree_run(dengines, s)
         _same(ref, (toks, rows))
+        if i == 1:  # (the seeded request cuts only under ADAPT_T)
+            assert (len(sizes) > n0) == adapt_t, sizes[n0:]
     assert any(m > 15 for m in sizes) and any(m == 15 for m in sizes), sizes

@@ -34,7 +34,7 @@ def schemas():
     out = {}
     for name, args in re.findall(r'm\.def\("(\w+)\((.*?)\) -> \(\)"', re.sub(r'"\s*\n\s*"', '', src), re.S):
         out[name] = []
-        for a in args.split(','):
+        for a in filter(str.strip, args.split(',')):  # (xpf_clear: no arguments)
             a, dflt = (a.split('=') + [None])[:2]  # (trailing '=None' defaults: callers may leave them out)
             typ, nm = a.strip().rsplit(' ', 1)
             typ = re.sub(r'\([a-z]!\)', '', typ)
@@ -116,7 +116,9 @@ class Emu:
         impl = getattr(self, '_' + name)
 
         def call(*args):
-            args = args + (None,) * (len(self.sch[name]) - len(args))  # (defaults are all None)
+            # (trailing schema defaults: None, or an int / float literal)
+            args = args + tuple(None if len(a) < 3 or a[2] == 'None' else (float(a[2]) if '.' in a[2] else int(a[2]))
+                                for a in self.sch[name][len(args):])
             self._check(name, args)
             self.calls[name] = self.calls.get(name, 0) + 1
             if self._rec is not None:
@@ -147,7 +149,7 @@ class Emu:
         a = dict(zip([n for n, *_ in sch], args))
         for k in ('ids', 'pos', 'row_slot', 'row_flags', 'tbl', 'cta', 'row_cta', 'idx', 'top_k', 'ban', 'lp_k',
                   'token', 'tmask'):
-            if a.get(k) is not None and not (name == 'topk_rows' and k == 'ids'):  # (topk_rows: int64 ids)
+            if a.get(k) is not None and not (name in ('topk_rows', 'drafter_walk') and k == 'ids'):  # (int64 ids)
                 assert a[k].dtype == torch.int32, f'{name}({k}): int32 expected, got {a[k].dtype}'
         for k in ('seed', 'step', 'bias', 'counts', 'seen', 'bits') if name == 'sample' else ():
             if a.get(k) is not None:
@@ -172,6 +174,14 @@ class Emu:
                 off = (p - a) // dt.itemsize
                 return t.view(-1).view(dt)[off:off + n] if t.dtype != dt else t.view(-1)[off:off + n]
         raise AssertionError(f'sampler pointer {p:#x} is in no registered buffer')
+
+    # ------------------------------------------------------------- decode r6: L2 prefetch links (hints, no effect)
+    def _xpf_link(self, w, nw, nws, K, a4, mb, tail, own_mb):
+        assert nw is None or (nws is not None and nws.numel() * 8 == nw.numel() and K % 256 == 0 and
+                              nw.numel() % (K // 2) == 0), 'xpf_link: shapes'
+
+    def _xpf_clear(self):
+        pass
 
     # -------------------------------------------------------------------- weights
     def _unpack(self, t, kind, K, mp, half):
@@ -444,7 +454,8 @@ class Emu:
         elif f8:
             o = kref.attn_prefill_fp8(q[x0:x1], qp, k, v, kpos, gate=gate[x0:x1] if gate is not None else None,
                                       scale=scale, G=G, qk8=f8 == 1, fast=kref.attn_fp8_fast(),
-                                      i8=kref.attn_fp8_i8(), fast_pv=kref.attn_fp8_fast_pv())
+                                      i8=kref.attn_fp8_i8(), fast_pv=kref.attn_fp8_fast_pv(),
+                                      poly=kref.attn_fp8_poly(), cr=kref.attn_fp8_cr())
         else:
             o = kref.attention(q[x0:x1], qp, k, v, kpos, window=win,
                                gate=gate[x0:x1] if gate is not None else None, scale=scale)
@@ -483,8 +494,14 @@ class Emu:
 
     # -------------------------------------------------------------------- sampler
     def _sample(self, logits, temp, top_p, top_k, min_p, rep, freq, pres, seed, step, bias, counts, seen, bits, ban,
-                lp_k, token, thr, lp_tok, lp_ids, lp_val):
+                lp_k, token, thr, lp_tok, lp_ids, lp_val, ws=None, mode=0):
         V = logits.shape[1]
+        if ws is not None:  # (spec r6: the multi-CTA passes, same token / thr / logprobs; mode = rows' needs)
+            assert ws.numel() * ws.element_size() >= logits.shape[0] * 13000, 'sample: ws too small'
+            t, tp, tk = temp.float(), top_p.float(), top_k.long()
+            need = (int((t > 0).any()) | 2 * int(((t > 0) & (((tk > 0) & (tk < V)) | (tp < 1))).any())
+                    | 4 * int(((t > 0) & (tp < 1)).any()))
+            assert mode & need == need, f'sample: mode {mode} lacks {need}'  # (the host's flags cover every row)
         for r in range(logits.shape[0]):
             def ptr(t, n, dt):
                 return None if t is None or int(t[r]) == 0 else self._deref(int(t[r]), n, dt)
@@ -547,9 +564,16 @@ class Emu:
         out.copy_(torch.cat([kref.pixel_shuffle(x[j * hw:(j + 1) * hw], h, w) for j in range(t)]).to(BF))
 
     # -------------------------------------------------------------------- #11 drafter
-    def _drafter_conv(self, y, delta, base, out):
-        assert y.is_contiguous() and out.is_contiguous() and y.dtype == delta.dtype == base.dtype == torch.float32
-        out.copy_(kref.drafter_conv(y, delta, base))
+    def _drafter_conv(self, y, delta, base, out, out_bf=None):
+        assert out is not None or out_bf is not None, 'drafter_conv: out and / or out_bf'
+        assert y.is_contiguous() and y.dtype == delta.dtype == base.dtype == torch.float32
+        r = kref.drafter_conv(y, delta, base)
+        if out is not None:
+            assert out.is_contiguous() and out.dtype == torch.float32
+            out.copy_(r)
+        if out_bf is not None:  # (drafter r2: the conv's bf16 copy, the next GEMM's input)
+            assert out_bf.is_contiguous() and out_bf.dtype == BF
+            out_bf.copy_(r.to(BF))
 
     def _head_norm_rope(self, x, w, eps, inv, pos, out, out_f, ring, layer, kv, row_slot):
         """kref.drafter_qk (w, inv given; either may be absent: then that step is skipped) -> bf16 out / fp32 out_f /
@@ -578,17 +602,52 @@ class Emu:
         assert gu.dtype == torch.float32 and m.dtype == BF
         m.view(gu.shape[0], -1).copy_(kref.drafter_swiglu(gu, gu.shape[1] // 2))
 
-    def _topk_rows(self, logits, k, vals, ids):
+    def _topk_rows(self, logits, k, vals, ids, scratch=None):
         assert ids.dtype == torch.int64
+        if scratch is not None:  # (drafter r2: the two-stage kernels' workspace, >= B C 2 k u32, C <= 64 chunks)
+            assert scratch.numel() * scratch.element_size() >= logits.shape[0] * min(64, max(1, logits.shape[1] // 1024)) \
+                * 2 * k * 4, 'topk_rows: scratch too small'
         v, i = kref.selector_top(logits, k)
         vals.view(v.shape).copy_(v)
         ids.view(i.shape).copy_(i)
 
-    def _codebook_scores(self, u, g, pred_cb, succ_cb, pred_ids, cand_ids, S):
+    def _codebook_scores(self, u, g, pred_cb, succ_cb, pred_ids, cand_ids, S, x0=None):
         B, R = u.shape[0], g.shape[1]
         assert pred_cb.dtype == succ_cb.dtype == BF and pred_ids.dtype == cand_ids.dtype == torch.int64
+        if x0 is not None:  # (drafter r2: predecessors from x0 / the previous row's candidates; pred_ids not read)
+            assert x0.dtype == torch.int64 and B % 15 == 0 and x0.numel() >= B // 15
+            cv = cand_ids.view(B // 15, 15, 16)
+            pred_ids = torch.cat([x0[:B // 15].view(-1, 1, 1).expand(-1, 1, 16), cv[:, :-1]], 1).reshape(-1)
         S.view(B, 16, 16).copy_(kref.codebook_scores(u.view(B, 16), g, pred_cb[pred_ids.view(-1)].view(B, 16, R),
                                                      succ_cb[cand_ids.view(-1)].view(B, 16, R)))
+
+    def _drafter_walk(self, S, cand, seed, step, temp, ids, conf, Z):
+        A = ids.shape[0]
+        assert S.dtype == temp.dtype == conf.dtype == torch.float32 and ids.shape == (A, 15) and \
+            cand.dtype == seed.dtype == step.dtype == ids.dtype == torch.int64
+        kref.drafter_walk(S.view(A, 15, 16, 16), cand.view(A, 15, 16), seed, step, temp,
+                          torch.arange(15, device=S.device), ids, conf.view(A, 15),
+                          None if Z is None else Z.view(A, 15, 16, 16))
+
+    def _drafter_resnorm(self, x, res, gain, eps, first, h, hf):
+        assert x.dtype == res.dtype == gain.dtype == torch.float32 and h.dtype == BF
+        r, hh = kref.drafter_residual_norm(x, None if first else res, gain, eps)
+        res.copy_(r)
+        h.copy_(hh)
+        if hf is not None:
+            hf.copy_(hh.float())
+
+    def _drafter_qkv_post(self, qkv, qn, kn, eps, inv, pos, nq, nkv, qa, ka, va):
+        """head_norm_rope x 3 (q_norm + RoPE, k_norm + RoPE, plain cast) into the attention's 17-row groups."""
+        n = qkv.shape[0]
+        assert n % 16 == 0 and qkv.dtype == torch.float32 and pos.dtype == torch.int32
+        dst = torch.arange(n) + torch.arange(n) // 16 + 1
+        x = qkv.view(n, nq + 2 * nkv, 128)
+        for lo, hi, w, rot, out in ((0, nq, qn, True, qa), (nq, nq + nkv, kn, True, ka), (nq + nkv, nq + 2 * nkv, None,
+                                                                                         False, va)):
+            o = torch.empty(n, hi - lo, 128, dtype=BF)
+            self._head_norm_rope(x[:, lo:hi], w, eps, inv if rot else None, pos[:n], o, None, None, 0, 0, None)
+            out.view(-1, hi - lo, 128)[dst] = o
 
     # -------------------------------------------------------------------- pseudo-ops: device copy / add in a graph
     def copy_(self, dst, src):

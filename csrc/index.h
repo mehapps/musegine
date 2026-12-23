@@ -88,6 +88,18 @@ MG_HD void w4a16_scale_src(int64_t dst, int64_t K, int64_t* row, int64_t* byte) 
   *byte = kq * 16 + 4 * c + L % 4;
 }
 
+// decode r6 (cross-kernel L2 prefetch, MG_XPF): the 128-byte lines holding k-steps [s0, s0 + n) of row tile rt of a
+// repacked matrix with KS k-steps, from the buffer start: codes (512 B a step, both orders), scales W4A4 (64 B a step)
+// or W4A16 (256 B per 4 steps). Every line returned lies inside the buffer (it holds a byte of the range).
+MG_HD void xpf_lines(int64_t rt, int KS, int s0, int n, int a4, int scales, int64_t* first, int64_t* count) {
+  int64_t lo, hi;
+  if (!scales) lo = (rt * KS + s0) * 512, hi = lo + int64_t(n) * 512;
+  else if (a4) lo = (rt * KS + s0) * 64, hi = lo + int64_t(n) * 64;
+  else lo = (rt * (KS / 4) + s0 / 4) * 256, hi = (rt * (KS / 4) + (s0 + n - 1) / 4 + 1) * 256;
+  *first = lo / 128;
+  *count = n > 0 ? (hi - 1) / 128 - lo / 128 + 1 : 0;
+}
+
 // real k (within the 64-chunk) of A/B element (MMA step s, lane t, half q: 0 -> MMA-k 2t.., 1 -> 2t + 8..; e: 0/1)
 MG_HD int w4a16_real_k(int s, int t, int q, int e) { return 16 * t + 4 * s + 2 * q + e; }
 
@@ -148,6 +160,40 @@ MG_HD int c3_contrib(int u0, int u1, int U, int P) {  // CTAs holding units of [
   int n = 1;
   for (int u = u0 + 1; u <= u1; ++u) n += c3_lo(c3_cta(u, U, P), U, P) == u;
   return n;
+}
+
+// r12 (attn.cuh attn_prefill8pp_kernel GP, MG_ATTN_KSPLIT): a direct-mode fp8 prefill CTA's ng key groups of one
+// piece dealt to S splits (blockIdx.z), split s owning [gp_lo(s), gp_lo(s + 1)): contiguous, ascending, each group
+// once; every split non-empty when S <= ng.
+MG_HD int gp_lo(int s, int ng, int S) { return int(int64_t(s) * ng / S); }
+// fp32 floats of one warp's group state (16 rows x (128 o + m + l)): a partial slot, as the row_ws state
+constexpr int GP_STATE = 16 * (128 + 2);
+// Splits S for a call of C CTAs (ncta x nkv) over NG key groups at `slots` resident CTAs, a piece holding <= gmax
+// groups. The CTAs of a long-context call all take ~the same time (~86 us a group a CTA at fp8x 10: window kvl's
+// 2,040 rows at 128k, 3 waves), so a piece costs ceil(C S / slots) waves of a split's ceil(groups / S) groups; a
+// split call adds a fold launch per piece (~8 us) and the group states' round trip (T nkv GP_STATE x 4 B a group,
+// written and read, ~1.5 TB/s). S = 1 (the unsplit kernel) unless the model saves >= 10%; else the smallest S within
+// 5% of the best.
+MG_HD double gp_cost(int C, int slots, int NG, int gmax, int64_t T, int nkv, int S) {
+  const double tg = 86e-6, tl = 8e-6, bw = 1.5e12;
+  if (S <= 1) return double((C + slots - 1) / slots) * NG * tg;
+  const int np = (NG + gmax - 1) / gmax, gpc = (NG + np - 1) / np;
+  return double(np) * double((int64_t(C) * S + slots - 1) / slots) * double((gpc + S - 1) / S) * tg + np * tl +
+         double(NG) * double(T) * nkv * GP_STATE * 4.0 * 2.0 / bw;
+}
+MG_HD int gp_splits(int C, int slots, int NG, int gmax, int64_t T, int nkv) {
+  if (C < 1 || slots < 1 || NG < 2 || gmax < 2) return 1;
+  const int smax = (gmax < NG ? gmax : NG) < 32 ? (gmax < NG ? gmax : NG) : 32;
+  double tb = gp_cost(C, slots, NG, gmax, T, nkv, 1);
+  const double t1 = tb;
+  for (int S = 2; S <= smax; ++S) {
+    const double t = gp_cost(C, slots, NG, gmax, T, nkv, S);
+    tb = t < tb ? t : tb;
+  }
+  if (tb >= 0.9 * t1) return 1;
+  for (int S = 2; S <= smax; ++S)
+    if (gp_cost(C, slots, NG, gmax, T, nkv, S) <= 1.05 * tb) return S;
+  return 1;
 }
 
 // attention warp row r (0..15) -> token offset / head-in-group: GQA rows are 16 / hpg tokens x hpg heads (hpg 16

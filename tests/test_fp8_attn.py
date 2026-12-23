@@ -58,6 +58,33 @@ def test_chunked_equals_whole(qk8, fast, i8, fpv):
     assert torch.equal(torch.cat(parts).view(torch.int16), whole.view(torch.int16))
 
 
+@pytest.mark.parametrize('poly,cr', [(True, False), (True, True), (False, True)])
+def test_poly_cr_chunked_equals_whole(poly, cr):
+    """cold prefill r12 (fp8x 16 / 17): the poly / cr choices depend only on the row and its keys (sub-chunk fully
+    visible; the row's own running max), so chunk / CTA cuts don't change a bit."""
+    n = 2600
+    q, k, v, gate = _inputs(n, 2, nh=16, nkv=1)
+    pos = torch.arange(n)
+    kw = dict(G=2, fast=True, poly=poly, cr=cr)
+    whole = kref.attn_prefill_fp8(q, pos, k, v, pos, gate=gate, **kw)
+    parts = [kref.attn_prefill_fp8(q[a:b], pos[a:b], k[:b], v[:b], pos[:b], gate=gate[a:b], **kw)
+             for a, b in ((0, 1), (1, 511), (511, 1030), (1030, 2049), (2049, n))]
+    assert torch.equal(torch.cat(parts).view(torch.int16), whole.view(torch.int16))
+    assert not torch.equal(whole, kref.attn_prefill_fp8(q, pos, k, v, pos, gate=gate, G=2, fast=True))
+
+
+def test_ex2_poly():
+    """common.cuh ex2p's contract: max rel err vs 2^x <= 7.6e-5 over the softmax's range (x <= 8 + CR_TAU), under
+    f16's 2^-12; positive and tiny below -126 (P8 0, nothing next to l); integers exact up to c0's 7.2e-5."""
+    x = torch.linspace(-125.0, 8.0 + kref.CR_TAU, 2_000_001)
+    y = kref.ex2_poly(x).double()
+    rel = (y / torch.exp2(x.double()) - 1).abs().max().item()
+    assert rel < 7.6e-5, rel
+    lo = kref.ex2_poly(torch.tensor([-126.0, -127.0, -200.0, -1e30]))
+    assert (lo >= 0).all() and (lo < 2.0**-125).all() and kref.e4m3s(lo).float().eq(0).all()
+    assert 2.0 ** (8 + kref.CR_TAU) * (1 + 7.6e-5) < 448  # (cr: P never saturates e4m3)
+
+
 def test_close_to_bf16_contract():
     """A sanity bound (catches a scale or layout slip; the accuracy gate is the KL band in the fp8 window). fast (cold
     prefill r7: f16 QK^T sums, exp2) must land next to the fp32-accumulate contract, not just under the bound."""
@@ -78,6 +105,9 @@ def test_close_to_bf16_contract():
     # at seeds 3 / 7; fast_pv moves 4.8e-4 rel rms from fast, fast moved ~8e-4 from mode 1)
     assert rels['fast_pv'] < 1.02 * rels[True, True, False], rels
     assert rels[True, False, True] < rels[True, False, False], rels  # (i8: exact s32 sums, finer Q steps)
+    pc = kref.attn_prefill_fp8(q, pos, k, v, pos, gate=gate, fast=True, poly=True, cr=True).float()
+    rpc = ((pc - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()).item()
+    assert rpc < 1.02 * rels[True, True, False], (rpc, rels)  # (cold prefill r12: fp8x 16 next to 10)
 
 
 def test_fast_f16_scores_cannot_overflow():
@@ -114,9 +144,10 @@ def test_emu_equals_torch_path(ck, fp8):
     assert a.out == b.out and torch.equal(la[0], lb[0])
 
 
-@pytest.mark.parametrize('x', ['13'])
+@pytest.mark.parametrize('x', ['13', '16'])
 def test_emu_equals_torch_path_fp8x(ck, fp8, monkeypatch, x):
-    """MG_ATTN_FP8X=13 (cold prefill r9, kref fast_pv): the emulated CUDA path == the torch path, as above."""
+    """MG_ATTN_FP8X 13 (cold prefill r9, kref fast_pv) / 16 (r12, poly + cr): the emulated CUDA path == the torch
+    path, as above."""
     monkeypatch.setenv('MG_ATTN_FP8X', x)
     eng, cpu = mk(ck, device='emu'), mk(ck)
     p = ids(900, 11)
@@ -127,9 +158,10 @@ def test_emu_equals_torch_path_fp8x(ck, fp8, monkeypatch, x):
 
 def test_fp8x_numerics_follow_the_kernels(ck, fp8, monkeypatch):
     """The torch path takes each MG_ATTN_FP8X's numerics: 10 / 12 / 14 / 15 (r8 / r10, exact twins of 7) == 7,
-    9 / 11 == 3, 13 (fast P V) != 7, 7 != 3 (the last-row logits, fresh engines)."""
+    9 / 11 == 3, 13 (fast P V) != 7, 7 != 3, 16 / 17 (r12 poly / cr) != 7 and each other (the last-row logits, fresh
+    engines)."""
     p, got = ids(700, 12), {}
-    for x in ('3', '7', '9', '10', '11', '12', '13', '14', '15'):
+    for x in ('3', '7', '9', '10', '11', '12', '13', '14', '15', '16', '17'):
         monkeypatch.setenv('MG_ATTN_FP8X', x)
         eng = mk(ck)
         r = req(eng, p, max_tokens=1, temperature=0.0)
@@ -137,6 +169,8 @@ def test_fp8x_numerics_follow_the_kernels(ck, fp8, monkeypatch):
     assert all(torch.equal(got[x], got['7']) for x in ('10', '12', '14', '15'))
     assert torch.equal(got['9'], got['3']) and torch.equal(got['11'], got['3'])
     assert not torch.equal(got['7'], got['3']) and not torch.equal(got['13'], got['7'])
+    assert not torch.equal(got['16'], got['7']) and not torch.equal(got['17'], got['7'])
+    assert not torch.equal(got['16'], got['17'])
 
 
 def test_flag_is_live(ck, monkeypatch):

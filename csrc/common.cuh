@@ -138,6 +138,19 @@ __device__ __forceinline__ float ex2a(float x) {
   asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
   return y;
 }
+// cold prefill r12 (MG_ATTN_FP8X 16 / 17, kref.ex2_poly): 2^x on the FMA pipe, FlashAttention-4's split of the
+// softmax exps between MUFU and FMA. j = rint(x) by the 1.5 x 2^23 trick, f = x - j in [-0.5, 0.5] (exact), a
+// degree-3 minimax polynomial (max rel err 7.5e-5, under f16's 2^-12 and far under e4m3's 2^-4), j added to the
+// exponent bits. x is clamped at -126 (below, 2^x is 0 for e4m3 P and nothing next to l). Finite x only.
+constexpr float EX2P_C0 = 0.9999281167984009f, EX2P_C1 = 0.6932609677314758f, EX2P_C2 = 0.24261054396629333f,
+                EX2P_C3 = 0.05517132207751274f;
+__device__ __forceinline__ float ex2p(float x) {
+  x = fmaxf(x, -126.f);
+  const float t = __fadd_rn(x, 12582912.f);
+  const float f = __fsub_rn(x, __fsub_rn(t, 12582912.f));
+  const float p = __fmaf_rn(__fmaf_rn(__fmaf_rn(EX2P_C3, f, EX2P_C2), f, EX2P_C1), f, EX2P_C0);
+  return __int_as_float(__float_as_int(p) + (__float_as_int(t) << 23));  // (t's low bits = j + 2^22: << 23 = j << 23)
+}
 // mbarrier + bulk (non-tensor TMA) copy global -> this CTA's smem (sm_90+; cold prefill r7)
 __device__ __forceinline__ uint32_t smem_u32(const void* p) { return uint32_t(__cvta_generic_to_shared(p)); }
 __device__ __forceinline__ void mbar_init(uint64_t* bar, int count) {

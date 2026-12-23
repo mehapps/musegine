@@ -34,7 +34,8 @@ import torch
 # "draft": drafter round / plain step}, linear in ctx between measured contexts, clamped outside (ARCHITECTURE §8
 # "spec perf"). Without the file: window_spec #1's numbers (before the per-row verify CTAs).
 COPY_K, DRAFT_K = 31, 15
-COST_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'verify_cost.json')
+COST_FILE = os.environ.get('MG_VERIFY_COST') or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data',
+                                                              'verify_cost.json')  # (env: A/B windows)
 DEFAULT_COSTS = {'ratio': {'512:16': 1.82, '512:32': 2.77, '131072:16': 2.64, '131072:32': 4.47}, 'draft': 0.29}
 
 
@@ -270,6 +271,7 @@ class Spec:
         self.tree = None  # (parents, depths) of the last proposal when it is a tree (drafts in topological order)
         self.gram = None  # grammar.Drafts of this round's grammar state (the engine sets it; None: unconstrained)
         self.adapt = False  # spec r5: calibrated tree values (+ the per-round 15 / 31 cut when tree_n > 15); greedy
+        self.cal = True  # spec r7: adapt with calibrated values (greedy); False: the cut alone (T > 0, MG_SPEC_ADAPT_T)
 
     def prefill(self, taps=None, c=None):
         if self.st is not None:
@@ -310,7 +312,7 @@ class Spec:
                 if self.tree_n and d.z is not None and not self.fixed:  # tree spec: the lattice's best nodes
                     cut = (lambda v: adapt_cut(v, self.ctx)) if self.adapt and self.tree_n > 15 else None
                     ids, par, dep = tree(d.cand, d.z, min(self.tree_n, cap), gram=self.gram,
-                                         cal=CAL_W if self.adapt else None, cut=cut)
+                                         cal=CAL_W if self.adapt and self.cal else None, cut=cut)
                     self.tree = (par, dep)
                     return ids, None
                 ids = d.ids[:m]
@@ -409,6 +411,10 @@ def tree_size(B, ctx, cap=None, adapt=False):
 # 183 -> 192, tools 400 -> 411, reasoning 471 -> 480 tok/s; T > 0 rounds keep the uncalibrated shape (z carries the
 # target's noise, which the fit never saw). MG_SPEC_ADAPT=1 turns it on (default off until a window measures it).
 ADAPT = os.environ.get("MG_SPEC_ADAPT", "1") == "1"  # window spec5: code 259->266, prose 185->192, tools 397->441, B8 586->603
+# spec r7: sampled (T > 0) lone requests get the same 31-node tree + per-round 15 / 31 cut, on the uncalibrated values
+# (z carries the target's noise, which CAL_W never saw). Live-round replay of the greedy recordings: cut 31 vs 15 nodes
+# +4-14% tokens per round at ~equal tok/s greedy; T = 1 can't be replayed offline (no coupled noise), so the window decides.
+ADAPT_T = os.environ.get("MG_SPEC_ADAPT_T", "0") == "1"
 CAL_W = (0.7733, 0.0595, 0.0022, 0.4045, -0.9404, 0.5733, 0.2973, -0.2861, 1.0389)  # spec_eval.py adapt (8 + bias)
 # extra per-round host + extend of a 32-row tree vs a 16-row one, in plain steps (window decode: extend 0.456 vs
 # 0.34 ms, host 0.779 vs 0.711, of a 10.6 ms step)

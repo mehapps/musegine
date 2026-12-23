@@ -1,0 +1,951 @@
+{
+ "rows": [
+  {
+   "name": "r12: fp8x 10 prefill attn 1 rows at 32768",
+   "x": 10,
+   "rows": 1,
+   "ctx": 32768,
+   "old_us": 648.3,
+   "new_us": 106.9
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 4 rows at 32768",
+   "x": 10,
+   "rows": 4,
+   "ctx": 32768,
+   "old_us": 665.0,
+   "new_us": 123.8
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 64 rows at 32768",
+   "x": 10,
+   "rows": 64,
+   "ctx": 32768,
+   "old_us": 835.7,
+   "new_us": 173.2
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 100 rows at 32768",
+   "x": 10,
+   "rows": 100,
+   "ctx": 32768,
+   "old_us": 840.8,
+   "new_us": 270.4
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 300 rows at 32768",
+   "x": 10,
+   "rows": 300,
+   "ctx": 32768,
+   "old_us": 846.6,
+   "new_us": 479.8
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 512 rows at 32768",
+   "x": 10,
+   "rows": 512,
+   "ctx": 32768,
+   "old_us": 860.8,
+   "new_us": 859.7,
+   "new256_us": 860.0
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 1000 rows at 32768",
+   "x": 10,
+   "rows": 1000,
+   "ctx": 32768,
+   "old_us": 1732.9,
+   "new_us": 1732.9,
+   "new256_us": 1733.0
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 1512 rows at 32768",
+   "x": 10,
+   "rows": 1512,
+   "ctx": 32768,
+   "old_us": 2593.1,
+   "new_us": 2608.5,
+   "new256_us": 2608.7
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 2040 rows at 32768",
+   "x": 10,
+   "rows": 2040,
+   "ctx": 32768,
+   "old_us": 2684.7,
+   "new_us": 2685.4
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 1 rows at 131072",
+   "x": 10,
+   "rows": 1,
+   "ctx": 131072,
+   "old_us": 2596.6,
+   "new_us": 253.0
+  },
+  {
+   "name": "r12: fp8x 3 prefill attn 1 rows at 131072",
+   "x": 3,
+   "rows": 1,
+   "ctx": 131072,
+   "old_us": 3083.9,
+   "new_us": 298.4
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 4 rows at 131072",
+   "x": 10,
+   "rows": 4,
+   "ctx": 131072,
+   "old_us": 2636.2,
+   "new_us": 305.2
+  },
+  {
+   "name": "r12: fp8x 3 prefill attn 4 rows at 131072",
+   "x": 3,
+   "rows": 4,
+   "ctx": 131072,
+   "old_us": 3193.0,
+   "new_us": 353.0
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 64 rows at 131072",
+   "x": 10,
+   "rows": 64,
+   "ctx": 131072,
+   "old_us": 3307.5,
+   "new_us": 653.2
+  },
+  {
+   "name": "r12: fp8x 3 prefill attn 64 rows at 131072",
+   "x": 3,
+   "rows": 64,
+   "ctx": 131072,
+   "old_us": 4301.3,
+   "new_us": 792.0
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 100 rows at 131072",
+   "x": 10,
+   "rows": 100,
+   "ctx": 131072,
+   "old_us": 3312.5,
+   "new_us": 852.6
+  },
+  {
+   "name": "r12: fp8x 3 prefill attn 100 rows at 131072",
+   "x": 3,
+   "rows": 100,
+   "ctx": 131072,
+   "old_us": 4306.0,
+   "new_us": 1059.3
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 300 rows at 131072",
+   "x": 10,
+   "rows": 300,
+   "ctx": 131072,
+   "old_us": 3331.9,
+   "new_us": 1984.7
+  },
+  {
+   "name": "r12: fp8x 3 prefill attn 300 rows at 131072",
+   "x": 3,
+   "rows": 300,
+   "ctx": 131072,
+   "old_us": 4340.2,
+   "new_us": 2594.2
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 512 rows at 131072",
+   "x": 10,
+   "rows": 512,
+   "ctx": 131072,
+   "old_us": 3380.1,
+   "new_us": 3388.9,
+   "new256_us": 3388.7
+  },
+  {
+   "name": "r12: fp8x 3 prefill attn 512 rows at 131072",
+   "x": 3,
+   "rows": 512,
+   "ctx": 131072,
+   "old_us": 4406.5,
+   "new_us": 4411.9,
+   "new256_us": 4406.7
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 1000 rows at 131072",
+   "x": 10,
+   "rows": 1000,
+   "ctx": 131072,
+   "old_us": 6742.2,
+   "new_us": 6741.7,
+   "new256_us": 6741.3
+  },
+  {
+   "name": "r12: fp8x 3 prefill attn 1000 rows at 131072",
+   "x": 3,
+   "rows": 1000,
+   "ctx": 131072,
+   "old_us": 8774.7,
+   "new_us": 8801.3,
+   "new256_us": 8811.9
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 1512 rows at 131072",
+   "x": 10,
+   "rows": 1512,
+   "ctx": 131072,
+   "old_us": 10112.9,
+   "new_us": 10119.9,
+   "new256_us": 10115.8
+  },
+  {
+   "name": "r12: fp8x 3 prefill attn 1512 rows at 131072",
+   "x": 3,
+   "rows": 1512,
+   "ctx": 131072,
+   "old_us": 13168.8,
+   "new_us": 13147.4,
+   "new256_us": 13144.8
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 2040 rows at 131072",
+   "x": 10,
+   "rows": 2040,
+   "ctx": 131072,
+   "old_us": 10250.7,
+   "new_us": 10437.8
+  },
+  {
+   "name": "r12: fp8x 3 prefill attn 2040 rows at 131072",
+   "x": 3,
+   "rows": 2040,
+   "ctx": 131072,
+   "old_us": 13633.8,
+   "new_us": 13837.9
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 1 rows at 262144",
+   "x": 10,
+   "rows": 1,
+   "ctx": 262144,
+   "old_us": 5161.6,
+   "new_us": 493.2
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 4 rows at 262144",
+   "x": 10,
+   "rows": 4,
+   "ctx": 262144,
+   "old_us": 5261.1,
+   "new_us": 584.8
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 64 rows at 262144",
+   "x": 10,
+   "rows": 64,
+   "ctx": 262144,
+   "old_us": 6588.0,
+   "new_us": 1260.1
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 100 rows at 262144",
+   "x": 10,
+   "rows": 100,
+   "ctx": 262144,
+   "old_us": 6593.2,
+   "new_us": 1662.9
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 300 rows at 262144",
+   "x": 10,
+   "rows": 300,
+   "ctx": 262144,
+   "old_us": 6636.1,
+   "new_us": 3606.4
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 512 rows at 262144",
+   "x": 10,
+   "rows": 512,
+   "ctx": 262144,
+   "old_us": 6726.4,
+   "new_us": 6733.0,
+   "new256_us": 6734.4
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 1000 rows at 262144",
+   "x": 10,
+   "rows": 1000,
+   "ctx": 262144,
+   "old_us": 13332.3,
+   "new_us": 13329.1,
+   "new256_us": 13332.1
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 1512 rows at 262144",
+   "x": 10,
+   "rows": 1512,
+   "ctx": 262144,
+   "old_us": 20107.5,
+   "new_us": 20104.3,
+   "new256_us": 20113.7
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 2040 rows at 262144",
+   "x": 10,
+   "rows": 2040,
+   "ctx": 262144,
+   "old_us": 21087.6,
+   "new_us": 21057.6
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 1 rows at 524288",
+   "x": 10,
+   "rows": 1,
+   "ctx": 524288,
+   "old_us": 10292.1,
+   "new_us": 963.6
+  },
+  {
+   "name": "r12: fp8x 3 prefill attn 1 rows at 524288",
+   "x": 3,
+   "rows": 1,
+   "ctx": 524288,
+   "old_us": 12251.4,
+   "new_us": 1158.0
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 4 rows at 524288",
+   "x": 10,
+   "rows": 4,
+   "ctx": 524288,
+   "old_us": 10489.8,
+   "new_us": 1139.8
+  },
+  {
+   "name": "r12: fp8x 3 prefill attn 4 rows at 524288",
+   "x": 3,
+   "rows": 4,
+   "ctx": 524288,
+   "old_us": 12705.1,
+   "new_us": 1345.1
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 64 rows at 524288",
+   "x": 10,
+   "rows": 64,
+   "ctx": 524288,
+   "old_us": 13135.8,
+   "new_us": 2507.8
+  },
+  {
+   "name": "r12: fp8x 3 prefill attn 64 rows at 524288",
+   "x": 3,
+   "rows": 64,
+   "ctx": 524288,
+   "old_us": 17145.4,
+   "new_us": 3041.6
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 100 rows at 524288",
+   "x": 10,
+   "rows": 100,
+   "ctx": 524288,
+   "old_us": 13146.9,
+   "new_us": 3318.0
+  },
+  {
+   "name": "r12: fp8x 3 prefill attn 100 rows at 524288",
+   "x": 3,
+   "rows": 100,
+   "ctx": 524288,
+   "old_us": 17147.1,
+   "new_us": 4158.3
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 300 rows at 524288",
+   "x": 10,
+   "rows": 300,
+   "ctx": 524288,
+   "old_us": 13229.6,
+   "new_us": 7096.4
+  },
+  {
+   "name": "r12: fp8x 3 prefill attn 300 rows at 524288",
+   "x": 3,
+   "rows": 300,
+   "ctx": 524288,
+   "old_us": 17247.0,
+   "new_us": 9167.9
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 512 rows at 524288",
+   "x": 10,
+   "rows": 512,
+   "ctx": 524288,
+   "old_us": 13483.0,
+   "new_us": 13482.3,
+   "new256_us": 13486.1
+  },
+  {
+   "name": "r12: fp8x 3 prefill attn 512 rows at 524288",
+   "x": 3,
+   "rows": 512,
+   "ctx": 524288,
+   "old_us": 17568.4,
+   "new_us": 17567.8,
+   "new256_us": 17565.8
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 1000 rows at 524288",
+   "x": 10,
+   "rows": 1000,
+   "ctx": 524288,
+   "old_us": 26834.7,
+   "new_us": 26835.8,
+   "new256_us": 26833.9
+  },
+  {
+   "name": "r12: fp8x 3 prefill attn 1000 rows at 524288",
+   "x": 3,
+   "rows": 1000,
+   "ctx": 524288,
+   "old_us": 34885.0,
+   "new_us": 34924.5,
+   "new256_us": 34835.6
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 1512 rows at 524288",
+   "x": 10,
+   "rows": 1512,
+   "ctx": 524288,
+   "old_us": 39875.4,
+   "new_us": 40108.9,
+   "new256_us": 40115.1
+  },
+  {
+   "name": "r12: fp8x 3 prefill attn 1512 rows at 524288",
+   "x": 3,
+   "rows": 1512,
+   "ctx": 524288,
+   "old_us": 52150.8,
+   "new_us": 52241.9,
+   "new256_us": 52103.3
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 2040 rows at 524288",
+   "x": 10,
+   "rows": 2040,
+   "ctx": 524288,
+   "old_us": 42362.2,
+   "new_us": 42413.9
+  },
+  {
+   "name": "r12: fp8x 3 prefill attn 2040 rows at 524288",
+   "x": 3,
+   "rows": 2040,
+   "ctx": 524288,
+   "old_us": 55251.0,
+   "new_us": 55316.4
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 1 rows at 1046528",
+   "x": 10,
+   "rows": 1,
+   "ctx": 1046528,
+   "old_us": 20527.8,
+   "new_us": 1268.4
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 4 rows at 1046528",
+   "x": 10,
+   "rows": 4,
+   "ctx": 1046528,
+   "old_us": 20951.1,
+   "new_us": 1623.8
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 64 rows at 1046528",
+   "x": 10,
+   "rows": 64,
+   "ctx": 1046528,
+   "old_us": 26243.9,
+   "new_us": 4937.1
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 100 rows at 1046528",
+   "x": 10,
+   "rows": 100,
+   "ctx": 1046528,
+   "old_us": 26255.2,
+   "new_us": 5926.9
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 300 rows at 1046528",
+   "x": 10,
+   "rows": 300,
+   "ctx": 1046528,
+   "old_us": 26350.7,
+   "new_us": 14258.5
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 512 rows at 1046528",
+   "x": 10,
+   "rows": 512,
+   "ctx": 1046528,
+   "old_us": 26843.9,
+   "new_us": 26844.0,
+   "new256_us": 26841.2
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 1000 rows at 1046528",
+   "x": 10,
+   "rows": 1000,
+   "ctx": 1046528,
+   "old_us": 53516.4,
+   "new_us": 45312.8,
+   "new256_us": 44938.8
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 1512 rows at 1046528",
+   "x": 10,
+   "rows": 1512,
+   "ctx": 1046528,
+   "old_us": 80030.3,
+   "new_us": 80026.2,
+   "new256_us": 80047.1
+  },
+  {
+   "name": "r12: fp8x 10 prefill attn 2040 rows at 1046528",
+   "x": 10,
+   "rows": 2040,
+   "ctx": 1046528,
+   "old_us": 84923.8,
+   "new_us": 84961.8
+  }
+ ],
+ "checks": [
+  {
+   "label": "r12: fp8x 10 prefill attn 1 rows at 32768: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 4 rows at 32768: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 64 rows at 32768: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 100 rows at 32768: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 300 rows at 32768: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 512 rows at 32768: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 512 rows at 32768: new256 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 1000 rows at 32768: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 1000 rows at 32768: new256 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 1512 rows at 32768: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 1512 rows at 32768: new256 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 2040 rows at 32768: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 1 rows at 131072: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 3 prefill attn 1 rows at 131072: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 4 rows at 131072: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 3 prefill attn 4 rows at 131072: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 64 rows at 131072: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 3 prefill attn 64 rows at 131072: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 100 rows at 131072: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 3 prefill attn 100 rows at 131072: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 300 rows at 131072: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 3 prefill attn 300 rows at 131072: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 512 rows at 131072: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 512 rows at 131072: new256 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 3 prefill attn 512 rows at 131072: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 3 prefill attn 512 rows at 131072: new256 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 1000 rows at 131072: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 1000 rows at 131072: new256 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 3 prefill attn 1000 rows at 131072: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 3 prefill attn 1000 rows at 131072: new256 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 1512 rows at 131072: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 1512 rows at 131072: new256 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 3 prefill attn 1512 rows at 131072: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 3 prefill attn 1512 rows at 131072: new256 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 2040 rows at 131072: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 3 prefill attn 2040 rows at 131072: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 1 rows at 262144: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 4 rows at 262144: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 64 rows at 262144: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 100 rows at 262144: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 300 rows at 262144: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 512 rows at 262144: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 512 rows at 262144: new256 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 1000 rows at 262144: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 1000 rows at 262144: new256 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 1512 rows at 262144: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 1512 rows at 262144: new256 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 2040 rows at 262144: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 1 rows at 524288: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 3 prefill attn 1 rows at 524288: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 4 rows at 524288: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 3 prefill attn 4 rows at 524288: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 64 rows at 524288: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 3 prefill attn 64 rows at 524288: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 100 rows at 524288: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 3 prefill attn 100 rows at 524288: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 300 rows at 524288: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 3 prefill attn 300 rows at 524288: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 512 rows at 524288: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 512 rows at 524288: new256 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 3 prefill attn 512 rows at 524288: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 3 prefill attn 512 rows at 524288: new256 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 1000 rows at 524288: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 1000 rows at 524288: new256 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 3 prefill attn 1000 rows at 524288: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 3 prefill attn 1000 rows at 524288: new256 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 1512 rows at 524288: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 1512 rows at 524288: new256 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 3 prefill attn 1512 rows at 524288: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 3 prefill attn 1512 rows at 524288: new256 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 2040 rows at 524288: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 3 prefill attn 2040 rows at 524288: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 1 rows at 1046528: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 4 rows at 1046528: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 64 rows at 1046528: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 100 rows at 1046528: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 300 rows at 1046528: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 512 rows at 1046528: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 512 rows at 1046528: new256 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 1000 rows at 1046528: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 1000 rows at 1046528: new256 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 1512 rows at 1046528: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 1512 rows at 1046528: new256 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r12: fp8x 10 prefill attn 2040 rows at 1046528: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  }
+ ]
+}

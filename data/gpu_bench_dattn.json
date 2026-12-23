@@ -5,155 +5,175 @@
    "B": 1,
    "ctx": 131072,
    "gl": 1,
-   "old_us": 98.05,
-   "new_us": 47.04,
-   "old_tbs": 0.385,
-   "new_tbs": 0.803
+   "old_us": 97.54,
+   "r6_us": 45.74,
+   "new_us": 50.33,
+   "old_tbs": 0.387,
+   "new_tbs": 0.75
   },
   {
    "name": "global decode attn ctx 131072 B=2",
    "B": 2,
    "ctx": 131072,
    "gl": 1,
-   "old_us": 93.04,
-   "new_us": 87.43,
-   "old_tbs": 0.811,
-   "new_tbs": 0.864
+   "old_us": 93.23,
+   "r6_us": 87.04,
+   "new_us": 94.04,
+   "old_tbs": 0.81,
+   "new_tbs": 0.803
   },
   {
    "name": "global decode attn ctx 131072 B=4",
    "B": 4,
    "ctx": 131072,
    "gl": 1,
-   "old_us": 162.56,
-   "new_us": 144.2,
-   "old_tbs": 0.929,
-   "new_tbs": 1.047
+   "old_us": 162.44,
+   "r6_us": 143.29,
+   "new_us": 158.95,
+   "old_tbs": 0.93,
+   "new_tbs": 0.95
   },
   {
    "name": "global decode attn ctx 524288 B=1",
    "B": 1,
    "ctx": 524288,
    "gl": 1,
-   "old_us": 169.91,
-   "new_us": 146.24,
-   "old_tbs": 0.889,
-   "new_tbs": 1.033
+   "old_us": 169.52,
+   "r6_us": 144.88,
+   "new_us": 163.55,
+   "old_tbs": 0.891,
+   "new_tbs": 0.923
   },
   {
    "name": "global decode attn ctx 524288 B=2",
    "B": 2,
    "ctx": 524288,
    "gl": 1,
-   "old_us": 318.32,
-   "new_us": 267.32,
-   "old_tbs": 0.949,
-   "new_tbs": 1.13
+   "old_us": 318.43,
+   "r6_us": 256.98,
+   "new_us": 308.01,
+   "old_tbs": 0.948,
+   "new_tbs": 0.98
   },
   {
    "name": "global decode attn ctx 524288 B=4",
    "B": 4,
    "ctx": 524288,
    "gl": 1,
-   "old_us": 570.47,
-   "new_us": 508.7,
-   "old_tbs": 1.059,
-   "new_tbs": 1.187
+   "old_us": 568.76,
+   "r6_us": 499.63,
+   "new_us": 584.39,
+   "old_tbs": 1.062,
+   "new_tbs": 1.034
   },
   {
    "name": "global decode attn ctx 1048512 B=1",
    "B": 1,
    "ctx": 1048512,
    "gl": 1,
-   "old_us": 332.25,
-   "new_us": 277.96,
-   "old_tbs": 0.909,
-   "new_tbs": 1.086
+   "old_us": 331.93,
+   "r6_us": 267.16,
+   "new_us": 314.3,
+   "old_tbs": 0.91,
+   "new_tbs": 0.961
   },
   {
    "name": "global decode attn ctx 1048512 B=2",
    "B": 2,
    "ctx": 1048512,
    "gl": 1,
-   "old_us": 587.47,
-   "new_us": 512.88,
-   "old_tbs": 1.028,
-   "new_tbs": 1.178
+   "old_us": 588.92,
+   "r6_us": 495.88,
+   "new_us": 591.9,
+   "old_tbs": 1.026,
+   "new_tbs": 1.02
   },
   {
    "name": "global decode attn ctx 1048512 B=4",
    "B": 4,
    "ctx": 1048512,
    "gl": 1,
-   "old_us": 1026.58,
-   "new_us": 989.81,
-   "old_tbs": 1.177,
-   "new_tbs": 1.22
+   "old_us": 1022.35,
+   "r6_us": 953.55,
+   "new_us": 1156.25,
+   "old_tbs": 1.181,
+   "new_tbs": 1.045
   },
   {
    "name": "global decode attn ctx 8192 B=1",
    "B": 1,
    "ctx": 8192,
    "gl": 1,
-   "old_us": 102.55,
-   "new_us": 26.23,
+   "old_us": 102.72,
+   "r6_us": 25.79,
+   "new_us": 30.5,
    "old_tbs": 0.023,
-   "new_tbs": 0.09
+   "new_tbs": 0.077
   },
   {
    "name": "global decode attn ctx 32768 B=1",
    "B": 1,
    "ctx": 32768,
    "gl": 1,
-   "old_us": 96.95,
-   "new_us": 21.09,
+   "old_us": 97.57,
+   "r6_us": 20.76,
+   "new_us": 24.96,
    "old_tbs": 0.097,
-   "new_tbs": 0.448
+   "new_tbs": 0.378
   },
   {
    "name": "global decode attn ctx 131072 B=1 (Gl 13)",
    "B": 1,
    "ctx": 131072,
    "gl": 13,
-   "old_us": 93.61,
-   "new_us": 58.4,
+   "old_us": 93.7,
+   "r6_us": 59.79,
+   "new_us": 63.26,
    "old_tbs": 0.403,
-   "new_tbs": 0.646
+   "new_tbs": 0.597
   },
   {
    "name": "global decode attn ctx 1048512 B=1 (Gl 13)",
    "B": 1,
    "ctx": 1048512,
    "gl": 13,
-   "old_us": 397.14,
-   "new_us": 385.81,
-   "old_tbs": 0.76,
-   "new_tbs": 0.783
+   "old_us": 400.1,
+   "r6_us": 389.6,
+   "new_us": 386.02,
+   "old_tbs": 0.755,
+   "new_tbs": 0.782
   },
   {
    "name": "global decode attn ctx 131072 B=1 (Gl 13 layer-major)",
    "B": 1,
    "ctx": 131072,
    "gl": -13,
-   "old_us": 100.06,
-   "new_us": 46.8,
-   "old_tbs": 0.377,
-   "new_tbs": 0.807
+   "old_us": 100.29,
+   "r6_us": 45.55,
+   "new_us": 50.09,
+   "old_tbs": 0.376,
+   "new_tbs": 0.754
   },
   {
    "name": "global decode attn ctx 1048512 B=1 (Gl 13 layer-major)",
    "B": 1,
    "ctx": 1048512,
    "gl": -13,
-   "old_us": 337.3,
-   "new_us": 281.8,
-   "old_tbs": 0.895,
-   "new_tbs": 1.072
+   "old_us": 339.03,
+   "r6_us": 268.88,
+   "new_us": 315.48,
+   "old_tbs": 0.891,
+   "new_tbs": 0.957
   }
  ],
  "checks": [
   {
    "label": "global decode attn ctx 131072 B=1: old == coop",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "global decode attn ctx 131072 B=1: r6 == coop",
    "ok": true,
    "detail": "bit-exact"
   },
@@ -168,12 +188,22 @@
    "detail": "bit-exact"
   },
   {
+   "label": "global decode attn ctx 131072 B=2: r6 == coop",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
    "label": "global decode attn ctx 131072 B=2: new == coop",
    "ok": true,
    "detail": "bit-exact"
   },
   {
    "label": "global decode attn ctx 131072 B=4: old == coop",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "global decode attn ctx 131072 B=4: r6 == coop",
    "ok": true,
    "detail": "bit-exact"
   },
@@ -188,12 +218,22 @@
    "detail": "bit-exact"
   },
   {
+   "label": "global decode attn ctx 524288 B=1: r6 == coop",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
    "label": "global decode attn ctx 524288 B=1: new == coop",
    "ok": true,
    "detail": "bit-exact"
   },
   {
    "label": "global decode attn ctx 524288 B=2: old == coop",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "global decode attn ctx 524288 B=2: r6 == coop",
    "ok": true,
    "detail": "bit-exact"
   },
@@ -208,12 +248,22 @@
    "detail": "bit-exact"
   },
   {
+   "label": "global decode attn ctx 524288 B=4: r6 == coop",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
    "label": "global decode attn ctx 524288 B=4: new == coop",
    "ok": true,
    "detail": "bit-exact"
   },
   {
    "label": "global decode attn ctx 1048512 B=1: old == coop",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "global decode attn ctx 1048512 B=1: r6 == coop",
    "ok": true,
    "detail": "bit-exact"
   },
@@ -228,12 +278,22 @@
    "detail": "bit-exact"
   },
   {
+   "label": "global decode attn ctx 1048512 B=2: r6 == coop",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
    "label": "global decode attn ctx 1048512 B=2: new == coop",
    "ok": true,
    "detail": "bit-exact"
   },
   {
    "label": "global decode attn ctx 1048512 B=4: old == coop",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "global decode attn ctx 1048512 B=4: r6 == coop",
    "ok": true,
    "detail": "bit-exact"
   },
@@ -248,12 +308,22 @@
    "detail": "bit-exact"
   },
   {
+   "label": "global decode attn ctx 8192 B=1: r6 == coop",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
    "label": "global decode attn ctx 8192 B=1: new == coop",
    "ok": true,
    "detail": "bit-exact"
   },
   {
    "label": "global decode attn ctx 32768 B=1: old == coop",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "global decode attn ctx 32768 B=1: r6 == coop",
    "ok": true,
    "detail": "bit-exact"
   },
@@ -268,12 +338,22 @@
    "detail": "bit-exact"
   },
   {
+   "label": "global decode attn ctx 131072 B=1 (Gl 13): r6 == coop",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
    "label": "global decode attn ctx 131072 B=1 (Gl 13): new == coop",
    "ok": true,
    "detail": "bit-exact"
   },
   {
    "label": "global decode attn ctx 1048512 B=1 (Gl 13): old == coop",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "global decode attn ctx 1048512 B=1 (Gl 13): r6 == coop",
    "ok": true,
    "detail": "bit-exact"
   },
@@ -288,12 +368,22 @@
    "detail": "bit-exact"
   },
   {
+   "label": "global decode attn ctx 131072 B=1 (Gl 13 layer-major): r6 == coop",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
    "label": "global decode attn ctx 131072 B=1 (Gl 13 layer-major): new == coop",
    "ok": true,
    "detail": "bit-exact"
   },
   {
    "label": "global decode attn ctx 1048512 B=1 (Gl 13 layer-major): old == coop",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "global decode attn ctx 1048512 B=1 (Gl 13 layer-major): r6 == coop",
    "ok": true,
    "detail": "bit-exact"
   },

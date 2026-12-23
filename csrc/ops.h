@@ -33,8 +33,8 @@ inline bool pdl_enabled() {
 // decode r4: MG_GEMM_WS=0 the old W4A16 decode kernel for the GEMM_WS variant bit, MG_PDL_EARLY_COMB=1 the decode
 // combine releases o_proj after its PDL wait (default 2: before it).
 // fp8 prefill attention (default off, KL-gated): MG_ATTN_FP8=1 the global prefill rows' QK^T and P V in e4m3, 2 P V only.
-// cold prefill: MG_ATTN_FP8X (mode 1 with a kvs table) 3 ping-pong (default), 0-12 the variants listed in
-// ops_attn.cu run_prefill8x (7 / 8 / 10 / 12 their own numerics); MG_KV8_MB its e4m3 K / V scratch (default 64).
+// cold prefill: MG_ATTN_FP8X (mode 1 with a kvs table) 3 ping-pong (default), 0-17 the variants listed in
+// ops_attn.cu run_prefill8x (7 / 8 / 10 / 13 / 16 / 17 their own numerics); MG_KV8_MB its e4m3 K / V scratch (default 64).
 inline int env_int(const char* name, int def) {
   const char* e = std::getenv(name);
   return e && *e ? std::atoi(e) : def;
@@ -92,6 +92,9 @@ inline T* optr(const OptT& t) {
 
 // ---- ops (signatures match the schemas in reg.cpp)
 void repack(const Tensor& src, const Tensor& dst, int64_t kind, int64_t K, int64_t map, int64_t half);
+void xpf_link(const Tensor& w, const OptT& nw, const OptT& nws, int64_t K, int64_t a4, int64_t mb, int64_t tail,
+              int64_t own_mb);  // decode r6 (MG_XPF)
+void xpf_clear();
 void gemm_w4a4(const Tensor& w, const Tensor& ws, const Tensor& a, const Tensor& as, const Tensor& gs, double ws2,
                int64_t epi, const Tensor& out, const OptT& amax, int64_t variant);
 void gemm_w4a16(const Tensor& w, const Tensor& ws, const Tensor& x, double ws2, double softcap, int64_t epi,
@@ -139,7 +142,7 @@ void sample(const Tensor& logits, const Tensor& temp, const Tensor& top_p, const
             const Tensor& rep, const Tensor& freq, const Tensor& pres, const Tensor& seed, const Tensor& step,
             const OptT& bias, const OptT& counts, const OptT& seen, const OptT& bits, const OptT& ban,
             const OptT& lp_k, const Tensor& token, const OptT& thr, const OptT& lp_tok, const OptT& lp_ids,
-            const OptT& lp_val);
+            const OptT& lp_val, const OptT& ws, int64_t mode);
 
 void dequant_mxfp8(const Tensor& w, const Tensor& e8, const Tensor& out);
 void dequant_nvfp4(const Tensor& c, const Tensor& s, const Tensor& out);
@@ -153,13 +156,20 @@ void vit_qkv_post(const Tensor& qkv, const Tensor& cos_t, const Tensor& sin_t, i
 void video_pool(const Tensor& x, int64_t t, int64_t h, int64_t w, const Tensor& out);
 void pixel_shuffle(const Tensor& x, int64_t t, int64_t h, int64_t w, const Tensor& out);
 
-void drafter_conv(const Tensor& y, const Tensor& delta, const Tensor& base, const Tensor& out);
+void drafter_conv(const Tensor& y, const Tensor& delta, const Tensor& base, const OptT& out, const OptT& out_bf);
 void head_norm_rope(const Tensor& x, const OptT& w, double eps, const OptT& inv, const Tensor& pos, const OptT& out,
                     const OptT& out_f, const OptT& ring, int64_t layer, int64_t kv, const OptT& row_slot);
 void drafter_embed(const Tensor& ids, const Tensor& codes, const Tensor& scales, double ws2, const Tensor& x);
 void swiglu_bf16(const Tensor& gu, const Tensor& m);
-void topk_rows(const Tensor& logits, int64_t k, const Tensor& vals, const Tensor& ids);
+void topk_rows(const Tensor& logits, int64_t k, const Tensor& vals, const Tensor& ids, const OptT& scratch);
 void codebook_scores(const Tensor& u, const Tensor& g, const Tensor& pred_cb, const Tensor& succ_cb,
-                     const Tensor& pred_ids, const Tensor& cand_ids, const Tensor& S);
+                     const Tensor& pred_ids, const Tensor& cand_ids, const Tensor& S, const OptT& x0);
+// drafter r2 (ARCHITECTURE §8 "drafter r2")
+void drafter_walk(const Tensor& S, const Tensor& cand, const Tensor& seed, const Tensor& step, const Tensor& temp,
+                  const Tensor& ids, const Tensor& conf, const OptT& Z);
+void drafter_resnorm(const Tensor& x, const Tensor& res, const Tensor& gain, double eps, int64_t first, const Tensor& h,
+                     const OptT& hf);
+void drafter_qkv_post(const Tensor& qkv, const Tensor& qn, const Tensor& kn, double eps, const Tensor& inv,
+                      const Tensor& pos, int64_t nq, int64_t nkv, const Tensor& qa, const Tensor& ka, const Tensor& va);
 
 }  // namespace mg

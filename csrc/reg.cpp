@@ -12,6 +12,9 @@ TORCH_LIBRARY(musegine, m) {
         "Tensor(c!) gate, Tensor(d!)? ring, int layer, Tensor(e!)? pk, Tensor(f!)? pks, Tensor(g!)? pv, "
         "Tensor(h!)? pvs, Tensor? tbl, int glayer, Tensor(i!)? k_out, Tensor(j!)? v_out, Tensor(k!)? k_scr, "
         "Tensor(l!)? v_scr, Tensor(m!)? kq, Tensor(n!)? kqs, Tensor(o!)? vq, Tensor(p!)? vqs) -> ()", &mg::qkvg_gemm);
+  m.def("xpf_link(Tensor w, Tensor? nw, Tensor? nws, int K, int a4, int mb, int tail, int own_mb) -> ()",
+        &mg::xpf_link);
+  m.def("xpf_clear() -> ()", &mg::xpf_clear);
   m.def("act_quant8(Tensor x, Tensor(a!) x8, Tensor(b!) gs) -> ()", &mg::act_quant8);
   m.def("gemm_w4a16_x8(Tensor w, Tensor ws, Tensor x8, Tensor gs, float ws2, int wsh, Tensor(a!) out) -> ()",
         &mg::gemm_w4a16_x8);
@@ -45,7 +48,7 @@ TORCH_LIBRARY(musegine, m) {
   m.def("sample(Tensor(a!) logits, Tensor temp, Tensor top_p, Tensor top_k, Tensor min_p, Tensor rep, Tensor freq, "
         "Tensor pres, Tensor seed, Tensor step, Tensor? bias, Tensor? counts, Tensor? seen, Tensor? bits, "
         "Tensor? ban, Tensor? lp_k, Tensor(b!) token, Tensor(c!)? thr, Tensor(d!)? lp_tok, Tensor(e!)? lp_ids, "
-        "Tensor(f!)? lp_val) -> ()", &mg::sample);
+        "Tensor(f!)? lp_val, Tensor(g!)? ws=None, int mode=0) -> ()", &mg::sample);
   m.def("dequant_mxfp8(Tensor w, Tensor e8, Tensor(a!) out) -> ()", &mg::dequant_mxfp8);
   m.def("dequant_nvfp4(Tensor c, Tensor s, Tensor(a!) out) -> ()", &mg::dequant_nvfp4);
   m.def("vit_gemm(Tensor a, Tensor b, Tensor? bias, float ws2, int epi, Tensor(a!)? out, Tensor(b!)? out_bf) -> ()",
@@ -58,12 +61,20 @@ TORCH_LIBRARY(musegine, m) {
         &mg::vit_qkv_post);
   m.def("video_pool(Tensor x, int t, int h, int w, Tensor(a!) out) -> ()", &mg::video_pool);
   m.def("pixel_shuffle(Tensor x, int t, int h, int w, Tensor(a!) out) -> ()", &mg::pixel_shuffle);
-  m.def("drafter_conv(Tensor y, Tensor delta, Tensor base, Tensor(a!) out) -> ()", &mg::drafter_conv);
+  m.def("drafter_conv(Tensor y, Tensor delta, Tensor base, Tensor(a!)? out, Tensor(b!)? out_bf=None) -> ()",
+        &mg::drafter_conv);
   m.def("head_norm_rope(Tensor x, Tensor? w, float eps, Tensor? inv, Tensor pos, Tensor(a!)? out, Tensor(b!)? out_f, "
         "Tensor(c!)? ring, int layer, int kv, Tensor? row_slot) -> ()", &mg::head_norm_rope);
   m.def("drafter_embed(Tensor ids, Tensor codes, Tensor scales, float ws2, Tensor(a!) x) -> ()", &mg::drafter_embed);
   m.def("swiglu_bf16(Tensor gu, Tensor(a!) m) -> ()", &mg::swiglu_bf16);
-  m.def("topk_rows(Tensor logits, int k, Tensor(a!) vals, Tensor(b!) ids) -> ()", &mg::topk_rows);
+  m.def("topk_rows(Tensor logits, int k, Tensor(a!) vals, Tensor(b!) ids, Tensor(c!)? scratch=None) -> ()",
+        &mg::topk_rows);
   m.def("codebook_scores(Tensor u, Tensor g, Tensor pred_cb, Tensor succ_cb, Tensor pred_ids, Tensor cand_ids, "
-        "Tensor(a!) S) -> ()", &mg::codebook_scores);
+        "Tensor(a!) S, Tensor? x0=None) -> ()", &mg::codebook_scores);
+  m.def("drafter_walk(Tensor S, Tensor cand, Tensor seed, Tensor step, Tensor temp, Tensor(a!) ids, Tensor(b!) conf, "
+        "Tensor(c!)? Z) -> ()", &mg::drafter_walk);
+  m.def("drafter_resnorm(Tensor x, Tensor(a!) res, Tensor gain, float eps, int first, Tensor(b!) h, Tensor(c!)? hf) -> ()",
+        &mg::drafter_resnorm);
+  m.def("drafter_qkv_post(Tensor qkv, Tensor qn, Tensor kn, float eps, Tensor inv, Tensor pos, int nq, int nkv, "
+        "Tensor(a!) qa, Tensor(b!) ka, Tensor(c!) va) -> ()", &mg::drafter_qkv_post);
 }

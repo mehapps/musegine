@@ -515,6 +515,20 @@ class CudaDrafter(RingDrafter):
             self._grow([(it[0], it[1], len(it[3]) if len(it) > 3 else len(it[2])) for it in dev])
 
     @torch.no_grad()
+    def extend_dev(self, items):
+        """spec r6 (Engine.step's early extend): the device part of extend() for items that are all on the device (no
+        _grow); -> False (nothing launched) when one isn't."""
+        if not items or not all(len(it[2]) and self._mine(it[0]) and self.c.tap_rows(it[2]) is not None for it in items):
+            return False
+        self.c.drafter_extend([(it[0], it[1], self.c.tap_rows(it[2]), list(it[3]) if len(it) > 3 else len(it[2]))
+                               for it in items])
+        return True
+
+    def grow(self, items):
+        """The bookkeeping half of extend() (after extend_dev)."""
+        self._grow([(it[0], it[1], len(it[3]) if len(it) > 3 else len(it[2])) for it in items])
+
+    @torch.no_grad()
     def draft(self, items, k=BLOCK - 1):
         mine = [self._mine(it[0]) for it in items]
         out = [None] * len(items)

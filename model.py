@@ -341,7 +341,8 @@ class Model:
             if f8:
                 att[s] = kref.attn_prefill_fp8(q, ps, kk.to(BF), vv.to(BF), kp, gate=gate, G=G_GLOBAL, qk8=f8 == 1,
                                                fast=kref.attn_fp8_fast(), i8=kref.attn_fp8_i8(),
-                                               fast_pv=kref.attn_fp8_fast_pv()).reshape(len(ps), -1)
+                                               fast_pv=kref.attn_fp8_fast_pv(), poly=kref.attn_fp8_poly(),
+                                               cr=kref.attn_fp8_cr()).reshape(len(ps), -1)
                 continue
             att[s] = kref.attention(q, ps, kk, vv, kp, window=win, gate=gate).reshape(len(ps), -1)
         del acc
@@ -452,6 +453,7 @@ EPI_PLAIN, EPI_SWIGLU, EPI_SOFTCAP = 0, 1, 2
 GEMM_AUTO, GEMM_DECODE, GEMM_CUDA_CORE, GEMM_PREFILL = 0, 1, 2, 3
 GEMM_PF_DEEP = 128                         # variant bit: deep L2 prefetch (perf round 2)
 GEMM_WS = 256                              # variant bit: warp-specialized W4A16 decode kernel, T <= 16 (decode r4)
+GEMM_WS_ON = 512                           # variant bit (with GEMM_WS): that kernel whatever MG_GEMM_WS (drafter r2)
 REPACK_W4A4, REPACK_W4A16 = 0, 2           # (+ 1: their scales)
 ROWS_PLAIN, ROWS_SWIGLU = 0, 1
 ATTN_GLOBAL, ATTN_SLIDING, ATTN_VIT, ATTN_DRAFTER = 0, 1, 2, 3
@@ -483,6 +485,18 @@ J_DENSE = 64                                # global key groups per row the deco
 NT_BUCKETS = (8, 16, 32, 64)                # decode GEMM n-tile buckets (csrc/ops_gemm.cu nt_of)
 GEMMS = ('qkvg', 'o', 'gu', 'down', 'lm_head')
 VARIANTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'gemm_variants.json')
+# drafter r2: the drafter round's W4A16 GEMMs per matrix ('dqkv' / 'do' / 'dgu' / 'ddown' / 'dlm' (raw lm_head) : n-tile
+# bucket), written by
+# tests/gpu_kernels.py --bench-drafter (merged into the table; window A's sweep rewrites gemm_variants.json alone)
+DRAFTER_VARIANTS = os.path.join(os.path.dirname(VARIANTS), 'drafter_variants.json')
+DRAFTER_GEMMS = ('dqkv', 'do', 'dgu', 'ddown', 'dlm', 'dfc', 'dkv')  # (+ spec r6: the extend's fc / k|v)
+
+
+def dr2(piece):
+    """drafter r2 switch (ARCHITECTURE §8 "drafter r2"): MG_DR2_<piece> (GLUE / WALK / TOPK / GEMM; csrc also reads
+    MG_DR2_ATTN / MG_DR2_TOPK), default MG_DRAFTER_R2 (1); 0 = the old path, same drafts. Read per call, so an eager
+    round follows the environment and a captured graph keeps what it captured."""
+    return int(os.environ.get(f'MG_DR2_{piece}', os.environ.get('MG_DRAFTER_R2', '1')))
 # kref function -> the op that runs it on the GPU (the dispatch table; every op must exist in musegine_ext)
 DISPATCH = {
     'embed_rows': 'embed_rows', 'prenorm': 'prenorm', 'prenorm_quant': 'prenorm', 'gemm_w4a16': 'gemm_w4a16',
@@ -499,6 +513,8 @@ DISPATCH = {
     'drafter_embed': 'drafter_embed', 'drafter_residual_norm': 'prenorm', 'drafter_conv': 'drafter_conv',
     'drafter_qk': 'head_norm_rope', 'drafter_swiglu': 'swiglu_bf16', 'drafter_head': 'gemm_w4a16',
     'selector_top': 'topk_rows', 'codebook_scores': 'codebook_scores',
+    # drafter r2 (fused round pieces; the drafter_residual_norm / drafter_qk / walk arithmetic above)
+    'drafter_walk': 'drafter_walk', 'drafter_residual_norm+copy': 'drafter_resnorm', 'drafter_qk x3': 'drafter_qkv_post',
 }
 
 
@@ -520,14 +536,18 @@ def nt_bucket(T):
     return next(b for b in NT_BUCKETS if T <= b)
 
 
-def load_variants(path=VARIANTS):
+def load_variants(path=VARIANTS, drafter=DRAFTER_VARIANTS):
     """Decode GEMM variant table {'<gemm>:<n-tile bucket>': variant} written by window A's sweep
-    (tests/gpu_window_a_engine.py); missing entries use the MMA decode default."""
-    try:
-        with open(path) as f:
-            return {k: int(v) for k, v in json.load(f).get('variants', {}).items()}
-    except (OSError, ValueError):
-        return {}
+    (tests/gpu_window_a_engine.py), + the drafter round's per-matrix entries (drafter r2, --bench-drafter); missing
+    entries use the MMA decode default."""
+    out = {}
+    for p in (path, drafter):
+        try:
+            with open(p) as f:
+                out.update({k: int(v) for k, v in json.load(f).get('variants', {}).items()})
+        except (OSError, ValueError, TypeError):
+            pass
+    return out
 
 
 ATTN_VARIANTS = os.path.join(os.path.dirname(VARIANTS), 'attn_variants.json')
@@ -547,7 +567,7 @@ def load_attn_variants(path=ATTN_VARIANTS):
         return dict(COOP2_DEFAULT)
 
 
-def load_verify_mma_from(path=os.path.join(os.path.dirname(VARIANTS), 'verify_cost.json')):
+def load_verify_mma_from(path=os.environ.get('MG_VERIFY_COST') or os.path.join(os.path.dirname(VARIANTS), 'verify_cost.json')):
     """spec perf: the context (keys) from which a verify group's global decode attention runs on the 8-warp verify
     kernel (attn_prefill_kernel<KS_PAGES, true>) instead of one coop CTA per row: MG_VERIFY_MMA_FROM, else
     'mma_from' of data/verify_cost.json (tests/gpu_profile.py -k verify measures the crossover; null = never), else
@@ -606,7 +626,7 @@ def drafter_bytes(dr, slots, tmax, bmax):
     n16, n17 = 16 * bmax, 17 * bmax
     work = n16 * (4 * H * 5 + 2 * H * 2 + 4 * 4 * H // dr.group + 4 * (nq + 2 * kv) + 2 * (nq + 2 * kv) + 2 * nq
                   + 4 * 2 * F + 2 * F) + n17 * (2 * (nq + 2 * kv) + 2 * nq + 4 * dr.nq * J_SLIDING * (dr.hd + 2)) \
-        + 15 * bmax * (2 * H + 16 * (4 + 8 + 8) + 4 * 256 + 4 * 256)
+        + 15 * bmax * (2 * H + 16 * (4 + 8 + 8) + 4 * 256 + 4 * 256 + 4 * 64 * 2 * 16)  # (+ drafter r2's top-16 scratch)
     return {'rings': (slots + 1) * R * dr.L * 2 * kv * 2, 'taps': tmax * (len(TAP_LAYERS) * H * 2 + 4 * 2 * kv),
             'work': work}
 
@@ -708,9 +728,24 @@ class Cuda:
         self.inv = self._put(1.0 / d.theta ** (torch.arange(0, d.hd, 2, dtype=torch.float32) / d.hd))
         self.scale = float(kref.f32(d.hd ** -0.5))
         self._load_vit()
+        self._xpf_links()
         if self.gpu:
             torch.cuda.synchronize(self.dev)
             torch.cuda.empty_cache()  # (repack sources: give their blocks back before the pool is sized)
+
+    def _xpf_links(self):
+        """decode r6 (csrc ops_gemm.cu xpf_link, MG_XPF read at launch: 0 off, 1 pre-wait links, 2 + tail links): each
+        decode GEMM L2-prefetches the first MB of the next GEMM's weights. o_proj (before its wait = during the
+        attention, when DRAM idles) all of its own weights + gate|up's first MG_XPF_GU_MB; tail links: gate|up ->
+        down, down -> the next layer's q|k|v|gate (the last layer: lm_head). Hints only: same bits."""
+        o, H, F = self.ops, self.d.H, self.d.ffn
+        mb = lambda k, v: int(os.environ.get(k, v))  # noqa: E731
+        o.xpf_clear()
+        nxt = [L['qkvg'] for L in self.L[1:]] + [self.lm]
+        for L, q in zip(self.L, nxt):
+            o.xpf_link(L['o'][0], L['gu'][0], L['gu'][1], H, 1, mb('MG_XPF_GU_MB', 12), 0, mb('MG_XPF_O_MB', 16))
+            o.xpf_link(L['gu'][0], L['down'][0], L['down'][1], F, 1, mb('MG_XPF_DOWN_MB', 8), 1, 0)
+            o.xpf_link(L['down'][0], q[0], q[1], H, 0, mb('MG_XPF_QKVG_MB', 32), 1, 0)
 
     # ---------------------------------------------------------------------------------------------- attach
     def attach(self, pool, rings, slots, tmax, logits, W, max_ctx):
@@ -873,9 +908,11 @@ class Cuda:
         if self.cc and T <= 4 and name in ('gu', 'down'):
             return GEMM_CUDA_CORE
         v = self.variants.get(f'{name}:{nt_bucket(T)}', GEMM_DECODE)
+        if name in DRAFTER_GEMMS and f'{name}:{nt_bucket(T)}' not in self.variants:  # (unmeasured: the old config)
+            v = self.variants.get(f'{"lm_head" if name == "dlm" else "drafter"}:{nt_bucket(T)}', GEMM_DECODE)
         # decode r4: q|k|v|gate, o_proj and the drafter's W4A16 GEMMs (16-row rounds) take the warp-specialized
         # kernel (csrc ignores the bit above 16 rows and under MG_GEMM_WS=0; same bits either way)
-        if name in ('qkvg', 'o', 'drafter') and (v & 15) == GEMM_DECODE:
+        if name in ('qkvg', 'o', 'drafter') + DRAFTER_GEMMS and (v & 15) == GEMM_DECODE:
             v |= GEMM_WS
         # perf round 2: o_proj and gate|up follow the longest latency-bound kernels (attention, post-attention glue)
         return v | GEMM_PF_DEEP if name in ('o', 'gu') else v
@@ -948,7 +985,8 @@ class Cuda:
         o, d, ws = self.ops, self.d, self.ws
         ids, pos, rsr, rst, flg = (self.dm[k][:T] for k in ('ids', 'pos', 'rsr', 'rst', 'flg'))
         # (decode block rows only: tmk[s]; W = 1 buckets never hold a tree, so their attention keeps the plain kernels)
-        tmk = self.dm['tmk'][:T] if self.tree and W > 1 else None
+        # (+ only on the per-row layout: the profiler's VERIFY_CTA 0 / 4 rows, flipped after load, carry no tree)
+        tmk = self.dm['tmk'][:T] if self.tree and W > 1 and verify_rows(W) == 1 else None
         x, h, acc, q, gate, att, y = (ws[k][:T] for k in ('x', 'h', 'acc', 'q', 'gate', 'att', 'y'))
         a, as_, gs, mm, amax, dc, ds, dgs = (ws[k][:T] for k in ('a', 'as_', 'gs', 'm', 'amax', 'dc', 'ds', 'dg'))
         ks, vs = ws['ks'][:T], ws['vs'][:T]
@@ -1149,16 +1187,17 @@ class Cuda:
             return [(w, s, ws2, w.shape[0])]
         return [(*self._nv([n], False, src=src), int(src.w.loc[n + '.weight'][2]['shape'][0])) for n in names]
 
-    def _gemm(self, parts, x, out):
+    def _gemm(self, parts, x, out, name='drafter'):
         T = x.shape[0]
+        name = name if dr2('GEMM') else 'drafter'  # (drafter r2: per-matrix variants of the round's GEMMs)
         if len(parts) == 1:
             w, s, ws2, _ = parts[0]
-            self.ops.gemm_w4a16(w, s, x, ws2, 0.0, EPI_PLAIN, None, out, self._var('drafter', T))
+            self.ops.gemm_w4a16(w, s, x, ws2, 0.0, EPI_PLAIN, None, out, self._var(name, T))
             return
         c0 = 0
         for w, s, ws2, n in parts:  # (tiny test drafters: per-tensor ws2) one GEMM each, copied into the columns
             tmp = self.dscr[:T * n].view(T, n)
-            self.ops.gemm_w4a16(w, s, x, ws2, 0.0, EPI_PLAIN, None, tmp, self._var('drafter', T))
+            self.ops.gemm_w4a16(w, s, x, ws2, 0.0, EPI_PLAIN, None, tmp, self._var(name, T))
             self._copy(out[:, c0:c0 + n], tmp)
             c0 += n
 
@@ -1224,7 +1263,7 @@ class Cuda:
                         g=z(n15, self.dP.shape[0]), pred=z(n15 * 16, dt=torch.int64), S=z(n15 * 256),
                         po=z(n17, nq, J_SLIDING, hd), pm=z(n17, nq, J_SLIDING, 2),
                         ids_out=z(A, 15, dt=torch.int64), conf_out=z(A, 15), jj=torch.arange(15, device=dev),
-                        Z=z(n15 * 256))
+                        Z=z(n15 * 256), tk=z(n15 * 64 * 2 * 16))  # (tk: drafter r2's two-stage top-16, <= 64 chunks)
         self.dkv = z(self.tmax, 2 * nkv * hd)
         self.dscr = z(max(self.tmax, n16) * self.dmax_part) if self.dmax_part else None
         # meta: int32 rows (ids, block positions, attention positions / ring slots / CTA of row, CTAs), int64 (x0,
@@ -1301,10 +1340,10 @@ class Cuda:
         x, c = ws['x'][:T], ws['h'][:T]
         kv = self.dkv[:T]
         pos, es = self.dm['pos'][:T], self.dme[1][:T]
-        self._gemm(self.dfc, self.dtaps[:T].view(T, -1), x)
+        self._gemm(self.dfc, self.dtaps[:T].view(T, -1), x, 'dfc')
         o.prenorm(x, self.dhn, dr.eps, 1, c, None, None, None)
         for i, L in enumerate(self.DL):
-            self._gemm(L['kv'], c, kv)
+            self._gemm(L['kv'], c, kv, 'dkv')
             o.head_norm_rope(kv[:, :nkv].view(T, dr.nkv, dr.hd), L['kn'], dr.eps, self.dinv, pos, None, None,
                              self.drings, i, 0, es)
             o.head_norm_rope(kv[:, nkv:].view(T, dr.nkv, dr.hd), None, dr.eps, None, pos, None, None, self.drings, i,
@@ -1369,10 +1408,15 @@ class Cuda:
                               zv[j, :k].clone() if self.tree else None) for j in range(len(items))]
 
     def _draft_run(self, A):
-        """RingDrafter.draft's ops for a bucket of A requests up to the codebook scores (graph-capturable)."""
+        """RingDrafter.draft's ops for a bucket of A requests up to the codebook scores (graph-capturable). drafter r2
+        (dr2 'GLUE', default on; same bits): fused residual add + norm (+ its fp32 copy), conv with a bf16 output, the
+        q|k|v epilogue straight into the attention's 17-row groups, the anchor-row-free attention pass (csrc), at A = 1
+        views instead of the attention-output / head-row copies, predecessor ids built in codebook_scores; 'TOPK' the
+        two-stage top-16; 'GEMM' per-matrix decode variants."""
         o, dr, dw, v = self.ops, self.dr, self.dws, self.ddv
         n16, n17, n15 = 16 * A, 17 * A, 15 * A
         H, nq, nkv, hd, eps = dr.H, dr.nq * dr.hd, dr.nkv * dr.hd, dr.hd, dr.eps
+        g2 = dr2('GLUE')
         X, res, h, hf, a, abf, ob = (dw[k][:n16] for k in ('X', 'res', 'h', 'hf', 'a', 'abf', 'o'))
         coef, qkv, gu, mm, att = (dw[k][:n16] for k in ('coef', 'qkv', 'gu', 'm', 'att'))
         cf = coef.view(n16, 2, 2, -1)
@@ -1380,47 +1424,73 @@ class Cuda:
         qa, ka, va, atta = (dw[k][:n17] for k in ('qa', 'ka', 'va', 'atta'))
         po, pm = dw['po'][:n17], dw['pm'][:n17]
         bpos = v['bpos'][:n16]
+
+        def resnorm(x, gain, first, out_f):  # drafter_residual_norm: res' = x + res (x itself first), h = norm(res')
+            if g2:
+                o.drafter_resnorm(x, res, gain, eps, int(first), h, out_f)
+                return
+            (self._copy if first else self._add)(res, x)
+            o.prenorm(res, gain, eps, 1, h, None, None, None)
+            if out_f is not None:
+                self._copy(out_f, h)
+
+        def conv_bf(src, c, base):  # conv -> the next GEMM's bf16 input (abf)
+            if g2:
+                o.drafter_conv(src, c, base, None, abf)
+            else:
+                o.drafter_conv(src, c, base, a)
+                self._copy(abf, a)
+
         o.drafter_embed(v['ids'][:n16], self.emb[0], self.emb[1], self.emb[2], X)
         for i, L in enumerate(self.DL):
-            (self._add if i else self._copy)(res, X)       # drafter_residual_norm: res' = X + res (X itself first)
-            o.prenorm(res, L['n1'], eps, 1, h, None, None, None)
-            self._copy(hf, h)
+            resnorm(X, L['n1'], i == 0, hf)
             o.vit_gemm(h, L['ap'], None, 1.0, VE_F32_DEC, coef, None)
-            o.drafter_conv(hf, cf[:, 0], L['ab'][0], a)
-            self._copy(abf, a)
-            self._gemm(L['qkv'], abf, qkv)
-            o.head_norm_rope(qkv[:, :nq].view(n16, dr.nq, hd), L['qn'], eps, self.dinv, bpos, qb, None, None, 0, 0,
-                             None)
-            o.head_norm_rope(qkv[:, nq:nq + nkv].view(n16, dr.nkv, hd), L['kn'], eps, self.dinv, bpos, kb, None, None,
-                             0, 0, None)
-            o.head_norm_rope(qkv[:, nq + nkv:].view(n16, dr.nkv, hd), None, eps, None, bpos, vb, None, None, 0, 0, None)
-            for dst, src in ((qa, qb), (ka, kb), (va, vb)):
-                self._copy(dst.view(A, 17, -1)[:, 1:], src.view(A, 16, -1))
+            conv_bf(hf, cf[:, 0], L['ab'][0])
+            self._gemm(L['qkv'], abf, qkv, 'dqkv')
+            if g2:
+                o.drafter_qkv_post(qkv, L['qn'], L['kn'], eps, self.dinv, bpos, dr.nq, dr.nkv, qa, ka, va)
+            else:
+                o.head_norm_rope(qkv[:, :nq].view(n16, dr.nq, hd), L['qn'], eps, self.dinv, bpos, qb, None, None, 0, 0,
+                                 None)
+                o.head_norm_rope(qkv[:, nq:nq + nkv].view(n16, dr.nkv, hd), L['kn'], eps, self.dinv, bpos, kb, None,
+                                 None, 0, 0, None)
+                o.head_norm_rope(qkv[:, nq + nkv:].view(n16, dr.nkv, hd), None, eps, None, bpos, vb, None, None, 0, 0,
+                                 None)
+                for dst, src in ((qa, qb), (ka, kb), (va, vb)):
+                    self._copy(dst.view(A, 17, -1)[:, 1:], src.view(A, 16, -1))
             o.attention(qa, None, atta, v['apos'][:n17], v['aslot'][:n17], v['cta'][:A], dr.nkv, self.scale, dr.win,
                         G_SLIDING, ATTN_DRAFTER, None, None, None, None, None, 0, self.drings, i, ka, va, None, None,
                         None, po, pm, v['rcta'][:n17], None, 0)
-            self._copy(att.view(A, 16, -1), atta.view(A, 17, -1)[:, 1:])
-            self._gemm(L['o'], att, ob)
+            if g2 and A == 1:  # (rows 1..16 of one group are contiguous: the o GEMM reads them in place)
+                att_in = atta.view(17, -1)[1:]
+            else:
+                att_in = att
+                self._copy(att.view(A, 16, -1), atta.view(A, 17, -1)[:, 1:])
+            self._gemm(L['o'], att_in, ob, 'do')
             o.drafter_conv(ob, cf[:, 1], L['ab'][1], a)
-            self._add(res, a)
-            o.prenorm(res, L['n2'], eps, 1, h, None, None, None)
-            self._copy(hf, h)
+            resnorm(a, L['n2'], False, hf)
             o.vit_gemm(h, L['mp'], None, 1.0, VE_F32_DEC, coef, None)
-            o.drafter_conv(hf, cf[:, 0], L['mb'][0], a)
-            self._copy(abf, a)
-            self._gemm(L['gu'], abf, gu)
+            conv_bf(hf, cf[:, 0], L['mb'][0])
+            self._gemm(L['gu'], abf, gu, 'dgu')
             o.swiglu_bf16(gu, mm)
-            self._gemm(L['down'], mm, ob)
+            self._gemm(L['down'], mm, ob, 'ddown')
             o.drafter_conv(ob, cf[:, 1], L['mb'][1], X)
-        self._add(res, X)
-        o.prenorm(res, self.dnorm, eps, 1, h, None, None, None)
-        rows = dw['rows'][:n15]
-        self._copy(rows.view(A, 15, H), h.view(A, 16, H)[:, 1:])
+        resnorm(X, self.dnorm, False, None)
+        if g2 and A == 1:
+            rows = h.view(16, H)[1:]
+        else:
+            rows = dw['rows'][:n15]
+            self._copy(rows.view(A, 15, H), h.view(A, 16, H)[:, 1:])
         lg, u, cand = self.logits_buf[:n15], dw['u'][:n15 * 16], dw['cand'][:n15 * 16]
-        o.gemm_w4a16(self.lm[0], self.lm[1], rows, self.lm_raw, 0.0, EPI_PLAIN, None, lg, self._var('lm_head', n15))
-        o.topk_rows(lg, 16, u, cand)
+        o.gemm_w4a16(self.lm[0], self.lm[1], rows, self.lm_raw, 0.0, EPI_PLAIN, None, lg,
+                     self._var('dlm' if dr2('GEMM') else 'lm_head', n15))
+        o.topk_rows(lg, 16, u, cand, dw['tk'] if dr2('TOPK') else None)
         g, pred = dw['g'][:n15], dw['pred'][:n15 * 16]
         o.vit_gemm(rows, self.dP, None, 1.0, VE_F32_DEC, g, None)
+        if g2:
+            o.codebook_scores(u.view(n15, 16), g, self.dpcb, self.dscb, pred, cand, dw["S"][:n15 * 256],
+                              self.dml[1][0, :A])
+            return
         self._copy(pred.view(A, 15, 16)[:, 0], self.dml[1][0, :A].view(A, 1))
         self._copy(pred.view(A, 15, 16)[:, 1:], cand.view(A, 15, 16)[:, :-1])
         o.codebook_scores(u.view(n15, 16), g, self.dpcb, self.dscb, pred, cand, dw["S"][:n15 * 256])
@@ -1429,25 +1499,15 @@ class Cuda:
         """dflash2.RingDrafter._walk for A requests at once, torch ops on the device: row j = S[j, prev]; conf = its
         max softmax; greedy argmax, or at T > 0 argmax(row / T - log(-log(u))) with the target sampler's uniforms of
         (seed, step + j) at the candidates (dflash2.coupled_u)."""
-        dw, M = self.dws, 0xFFFFFFFF
+        dw = self.dws
         S = dw['S'][:A * 15 * 256].view(A, 15, 16, 16)
         cand = dw['cand'][:A * 15 * 16].view(A, 15, 16)
         seed, step, t = self.dml[1][1, :A], self.dml[1][2, :A], self.dmf[1][:A]
-        key = kref._fmix((((step[:, None] + dw['jj']) & M) * 0x9E3779B1 + kref._fmix(seed)[:, None]) & M)
-        hsh = kref._fmix((cand * 0x85EBCA77 + key[..., None]) & M)
-        nz = torch.log(-torch.log(((hsh >> 9).float() + 0.5) * 1.1920928955078125e-07))
-        hot, tt = (t > 0)[:, None], t[:, None]
-        prev = torch.zeros(A, 1, 1, dtype=torch.long, device=S.device)
-        ids, conf = dw['ids_out'][:A], dw['conf_out'][:A]
-        if self.tree:  # tree spec: z = the walk's rows for every predecessor (same elementwise ops as `row` below)
-            dw['Z'][:A * 15 * 256].view(A, 15, 16, 16).copy_(
-                torch.where(hot[:, :, None, None], S / tt[:, :, None, None] - nz[:, :, None, :], S))
-        for j in range(15):
-            row = S[:, j].gather(1, prev.expand(A, 1, 16))[:, 0]
-            conf[:, j] = row.softmax(-1).amax(-1)
-            p = torch.where(hot, row / tt - nz[:, j], row).argmax(-1)
-            ids[:, j] = cand[:, j].gather(1, p[:, None])[:, 0]
-            prev = p.view(A, 1, 1)
+        Z = dw['Z'][:A * 15 * 256].view(A, 15, 16, 16) if self.tree else None
+        if dr2('WALK'):  # drafter r2: these torch ops as one kernel (csrc/drafter.cuh drafter_walk_kernel, same bits)
+            self.ops.drafter_walk(S, cand, seed, step, t, dw['ids_out'][:A], dw['conf_out'][:A], Z)
+            return
+        kref.drafter_walk(S, cand, seed, step, t, dw['jj'], dw['ids_out'][:A], dw['conf_out'][:A], Z)
 
     # ---------------------------------------------------------------------------------------------- vision (#10)
     def _vlin(self, prefix, bias=True):

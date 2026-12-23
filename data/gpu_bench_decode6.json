@@ -1,0 +1,261 @@
+{
+ "rows": [
+  {
+   "name": "r6: gemm qkvg T=1 alone",
+   "us": 23.2,
+   "tbs": 1.405
+  },
+  {
+   "name": "r6: gemm qkvg T=4 alone",
+   "us": 27.13,
+   "tbs": 1.201
+  },
+  {
+   "name": "r6: gemm o T=1 alone",
+   "us": 11.5,
+   "tbs": 1.333
+  },
+  {
+   "name": "r6: gemm o T=4 alone",
+   "us": 14.19,
+   "tbs": 1.081
+  },
+  {
+   "name": "r6: gemm gu T=1 alone",
+   "us": 91.81,
+   "tbs": 1.629
+  },
+  {
+   "name": "r6: gemm gu T=4 alone",
+   "us": 91.6,
+   "tbs": 1.632
+  },
+  {
+   "name": "r6: gemm down T=1 alone",
+   "us": 45.49,
+   "tbs": 1.643
+  },
+  {
+   "name": "r6: gemm down T=4 alone",
+   "us": 50.23,
+   "tbs": 1.488
+  },
+  {
+   "name": "r6: gemm down T=1 2 warps PF 8",
+   "us": 45.35,
+   "tbs": 1.649
+  },
+  {
+   "name": "r6: gemm down T=1 4 warps PF 8",
+   "us": 45.26,
+   "tbs": 1.652
+  },
+  {
+   "name": "r6: gemm down T=1 2 warps PF 4",
+   "us": 52.83,
+   "tbs": 1.415
+  },
+  {
+   "name": "r6: gemm down T=1 4 warps PF 4",
+   "us": 52.94,
+   "tbs": 1.412
+  },
+  {
+   "name": "r6: gemm gu T=1 PF 8",
+   "us": 91.11,
+   "tbs": 1.641
+  },
+  {
+   "name": "r6: gemm gu T=1 PF 4",
+   "us": 93.67,
+   "tbs": 1.596
+  },
+  {
+   "name": "r6: gemm down T=16 2 warps PF 8",
+   "us": 53.65,
+   "tbs": 1.393
+  },
+  {
+   "name": "r6: gemm down T=16 4 warps PF 8",
+   "us": 52.83,
+   "tbs": 1.415
+  },
+  {
+   "name": "r6: gemm down T=16 2 warps PF 4",
+   "us": 61.13,
+   "tbs": 1.223
+  },
+  {
+   "name": "r6: gemm down T=16 4 warps PF 4",
+   "us": 60.49,
+   "tbs": 1.236
+  },
+  {
+   "name": "r6: gemm gu T=16 PF 8",
+   "us": 91.98,
+   "tbs": 1.626
+  },
+  {
+   "name": "r6: gemm gu T=16 PF 4",
+   "us": 92.53,
+   "tbs": 1.616
+  },
+  {
+   "name": "r6: post_attn T=1 edit on",
+   "us": 5.21,
+   "tbs": null
+  },
+  {
+   "name": "r6: post_attn T=1 edit off",
+   "us": 4.02,
+   "tbs": null
+  },
+  {
+   "name": "r6: post_mlp T=1 edit on",
+   "us": 4.34,
+   "tbs": null
+  },
+  {
+   "name": "r6: post_mlp T=1 edit off",
+   "us": 3.02,
+   "tbs": null
+  },
+  {
+   "name": "r6: layer sliding B=1 edit on",
+   "us": 191.62,
+   "tbs": null
+  },
+  {
+   "name": "r6: layer sliding B=1 edit off",
+   "us": 190.81,
+   "tbs": null
+  },
+  {
+   "name": "r6: attention -> o -> post_attn -> gu [off]",
+   "us": 115.22,
+   "tbs": null
+  },
+  {
+   "name": "r6: 4 layers B=1 [off] (us / layer = /4)",
+   "us": 769.77,
+   "tbs": null
+  },
+  {
+   "name": "r6: 2 layers B=4 [off] (us / layer = /2)",
+   "us": 387.69,
+   "tbs": null
+  },
+  {
+   "name": "r6: attention -> o -> post_attn -> gu [x1]",
+   "us": 110.1,
+   "tbs": null
+  },
+  {
+   "name": "r6: 4 layers B=1 [x1] (us / layer = /4)",
+   "us": 758.35,
+   "tbs": null
+  },
+  {
+   "name": "r6: 2 layers B=4 [x1] (us / layer = /2)",
+   "us": 378.21,
+   "tbs": null
+  },
+  {
+   "name": "r6: attention -> o -> post_attn -> gu [x1ws]",
+   "us": 108.92,
+   "tbs": null
+  },
+  {
+   "name": "r6: 4 layers B=1 [x1ws] (us / layer = /4)",
+   "us": 772.43,
+   "tbs": null
+  },
+  {
+   "name": "r6: 2 layers B=4 [x1ws] (us / layer = /2)",
+   "us": 397.78,
+   "tbs": null
+  },
+  {
+   "name": "r6: attention -> o -> post_attn -> gu [x2]",
+   "us": 110.34,
+   "tbs": null
+  },
+  {
+   "name": "r6: 4 layers B=1 [x2] (us / layer = /4)",
+   "us": 825.11,
+   "tbs": null
+  },
+  {
+   "name": "r6: 2 layers B=4 [x2] (us / layer = /2)",
+   "us": 384.4,
+   "tbs": null
+  },
+  {
+   "name": "r6: attention -> o -> post_attn -> gu [x2ws]",
+   "us": 111.62,
+   "tbs": null
+  },
+  {
+   "name": "r6: 4 layers B=1 [x2ws] (us / layer = /4)",
+   "us": 829.03,
+   "tbs": null
+  },
+  {
+   "name": "r6: 2 layers B=4 [x2ws] (us / layer = /2)",
+   "us": 414.45,
+   "tbs": null
+  },
+  {
+   "name": "r6: attention -> o -> post_attn -> gu [x2ws_h0]",
+   "us": 117.6,
+   "tbs": null
+  },
+  {
+   "name": "r6: 4 layers B=1 [x2ws_h0] (us / layer = /4)",
+   "us": 811.54,
+   "tbs": null
+  },
+  {
+   "name": "r6: 2 layers B=4 [x2ws_h0] (us / layer = /2)",
+   "us": 422.65,
+   "tbs": null
+  },
+  {
+   "name": "r6: attention -> o -> post_attn -> gu [x2ws_gu24]",
+   "us": 111.82,
+   "tbs": null
+  },
+  {
+   "name": "r6: 4 layers B=1 [x2ws_gu24] (us / layer = /4)",
+   "us": 829.93,
+   "tbs": null
+  },
+  {
+   "name": "r6: 2 layers B=4 [x2ws_gu24] (us / layer = /2)",
+   "us": 419.23,
+   "tbs": null
+  }
+ ],
+ "checks": [
+  {
+   "label": "r6: chain layer 0: x2ws graph == xpf off eager",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r6: chain layer 1: x2ws graph == xpf off eager",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r6: chain layer 2: x2ws graph == xpf off eager",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "r6: chain layer 3: x2ws graph == xpf off eager",
+   "ok": true,
+   "detail": "bit-exact"
+  }
+ ]
+}

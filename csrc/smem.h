@@ -35,7 +35,7 @@ constexpr int attn_prefill8x_smem() { return 4 * 64 * 128 + 8 * 16 * (128 + 2) *
 constexpr int attn_coop2_smem() { return 3 * (2 * 64 * 64 + 2 * 64 * 8) + 64 * 256 + 16 * 72 * 4 + 4 * 16 * 4 + 64 * 4; }
 // decode attn r6 (attn.cuh Coop3Smem): coop2's raw stages + bf16 K-or-V buffer + row max (p lives in its stage's K
 // codes) + the per-row unit prefix sums (256 rows + 1) + the last-arriver flag; two CTAs per SM
-constexpr int attn_coop3_smem() { return 3 * (2 * 64 * 64 + 2 * 64 * 8) + 64 * 256 + 4 * 16 * 4 + (256 + 2) * 4; }
+constexpr int attn_coop3_smem() { return 3 * (2 * 64 * 64 + 2 * 64 * 8) + 64 * 256 + 4 * 16 * 4 + (256 + 2) * 4 + 16 * 64 * 4; }
 constexpr int vit_gemm_smem() { return 3 * 128 * 80 * 2; }
 // decode r4 (gemm.cuh w4a16_decode_ws): per k-step the A fragments (4 x 32 lanes x 16 B) + the x words (NT x 1 KB);
 // WS_ST = 2 stages of WS_P = 4 steps; four CTAs per SM at NT = 1, three at NT = 2 (each with its 1 KB reserve)

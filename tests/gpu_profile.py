@@ -76,7 +76,9 @@ class Timer:
         if n == 'attention':
             return f'attention:{KIND.get(a[10], a[10])}:{"decode" if a[24] is not None else "direct"}'
         if n == 'gemm_w4a16':
-            return 'gemm:' + self._w16.get(a[7].shape[-1], str(a[7].shape[-1]))
+            nk = (a[7].shape[-1], a[2].shape[-1])  # (drafter r2: the round's down / gate|up / q|k|v by shape)
+            return 'gemm:' + {(6656, 19968): 'ddown', (39936, 6656): 'dgu', (6144, 6656): 'dqkv'}.get(
+                nk, self._w16.get(a[7].shape[-1], str(a[7].shape[-1])))
         if n == 'qkvg_gemm':  # decode r5: q|k|v|gate GEMM + qkvg_post as one op (fused at decode sizes)
             return 'gemm:qkvg+post'
         if n == 'gemm_w4a16_x8':  # prefill perf r3 (MG_PROJ_FP8)
@@ -300,37 +302,92 @@ def step_verify(c):
     return True, out
 
 
+def _kernels(c, fn, reps):
+    """GPU kernel time by kernel name over reps calls of fn (torch.profiler / CUPTI, graph nodes included) -> (sorted
+    [(name, us per call, launches per call)], kernel us per call)."""
+    from torch.profiler import ProfilerActivity, profile
+    if not c.gpu:
+        return [], 0.0
+    torch.cuda.synchronize()
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        for _ in range(reps):
+            fn()
+        torch.cuda.synchronize()
+    from torch.autograd import DeviceType
+    tot = {}
+    for ev in prof.events():
+        if ev.device_type == DeviceType.CUDA and ev.name:  # (kernels / memcpy / memset on the device)
+            us = ev.time_range.elapsed_us()
+            n, k = tot.get(ev.name, (0.0, 0))
+            tot[ev.name] = (n + us, k + 1)
+    rows = sorted(((n[:90], round(us / reps, 2), round(k / reps, 1)) for n, (us, k) in tot.items()), key=lambda r: -r[1])
+    return rows, round(sum(r[1] for r in rows), 1)
+
+
 def step_drafter(c):
+    """One DFlash-2 round at A = 1 / 4: graph replay (incl. readback), its eager per-op breakdown, the per-kernel GPU
+    breakdown of the replay (torch.profiler: torch copies and the walk's torch ops included), and drafter r2's check:
+    eager rounds with MG_DRAFTER_R2=0 (the old path) and 1, and the replay, draft the same ids / conf / candidates /
+    tree scores bit for bit (greedy and T = 1, a full and a restricted context)."""
     import model
     e = c.eng
     cu = e.m.cuda
     if type(e.dr).__name__ != 'CudaDrafter':
         return False, dict(error=f'no GPU drafter ({type(e.dr).__name__})')
-    out = {}
+    out, ok = {}, True
     for A in (1, 4):
         if A > e.slots:
             continue
         seqs = [model.Seq(e.pool, ring=e.rings[j], dring=e.drings[j]) for j in range(A)]
-        for s in seqs:
-            s.dlo, s.dn = 0, 4096  # (synthetic drafter context: the ring's random rows)
+        for j, s in enumerate(seqs):  # (synthetic drafter context: the ring's random rows; request 1 restricted)
+            s.dlo, s.dn = (3000 if j == 1 else 0), 4096
         items = [(s, 1000 + j, 0.0, 0, 0) for j, s in enumerate(seqs)]
         rnd = lambda: e.dr.draft(items, 15)  # noqa: E731
         rnd()
         key = next(b for b in cu.buckets if b >= A)
         replay = wall_us(c, rnd, 10 if c.gpu else 1) if key in cu.dgraphs else None
+        kern, ksum = _kernels(c, rnd, 5) if key in cu.dgraphs else ([], 0.0)
         with NoGraph(cu.dgraphs, key):
             calls = timed(c, rnd, 3 if c.gpu else 1)
             eager = wall_us(c, rnd, 3 if c.gpu else 1)
         tot = {}
         for n, us in calls:
             tot[n] = tot.get(n, 0.0) + us
+        same = {}
+        for temp in (0.0, 1.0):
+            its = [(s, 1000 + j, temp, 11 + j, 5 + j) for j, s in enumerate(seqs)]
+            got = {}
+            keep = os.environ.get('MG_DRAFTER_R2')  # (the run's own setting: --tag drafter_old runs with 0)
+            for tag, r2 in (('old', '0'), ('new', '1')):
+                os.environ['MG_DRAFTER_R2'] = r2
+                try:
+                    with NoGraph(cu.dgraphs, key):
+                        got[tag] = e.dr.draft(its, 15)
+                finally:
+                    if keep is None:
+                        os.environ.pop('MG_DRAFTER_R2', None)
+                    else:
+                        os.environ['MG_DRAFTER_R2'] = keep
+            got['replay'] = e.dr.draft(its, 15) if key in cu.dgraphs else got['new']  # (the graph of this run's setting)
+
+            def eq(x, y):
+                return all(a.ids == b.ids and a.conf == b.conf and torch.equal(a.cand, b.cand) and
+                           (a.z is None) == (b.z is None) and (a.z is None or torch.equal(a.z, b.z)) for a, b in zip(x, y))
+            same[f'T={temp}'] = dict(new_eq_old=eq(got['new'], got['old']), replay_eq_old=eq(got['replay'], got['old']))
+            ok &= all(same[f'T={temp}'].values())
         out[f'A={A}'] = dict(replay_ms=None if replay is None else round(replay / 1e3, 3), eager_ms=round(eager / 1e3, 3),
                              ops_sum_ms=round(sum(us for _, us in calls) / 1e3, 3), launches=len(calls),
-                             by_op_ms={n: round(v / 1e3, 3) for n, v in sorted(tot.items(), key=lambda x: -x[1])})
+                             by_op_ms={n: round(v / 1e3, 3) for n, v in sorted(tot.items(), key=lambda x: -x[1])},
+                             replay_kernels_us=ksum, replay_kernel_launches=round(sum(k for *_, k in kern), 1),
+                             kernels=kern[:40], drafts_r2_eq_old=same)
         for s in seqs:
             e.pool.release(s.tbl)
-        print(f'  drafter A={A}: {out[f"A={A}"]["replay_ms"]} ms replay, {out[f"A={A}"]["eager_ms"]} eager', flush=True)
-    return True, out
+        print(f'  drafter A={A}: {out[f"A={A}"]["replay_ms"]} ms replay ({ksum:.0f} us of kernels, '
+              f'{out[f"A={A}"]["replay_kernel_launches"]} launches), {out[f"A={A}"]["eager_ms"]} eager; '
+              f'drafts r2 == old: {same}', flush=True)
+        for n, us, k in kern[:14]:
+            print(f'    {us:8.1f} us  x{k:5.1f}  {n}', flush=True)
+    return ok, out
 
 
 def step_prefill(c):
