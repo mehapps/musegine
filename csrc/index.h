@@ -93,6 +93,12 @@ MG_HD int w4a16_real_k(int s, int t, int q, int e) { return 16 * t + 4 * s + 2 *
 
 // --------------------------------------------------------------------------------------------- KV addressing (#3 #12)
 MG_HD int64_t page_slot(const int32_t* tbl, int64_t pos) { return int64_t(tbl[pos / PAGE]) * PAGE + pos % PAGE; }
+// decode attn r7: the pool row (of [rows, nkv, bytes]) holding key slot `slot` of pool layer gl (Gl layers).
+// Token-major (lm = 0, before r7): [slot][layer]; layer-major (lm = 1, kvpool MG_KV_LAYOUT=layer): [page][layer][slot
+// in page], so one layer's keys of a page are one contiguous span (256 x nkv x 64 B codes, x 8 B scales).
+MG_HD int64_t kv_row(int64_t slot, int Gl, int gl, int lm) {
+  return lm ? ((slot / PAGE) * Gl + gl) * PAGE + slot % PAGE : slot * Gl + gl;
+}
 MG_HD int64_t ring_slot(int64_t pos, int64_t R) { return pos % R; }
 MG_HD int64_t split_of(int64_t kpos) { return kpos / SPLIT; }
 MG_HD int64_t group_of(int64_t kpos, int G) { return kpos / (int64_t(SPLIT) * G); }
@@ -127,6 +133,21 @@ MG_HD int64_t tree_key(int64_t kp, int64_t qpos, uint32_t m) {
     }
   return kp;  // (kp past the row: never visible)
 #endif
+}
+
+// decode attn r6 (attn.cuh attn_coop3_kernel): U split units (row, kv head, 512-key split; split fastest) dealt to P
+// persistent CTAs in contiguous ranges, CTA i owning [c3_lo(i), c3_lo(i + 1)). A group's units [u0, u1] fold in
+// order: the CTA holding u0 (the owner) folds its run of them in registers; when the group continues past the
+// owner's range, the owner leaves that prefix state in its handoff slot 0, every later CTA holding units of the group
+// leaves each one's split state in slot c3_piece(u, lo) (1 .. 7: only a CTA's first group can start before it), and
+// the last of the c3_contrib CTAs to arrive folds prefix, then pieces, ascending (int: U P < 2^31 at <= 256 rows).
+MG_HD int c3_lo(int i, int U, int P) { return int(int64_t(i) * U / P); }
+MG_HD int c3_cta(int u, int U, int P) { return int((int64_t(u + 1) * P - 1) / U); }  // the CTA whose range holds u
+MG_HD int c3_piece(int u, int lo) { return 1 + (u - lo); }
+MG_HD int c3_contrib(int u0, int u1, int U, int P) {  // CTAs holding units of [u0, u1]
+  int n = 1;
+  for (int u = u0 + 1; u <= u1; ++u) n += c3_lo(c3_cta(u, U, P), U, P) == u;
+  return n;
 }
 
 // attention warp row r (0..15) -> token offset / head-in-group: GQA rows are 16 / hpg tokens x hpg heads (hpg 16

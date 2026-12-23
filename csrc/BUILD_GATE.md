@@ -6,7 +6,11 @@
 | ops_attn.cu | attn_combine_kernel<96> | 48 | 0 | 0 | 0 | 0 | ok |
 | ops_attn.cu | attn_coop2_kernel<false> | 183 | 0 | 0 | 16 | 49152 | ok |
 | ops_attn.cu | attn_coop2_kernel<true> | 187 | 0 | 0 | 16 | 49152 | ok |
-| ops_attn.cu | attn_coop_kernel<0, false> | 193 | 0 | 0 | 16 | 70144 | ok |
+| ops_attn.cu | attn_coop3_kernel<false, false> | 213 | 0 | 0 | 0 | 45320 | ok |
+| ops_attn.cu | attn_coop3_kernel<false, true> | 209 | 0 | 0 | 0 | 45320 | ok |
+| ops_attn.cu | attn_coop3_kernel<true, false> | 219 | 0 | 0 | 0 | 45320 | ok |
+| ops_attn.cu | attn_coop3_kernel<true, true> | 211 | 0 | 0 | 0 | 45320 | ok |
+| ops_attn.cu | attn_coop_kernel<0, false> | 191 | 0 | 0 | 16 | 70144 | ok |
 | ops_attn.cu | attn_coop_kernel<0, true> | 208 | 0 | 0 | 16 | 70144 | ok |
 | ops_attn.cu | attn_coop_kernel<1, false> | 192 | 0 | 0 | 16 | 98560 | ok |
 | ops_attn.cu | attn_coop_kernel<1, true> | 190 | 0 | 0 | 16 | 98560 | ok |

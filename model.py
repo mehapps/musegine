@@ -207,8 +207,7 @@ def tree_move(seq, p0, moves):
     ss = t[src // kvpool.PAGE] * kvpool.PAGE + src % kvpool.PAGE
     ds = t[dst // kvpool.PAGE] * kvpool.PAGE + dst % kvpool.PAGE
     for n in ('k', 'ks', 'v', 'vs'):
-        x = kvpool._u8(pool.t[n]).view(-1, *pool.t[n].shape[2:])
-        x[ds.to(x.device)] = x[ss.to(x.device)]
+        pool.set_slot_rows(n, ds, pool.slot_rows(n, ss))
 
 
 class Model:
@@ -369,13 +368,11 @@ class Model:
         rows = kref.kv_page_write(k, v)
         slots = tbl.t[ps // kvpool.PAGE] * kvpool.PAGE + ps % kvpool.PAGE
         for n, val in rows.items():
-            t = kvpool._u8(pool.t[n]).view(-1, *pool.t[n].shape[2:])
-            t[slots, gi] = kvpool._u8(val)
+            pool.set_slot_layer(n, slots, gi, kvpool._u8(val))
         end = int(ps[-1]) + 1
         allp = torch.arange(end)
         slots = tbl.t[allp // kvpool.PAGE] * kvpool.PAGE + allp % kvpool.PAGE
-        got = {n: kvpool._u8(pool.t[n]).view(-1, *pool.t[n].shape[2:])[slots, gi].view(pool.t[n].dtype)
-               for n in rows}
+        got = {n: pool.slot_rows(n, slots)[:, gi].view(pool.t[n].dtype) for n in rows}
         kk, vv = kref.kv_page_read(got)
         return kk, vv, allp
 
@@ -748,7 +745,9 @@ class Cuda:
         self.rc0 = {w: torch.arange(w, dtype=torch.int32, device=dev) // verify_rows(w) for w in self.cta1}
         # page tables: [0, slots) decode buffer rows, slots = trash (zeros: page 0), then E eager rows
         self.tbl32 = z(slots + 1 + self.E, pool.n, dt=torch.int32)
-        self.pages = tuple(kvpool._u8(pool.t[n]).view(-1, kvpool.G, kvpool.NKV, pool.t[n].shape[-1])
+        # (decode attn r7: a layer-major pool goes to the ops as [pages, G, PAGE, NKV, b]: the 5-d shape selects it)
+        self.pages = tuple(kvpool._u8(pool.t[n]) if pool.lmaj else
+                           kvpool._u8(pool.t[n]).view(-1, kvpool.G, kvpool.NKV, pool.t[n].shape[-1])
                            for n in ('k', 'ks', 'v', 'vs'))
         self.ncp = T // 4 + 8 + self.E                     # eager CTAs (4 or 8 rows each: self.prow)
         self.ndec = self.bmax * max(w for w in BUCKETS_W if w <= W)  # decode CTAs (<= one per row)

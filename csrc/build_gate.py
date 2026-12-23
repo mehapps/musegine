@@ -107,6 +107,8 @@ def dynamic_smem(name):
         return 2 * 64 * 256 + 8 * 16 * (128 + 2) * 4
     if 'attn_coop2_kernel' in name:
         return 3 * (2 * 64 * 64 + 2 * 64 * 8) + 64 * 256 + 16 * 72 * 4 + 4 * 16 * 4 + 64 * 4
+    if 'attn_coop3_kernel' in name:  # decode attn r6 (smem.h attn_coop3_smem)
+        return 3 * (2 * 64 * 64 + 2 * 64 * 8) + 64 * 256 + 4 * 16 * 4 + (256 + 2) * 4
     if 'vit_gemm_kernel' in name:
         return 3 * 128 * 80 * 2
     return 0

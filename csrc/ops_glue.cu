@@ -159,12 +159,15 @@ QkvgArgs qkvg_args(const Tensor& acc, int64_t nh, int64_t nkv, double qk_scale, 
     TORCH_CHECK(ring->dim() == 6 && row_slot.has_value(), "qkvg_post: ring [S, R, SW, 2, nkv, 128] + row_slot");
     p.ring = optr<__nv_bfloat16>(ring); p.R = int(ring->size(1)); p.SW = int(ring->size(2)); p.layer = int(layer);
   }
-  if (pk.has_value()) {  // pool [slots, G, nkv, 64]
+  if (pk.has_value()) {  // pool [slots, G, nkv, 64], or layer-major [pages, G, 256, nkv, 64] (decode attn r7)
     TORCH_CHECK(pks.has_value() && pv.has_value() && pvs.has_value() && tbl.has_value() && row_slot.has_value(),
                 "qkvg_post: pages need pk / pks / pv / pvs / tbl / row_slot");
     MG_CHECK_DT(*tbl, at::kInt);
     p.pk = optr<uint8_t>(pk); p.pks = optr<uint8_t>(pks); p.pv = optr<uint8_t>(pv); p.pvs = optr<uint8_t>(pvs);
-    p.tbl = optr<const int32_t>(tbl); p.tbl_stride = int(tbl->size(1)); p.G = int(pk->size(pk->dim() - 3));
+    p.tbl = optr<const int32_t>(tbl); p.tbl_stride = int(tbl->size(1));
+    p.lmaj = pk->dim() == 5;
+    TORCH_CHECK(!p.lmaj || pk->size(2) == PAGE, "qkvg_post: layer-major pool [pages, G, 256, nkv, 64]");
+    p.G = int(p.lmaj ? pk->size(1) : pk->size(pk->dim() - 3));
     p.glayer = int(glayer);
   }
   p.k_out = optr<float>(k_out); p.v_out = optr<float>(v_out);

@@ -143,6 +143,30 @@ bool run_slide8(AttnArgs p, int ncta, int heads_y, int T) {
   return true;
 }
 
+// decode attn r6: attn_coop3_kernel on gridDim.x persistent CTAs = 2 per SM (the occupancy the 45 KB / <= 255
+// registers allow, capped at C3_PMAX; MG_ATTN_COOP3_P overrides). The tree instantiation only with masks.
+template <bool TREE, bool PROF>
+void launch_coop3_t(const AttnArgs& p) {
+  MG_ALLOW_SMEM((attn_coop3_kernel<TREE, PROF>), Coop3Smem::BYTES);
+  MG_PREFER_SMEM((attn_coop3_kernel<TREE, PROF>));
+  static const int full = [] {
+    int dev = 0, sms = 0, occ = 0;
+    C10_CUDA_CHECK(cudaGetDevice(&dev));
+    C10_CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, attn_coop3_kernel<TREE, PROF>, ATT_WARPS * 32,
+                                                                 Coop3Smem::BYTES));
+    return std::min(C3_PMAX, std::max(occ, 1) * sms);
+  }();
+  const int pe = env_int("MG_ATTN_COOP3_P", 0);
+  launch(attn_coop3_kernel<TREE, PROF>, dim3(pe > 0 ? std::min(pe, C3_PMAX) : full), dim3(ATT_WARPS * 32),
+         Coop3Smem::BYTES, p);
+}
+template <bool PROF>
+void launch_coop3(const AttnArgs& p) {
+  if (p.tmask != nullptr) launch_coop3_t<true, PROF>(p);
+  else launch_coop3_t<false, PROF>(p);
+}
+
 template <int D, int QM, int KS, int HPG>
 void run_attn(AttnArgs p, int ncta, int heads_y, int jz, const int32_t* row_cta, int T, int nh, int64_t c2from = 0,
               int64_t vfrom = 0) {
@@ -192,14 +216,20 @@ void run_attn(AttnArgs p, int ncta, int heads_y, int jz, const int32_t* row_cta,
     // per row on the device: rows with context (keys) >= c2from run coop2, the others coop (c2from comes from
     // data/attn_variants.json per bucket, so a captured graph stays right for every context it replays). The
     // partials are equal bit for bit, so the split never changes results. 2: coop2 only, 1: coop only, 0 attn_kernel
-    const int coop = env_int("MG_ATTN_COOP", 3);
+    // decode attn r6: MG_ATTN_COOP=4 (default) runs the persistent split-unit kernel (attn_coop3_kernel) in coop2's
+    // place, for every row from MG_ATTN_COOP3_FROM keys (default 1: all; rows below go to coop), same partials;
+    // MG_ATTN_COOP3_P overrides its CTA count (tests). Above C3_MAXR rows a call keeps mode 3.
+    const int coop = env_int("MG_ATTN_COOP", 4);
     if (!direct && T == ncta && p.k_scr == nullptr && !p.block && coop) {
       constexpr int KS2 = KS == KS_PAGES ? KS_PAGES : KS_RING;
       TORCH_CHECK(int64_t(p.G) * SPLIT / PAGE + 1 <= COOP_PGMAX, "attention coop: key group spans too many pages");
+      const bool c3 = KS2 == KS_PAGES && coop == 4 && ncta <= C3_MAXR && p.G <= C3_SLOTS;  // (<= 7 later splits a group)
+      const int mode = coop == 4 && !c3 ? 3 : coop;
+      if (c3) c2from = std::max(env_int("MG_ATTN_COOP3_FROM", 1), 1);
       // no row of this call reaches c2from (J groups bound its keys): coop alone; c2from <= 1: coop2 alone
       const int64_t cmax = int64_t(p.J) * p.G * SPLIT;
-      const bool run2 = KS2 == KS_PAGES && (coop == 2 || (coop >= 3 && c2from <= cmax));
-      const bool run1 = KS2 != KS_PAGES || coop == 1 || (coop >= 3 && c2from > 1);
+      const bool run2 = KS2 == KS_PAGES && (mode == 2 || (mode >= 3 && c2from <= cmax));
+      const bool run1 = KS2 != KS_PAGES || mode == 1 || (mode >= 3 && c2from > 1);
       // spec perf: verify rows (8-entry groups of one request) at context >= vfrom on the 8-warp verify kernel
       const bool runv = KS2 == KS_PAGES && vfrom > 0 && ncta >= 8 && env_int("MG_VERIFY_MMA", 1);
       if (runv) {
@@ -208,7 +238,7 @@ void run_attn(AttnArgs p, int ncta, int heads_y, int jz, const int32_t* row_cta,
       }
       // decode r5: the combine inside the coop kernels (attn.cuh coop_finish), not with the verify kernel in the call
       // (ring rows fold in one round: J <= 8, the sliding layers' J_SLIDING = 6)
-      p.fcomb = !runv && env_int("MG_ATTN_FCOMB", 0) && int64_t(T) * p.nkv <= FCOMB_MAX && (KS2 == KS_PAGES || p.J <= 8);
+      p.fcomb = !runv && !(c3 && run2) && env_int("MG_ATTN_FCOMB", 0) && int64_t(T) * p.nkv <= FCOMB_MAX && (KS2 == KS_PAGES || p.J <= 8);
       if (run1) {
         AttnArgs p1 = p;
         p1.csel = run2 ? int(c2from) : 0;  // (c2from <= cmax < 2^31 when both run)
@@ -221,7 +251,13 @@ void run_attn(AttnArgs p, int ncta, int heads_y, int jz, const int32_t* row_cta,
         }
       }
       if constexpr (KS2 == KS_PAGES) {
-        if (run2) {
+        if (run2 && c3) {
+          AttnArgs p3 = p;
+          p3.csel = run1 ? -int(c2from) : 0;
+          p3.ncta = ncta;
+          if (env_int("MG_ATTN_PROF", 0)) launch_coop3<true>(p3);
+          else launch_coop3<false>(p3);
+        } else if (run2) {
           AttnArgs p2 = p;
           p2.csel = run1 ? -int(c2from) : 0;
           if (p.tmask != nullptr) {
@@ -287,13 +323,13 @@ void attention(const Tensor& q, const OptT& gate, const Tensor& out, const OptT&
     MG_CHECK_CUDA((*tmask));
     MG_CHECK_DT((*tmask), at::kInt);
     TORCH_CHECK(tmask->numel() == T && part_o.has_value() && (kind == 0 || kind == 1) && T == ncta &&
-                    !k_scr.has_value() && env_int("MG_ATTN_COOP", 3) != 0,
+                    !k_scr.has_value() && env_int("MG_ATTN_COOP", 4) != 0,
                 "attention: tmask needs decode rows with one CTA each on the coop kernels");
     p.tmask = optr<const int32_t>(tmask);
   }
   // (coop kernels and combine only) MG_PDL_EARLY: 1 (default) right after the PDL wait, 2 before it (perf round 2,
   // measured no gain: round 3 restored 1), 0 at the end
-  p.early = env_int("MG_ATTN_COOP", 3) ? std::min(std::max(env_int("MG_PDL_EARLY", 1), 0), 2) : 0;
+  p.early = env_int("MG_ATTN_COOP", 4) ? std::min(std::max(env_int("MG_PDL_EARLY", 1), 0), 2) : 0;
   if (row_ws.has_value()) {
     MG_CHECK_CUDA((*row_ws));
     MG_CHECK_DT((*row_ws), at::kFloat);
@@ -326,7 +362,9 @@ void attention(const Tensor& q, const OptT& gate, const Tensor& out, const OptT&
     TORCH_CHECK(pk.has_value() && pks.has_value() && pv.has_value() && pvs.has_value() && tbl.has_value(), "pages");
     p.pk = optr<const uint8_t>(pk); p.pks = optr<const uint8_t>(pks); p.pv = optr<const uint8_t>(pv);
     p.pvs = optr<const uint8_t>(pvs); p.tbl = optr<const int32_t>(tbl); p.tbl_stride = int(tbl->size(1));
-    p.Gl = int(pk->size(pk->dim() - 3)); p.glayer = int(glayer);
+    p.lmaj = pk->dim() == 5;  // decode attn r7: layer-major pool [pages, G, 256, nkv, 64] (index.h kv_row)
+    TORCH_CHECK(!p.lmaj || pk->size(2) == PAGE, "attention: layer-major pool [pages, G, 256, nkv, 64]");
+    p.Gl = int(p.lmaj ? pk->size(1) : pk->size(pk->dim() - 3)); p.glayer = int(glayer);
     // coop2_from: bits 0-31 the coop / coop2 crossover (keys), bits 32+ (spec perf) the context from which verify
     // rows (8-entry groups of one request in a per-row table) run on the 8-warp verify kernel, 0 off
     const int64_t c2 = std::max<int64_t>(coop2_from, 0);
@@ -352,14 +390,16 @@ void attention(const Tensor& q, const OptT& gate, const Tensor& out, const OptT&
 // fp8 ping-pong, row 1 the sliding prefill kernel, column 7 sub-chunks), then zeroed when reset
 void attn_prof(const Tensor& out, bool reset) {
   MG_CHECK_CUDA(out);
-  TORCH_CHECK(out.scalar_type() == at::kLong && out.numel() == 2 * PROF_PH && out.is_contiguous(), "attn_prof: int64 [2, 8]");
+  const int rows = int(out.numel() / PROF_PH);  // (decode attn r6: row 2 = the coop3 decode kernel; [2, 8] still works)
+  TORCH_CHECK(out.scalar_type() == at::kLong && (rows == 2 || rows == 3) && out.numel() == rows * PROF_PH &&
+                  out.is_contiguous(), "attn_prof: int64 [2 or 3, 8]");
   auto st = c10::cuda::getCurrentCUDAStream();
-  C10_CUDA_CHECK(cudaMemcpyFromSymbolAsync(out.data_ptr(), g_attn_prof, sizeof(unsigned long long) * 2 * PROF_PH, 0,
+  C10_CUDA_CHECK(cudaMemcpyFromSymbolAsync(out.data_ptr(), g_attn_prof, sizeof(unsigned long long) * rows * PROF_PH, 0,
                                            cudaMemcpyDeviceToDevice, st));
   if (reset) {
     void* a = nullptr;
     C10_CUDA_CHECK(cudaGetSymbolAddress(&a, g_attn_prof));
-    C10_CUDA_CHECK(cudaMemsetAsync(a, 0, sizeof(unsigned long long) * 2 * PROF_PH, st));
+    C10_CUDA_CHECK(cudaMemsetAsync(a, 0, sizeof(unsigned long long) * 3 * PROF_PH, st));
   }
 }
 

@@ -307,7 +307,10 @@ class Emu:
                 assert tbl is not None and row_slot is not None and tbl.dtype == torch.int32
                 slot = tbl.long()[row_slot.long(), wp // kref_page()] * kref_page() + wp % kref_page()
                 for t, n in ((pk, 'k'), (pks, 'ks'), (pv, 'v'), (pvs, 'vs')):
-                    t.view(U8)[slot, glayer] = rows[n].view(U8)
+                    if t.dim() == 5:  # (decode attn r7: layer-major pool)
+                        t.view(U8)[slot // kref_page(), glayer, slot % kref_page()] = rows[n].view(U8)
+                    else:
+                        t.view(U8)[slot, glayer] = rows[n].view(U8)
             if kq is not None:
                 for t, n in ((kq, 'k'), (kqs, 'ks'), (vq, 'v'), (vqs, 'vs')):
                     t.view(U8).copy_(rows[n].view(U8).view(t.shape))
@@ -418,7 +421,9 @@ class Emu:
         rs = int(row_slot[x0])
         if kind == 0:
             sl = tbl.long()[rs, spos // kref_page()] * kref_page() + spos % kref_page()
-            rows = {n: t.view(U8)[sl, glayer] for t, n in ((pk, 'k'), (pks, 'ks'), (pv, 'v'), (pvs, 'vs'))}
+            pg = kref_page()  # (decode attn r7: a 5-d pool is layer-major [pages, G, PAGE, NKV, b])
+            rows = {n: (t.view(U8)[sl // pg, glayer, sl % pg] if t.dim() == 5 else t.view(U8)[sl, glayer])
+                    for t, n in ((pk, 'k'), (pks, 'ks'), (pv, 'v'), (pvs, 'vs'))}
             rows['ks'], rows['vs'] = rows['ks'].view(F8), rows['vs'].view(F8)
             k, v = kref.kv_page_read(rows)
             k, v = k.to(BF), v.to(BF)

@@ -34,6 +34,7 @@ struct AttnArgs {
   const uint8_t *pk, *pks, *pv, *pvs;
   const int32_t* tbl;
   int tbl_stride, Gl, glayer;  // pool layers, this layer's index
+  int lmaj;                    // decode attn r7: layer-major pool (index.h kv_row)
   // KS_RING (+ prefill scratch: keys at positions >= pos[seq row 0] come from scratch rows)
   const __nv_bfloat16* ring;
   int R, SW, layer;
@@ -133,7 +134,7 @@ __device__ __forceinline__ void fetch_pages(const AttnArgs& p, int4 c, int h, in
   f.ok = kp >= kr.first && kp <= kr.last;
   if (f.ok) {
     int64_t slot = page_slot(p.tbl + int64_t(p.row_slot[c.x]) * p.tbl_stride, kp);
-    int64_t base = (slot * p.Gl + p.glayer) * p.nkv + h;
+    int64_t base = kv_row(slot, p.Gl, p.glayer, p.lmaj) * p.nkv + h;
     const uint4* kq = reinterpret_cast<const uint4*>(p.pk + base * 64 + hf * 32);
     const uint4* vq = reinterpret_cast<const uint4*>(p.pv + base * 64 + hf * 32);
     f.kc[0] = kq[0]; f.kc[1] = kq[1]; f.vc[0] = vq[0]; f.vc[1] = vq[1];
@@ -220,7 +221,7 @@ __device__ __forceinline__ void issue_kv_async(const AttnArgs& p, int4 c, int h,
 // template instances; the production ones carry none of it). Lane 0 of every warp adds its per-phase SM cycles into
 // g_attn_prof[kernel][phase] (op attn_prof reads / resets them): a measured breakdown where ncu can't run.
 constexpr int PROF_PH = 8;  // phases per kernel; slot 7 = sub-chunks visited (summed over warps)
-__device__ unsigned long long g_attn_prof[2 * PROF_PH];
+__device__ unsigned long long g_attn_prof[3 * PROF_PH];  // (decode attn r6: row 2 = attn_coop3_kernel)
 template <bool ON>
 struct Prof {
   uint32_t t = 0, a[PROF_PH - 1] = {};
@@ -1037,7 +1038,7 @@ __global__ void __maxnreg__(coop_maxreg(KS, TREE)) attn_coop_kernel(AttnArgs p) 
         const bool ok = kp >= first && kp <= last;
         const int64_t sl = TREE && ok && kp >= tanchor ? page_slot(p.tbl + int64_t(rs) * p.tbl_stride, tree_key(kp, qpos, tm))
                                          : slot0 + key;
-        const int64_t base = (sl * p.Gl + p.glayer) * p.nkv + h;
+        const int64_t base = kv_row(sl, p.Gl, p.glayer, p.lmaj) * p.nkv + h;
         cp_async16_z(raw + kv * 4096 + key * 64 + ch * 16, (kv ? vpage : kpage) + (ok ? base * 64 + ch * 16 : 0), ok);
       }
       {  // scales: 64 keys x 2 x 8 B
@@ -1045,7 +1046,7 @@ __global__ void __maxnreg__(coop_maxreg(KS, TREE)) attn_coop_kernel(AttnArgs p) 
         const bool ok = kp >= first && kp <= last;
         const int64_t sl = TREE && ok && kp >= tanchor ? page_slot(p.tbl + int64_t(rs) * p.tbl_stride, tree_key(kp, qpos, tm))
                                          : slot0 + key;
-        const int64_t base = (sl * p.Gl + p.glayer) * p.nkv + h;
+        const int64_t base = kv_row(sl, p.Gl, p.glayer, p.lmaj) * p.nkv + h;
         cp_async8_z(raw + 8192 + kv * 512 + key * 8, (kv ? vspage : kspage) + (ok ? base * 8 : 0), ok);
       }
     } else {
@@ -1252,7 +1253,7 @@ __device__ __forceinline__ void fetch_pages_q(const AttnArgs& p, const int32_t* 
   f.ok = kp >= first && kp <= last;
   if (f.ok) {
     int64_t slot = page_slot(trow, kp);
-    int64_t base = (slot * p.Gl + p.glayer) * p.nkv + h;
+    int64_t base = kv_row(slot, p.Gl, p.glayer, p.lmaj) * p.nkv + h;
     f.kc = *reinterpret_cast<const uint4*>(p.pk + base * 64 + qt * 16);
     f.vc = *reinterpret_cast<const uint4*>(p.pv + base * 64 + qt * 16);
     f.sc = uint32_t(*reinterpret_cast<const uint16_t*>(p.pks + base * 8 + qt * 2)) |
@@ -2768,14 +2769,14 @@ __global__ void __launch_bounds__(ATT_WARPS * 32, 2) attn_coop2_kernel(AttnArgs 
       const int kp = kp0 + key;
       const bool ok = kp >= first && kp <= last;
       const int64_t sl = TREE && ok && kp >= tanchor ? page_slot(trow_g, tree_key(kp, qpos, tm)) : slot0 + key;
-      const int64_t base = (sl * p.Gl + p.glayer) * p.nkv + h;
+      const int64_t base = kv_row(sl, p.Gl, p.glayer, p.lmaj) * p.nkv + h;
       cp_async16_z(raw + kv * 4096 + key * 64 + ch * 16, (kv ? p.pv : p.pk) + (ok ? base * 64 + ch * 16 : 0), ok);
     }
     {
       const int kv = tid >> 6, key = tid & 63, kp = kp0 + key;
       const bool ok = kp >= first && kp <= last;
       const int64_t sl = TREE && ok && kp >= tanchor ? page_slot(trow_g, tree_key(kp, qpos, tm)) : slot0 + key;
-      const int64_t base = (sl * p.Gl + p.glayer) * p.nkv + h;
+      const int64_t base = kv_row(sl, p.Gl, p.glayer, p.lmaj) * p.nkv + h;
       cp_async8_z(raw + 8192 + kv * 512 + key * 8, (kv ? p.pvs : p.pks) + (ok ? base * 8 : 0), ok);
     }
   };
@@ -2927,6 +2928,468 @@ __global__ void __launch_bounds__(ATT_WARPS * 32, 2) attn_coop2_kernel(AttnArgs 
   }
   cp_async_wait<0>();
   coop_finish<5, true>(p, c, kr, h, go, gm, gl, smem);  // (raw + bf16 K / V + p: 47.5 KB, 5 groups need 41.6)
+  if (!p.early) pdl_launch();
+}
+
+// ------------------------------------------------- decode attn r6: persistent split-unit decode attention (coop3)
+// Why coop / coop2 stall at long context: their work unit is a 4,096-key group (one CTA, 64 sub-chunks in a serial
+// chain). 1M B = 1 is 512 such CTAs on 340 coop2 slots (1.5 rounds: the second half-empty), B = 4 2,048 (6.02 -> 7
+// rounds), and at 128k B = 1 only 64 CTAs run, each a ~85 us latency chain while 106 SMs idle. Here the unit is the
+// 512-key split (8 x finer: the split state already restarts at every split, so splits are independent; only the
+// group fold is ordered). gridDim.x persistent CTAs (2 per SM) take contiguous unit ranges (index.h c3_*): the
+// cp.async ring runs straight across unit, head and row boundaries (an issue cursor NST - 1 sub-chunks ahead of the
+// compute cursor, its page-table entry loaded one sub-chunk early), q reloads only when the (row, head) changes.
+// Per sub-chunk the body is coop2's, operation for operation (p now lives in its stage's dead K codes, swizzled
+// columns: same values). Each split folds into the group state in coop2's order: in registers when the CTA holds the
+// group's first split; a group that crosses CTAs is handed over through g_c3_ws (owner prefix in slot 0, later
+// splits in slots 1..7) and folded, ascending, by the last CTA to arrive. Partials == coop2 == coop bit for bit
+// (matrix: MG_ATTN_COOP=4 vs 1 / 2, any CTA count MG_ATTN_COOP3_P). The handoff buffer is fixed: 8 records per CTA.
+constexpr int C3_MAXR = 256;            // decode rows one launch may carry (more: the launcher keeps coop / coop2)
+constexpr int C3_PMAX = 384;            // persistent CTAs (2 per SM: 340 on 170 SMs)
+constexpr int C3_SLOTS = 8;             // handoff records per CTA
+constexpr int C3_REC = 16 * 128 + 32;   // floats per record: o [16][128], m [16], l [16] (65 L2 lines)
+__device__ __align__(128) float g_c3_ws[C3_PMAX * C3_SLOTS * C3_REC];
+__device__ int g_c3_cnt[C3_PMAX];       // per owner CTA (each owns at most one handed-over group); the last resets
+
+struct Coop3Smem {
+  static constexpr int KB = COOP2_ST * COOP_RAWB;      // bf16 K, then V, of the current sub-chunk
+  static constexpr int RED = KB + ATT_KC * 256;        // per-warp row max
+  static constexpr int BASE = RED + ATT_WARPS * 16 * 4;  // unit prefix sums per row [C3_MAXR + 1], + last flag
+  static constexpr int BYTES = BASE + (C3_MAXR + 2) * 4;
+};
+static_assert(Coop3Smem::BYTES == attn_coop3_smem(), "smem.h attn_coop3_smem");
+static_assert(16 * 64 * 4 <= 2 * ATT_KC * 32, "coop3: fp32 p [16][64] fits its stage's K codes");
+
+__device__ __forceinline__ int c3_pidx(int r, int col) { return r * 64 + (col ^ ((r & 7) << 3)); }
+
+struct C3Row {  // a decode row's key range and split units (ns = 0: another kernel of the launch owns it)
+  int first, last, s0, ns, cend, g0, qpos, x, tanchor;
+  uint32_t tm;
+  const int32_t* trow;
+};
+
+template <bool TREE>
+__device__ __forceinline__ C3Row c3_row(const AttnArgs& p, int e) {
+  C3Row r;
+  const int4 c = p.cta[e];
+  const KeyRange kr = cta_keys<128, QM_GQA, KS_PAGES>(p, c);
+  r.first = int(kr.first);
+  r.last = int(kr.last);
+  r.x = c.x;
+  r.qpos = p.pos[c.x];
+  const int64_t g0 = group_of(kr.first, p.G), g1 = min(group_of(kr.last, p.G), g0 + p.J - 1);  // (coop2's grid)
+  r.g0 = int(g0);
+  r.cend = int(min(kr.last, (g1 + 1) * p.G * int64_t(SPLIT) - 1));
+  r.s0 = int((kr.first & ~int64_t(ATT_KC - 1)) / SPLIT);
+  const bool skip = mma_owns(p, e) || (p.csel > 0 ? kr.last + 1 >= p.csel : (p.csel < 0 && kr.last + 1 < -int64_t(p.csel)));
+  r.ns = skip ? 0 : r.cend / SPLIT - r.s0 + 1;
+  r.tm = TREE && p.tmask != nullptr ? uint32_t(p.tmask[c.x]) : 0u;
+  r.tanchor = TREE && r.tm ? r.qpos - (__popc(r.tm) - 1) : 0x7fffffff;
+  r.trow = p.tbl + int64_t(p.row_slot[c.x]) * p.tbl_stride;
+  return r;
+}
+
+struct C3Cur {  // unit u = (row e, kv head h, split s0 + i); sub-chunk [kp0, kp0 + 64); the unit's last key ce
+  int u, e, h, i, kp0, ce;
+  C3Row r;
+};
+
+__device__ __forceinline__ void c3_unit(C3Cur& k) {  // coop2's cs / ce, cut at the split
+  const int s = k.r.s0 + k.i;
+  k.kp0 = max(s * SPLIT, k.r.first & ~(ATT_KC - 1));
+  k.ce = min(k.r.cend, (s + 1) * SPLIT - 1);
+}
+
+template <bool TREE>
+__device__ __forceinline__ void c3_seek(C3Cur& k, const AttnArgs& p, const int* base, int nrow, int u) {
+  int a = 0, b = nrow;  // the last row with base <= u (never an empty one: base[nrow] > u)
+  while (b - a > 1) {
+    const int m = (a + b) >> 1;
+    if (base[m] <= u) a = m;
+    else b = m;
+  }
+  k.u = u;
+  k.e = a;
+  k.r = c3_row<TREE>(p, a);
+  const int rel = u - base[a];
+  k.h = rel / k.r.ns;
+  k.i = rel - k.h * k.r.ns;
+  c3_unit(k);
+}
+
+template <bool TREE>
+__device__ __forceinline__ bool c3_next(C3Cur& k, const AttnArgs& p, const int* base, int hi) {
+  k.kp0 += ATT_KC;
+  if (k.kp0 <= k.ce) return true;
+  if (++k.u >= hi) return false;
+  if (++k.i == k.r.ns) {
+    k.i = 0;
+    if (++k.h == p.nkv) {
+      k.h = 0;
+      do ++k.e;
+      while (base[k.e + 1] == base[k.e]);
+      k.r = c3_row<TREE>(p, k.e);
+    }
+  }
+  c3_unit(k);
+  return true;
+}
+
+// a state in coop2's lane layout (rows g, g + 8; this warp's columns) <-> a handoff record / the group partial
+__device__ __forceinline__ void c3_put(float* rec, const float (&o)[4][4], const float (&m)[2], const float (&l)[2]) {
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+#pragma unroll
+  for (int hh = 0; hh < 2; ++hh) {
+    const int r = g + 8 * hh;
+#pragma unroll
+    for (int x = 0; x < 4; ++x)
+      *reinterpret_cast<float2*>(rec + r * 128 + 8 * (4 * warp + x) + 2 * t) = make_float2(o[x][2 * hh], o[x][2 * hh + 1]);
+    if (warp == 0 && t == 0) {
+      rec[2048 + r] = m[hh];
+      rec[2064 + r] = l[hh];
+    }
+  }
+}
+__device__ __forceinline__ void c3_get(const float* rec, float (&o)[4][4], float (&m)[2], float (&l)[2]) {
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+#pragma unroll
+  for (int hh = 0; hh < 2; ++hh) {
+    const int r = g + 8 * hh;
+#pragma unroll
+    for (int x = 0; x < 4; ++x) {
+      const float2 v = __ldcg(reinterpret_cast<const float2*>(rec + r * 128 + 8 * (4 * warp + x) + 2 * t));
+      o[x][2 * hh] = v.x;
+      o[x][2 * hh + 1] = v.y;
+    }
+    m[hh] = __ldcg(rec + 2048 + r);
+    l[hh] = __ldcg(rec + 2064 + r);
+  }
+}
+__device__ __forceinline__ void c3_part(const AttnArgs& p, int x, int h, int j, const float (&o)[4][4],
+                                        const float (&m)[2], const float (&l)[2]) {  // = coop_finish's partial
+  constexpr int D = 128, HPG = 16;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+#pragma unroll
+  for (int hh = 0; hh < 2; ++hh) {
+    const int r = g + 8 * hh;
+    const int64_t slot = (int64_t(x) * p.nh + attn_row_head(r, HPG, h)) * p.J + j;
+#pragma unroll
+    for (int xx = 0; xx < 4; ++xx)
+      *reinterpret_cast<float2*>(p.part_o + slot * D + 8 * (4 * warp + xx) + 2 * t) =
+          make_float2(o[xx][2 * hh], o[xx][2 * hh + 1]);
+    if (warp == 0 && t == 0) {
+      p.part_ml[slot * 2] = m[hh];
+      p.part_ml[slot * 2 + 1] = l[hh];
+    }
+  }
+}
+__device__ __forceinline__ float* c3_rec(int cta, int k) { return g_c3_ws + (int64_t(cta) * C3_SLOTS + k) * C3_REC; }
+// (coop2's split -> group fold, per element)
+__device__ __forceinline__ void c3_fold(float (&go)[4][4], float (&gm)[2], float (&gl)[2], const float (&so)[4][4],
+                                        const float (&sm)[2], const float (&sl)[2]) {
+#pragma unroll
+  for (int hh = 0; hh < 2; ++hh) {
+    float a, b;
+    fold_ml(gm[hh], gl[hh], sm[hh], sl[hh], a, b);
+#pragma unroll
+    for (int x = 0; x < 4; ++x)
+#pragma unroll
+      for (int e = 0; e < 2; ++e)
+        go[x][2 * hh + e] = __fadd_rn(__fmul_rn(go[x][2 * hh + e], a), __fmul_rn(so[x][2 * hh + e], b));
+  }
+}
+
+// PROF (MG_ATTN_PROF): phases 0 wait for the stage + barrier, 1 issue (+ cursor), 2 K dequant + barrier, 3 QK^T +
+// row max + barrier, 4 V dequant + p + barrier, 5 psum + P V, 6 unit end (fold / handoff); g_attn_prof row 2
+template <bool TREE, bool PROF>
+__global__ void __launch_bounds__(ATT_WARPS * 32, 2) attn_coop3_kernel(AttnArgs p) {
+  constexpr int D = 128, HPG = 16, NST = COOP2_ST;
+  extern __shared__ __align__(16) uint8_t smem[];
+  uint8_t* kb = smem + Coop3Smem::KB;
+  float* red = reinterpret_cast<float*>(smem + Coop3Smem::RED);
+  int* base = reinterpret_cast<int*>(smem + Coop3Smem::BASE);
+  int* flag = base + C3_MAXR + 1;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
+  const int mi = lane >> 3, mr = lane & 7;
+  Prof<PROF> pr;
+  if (p.early == 2) pdl_launch();
+  pdl_wait();
+  if (p.early == 1) pdl_launch();
+  pr.start();
+  const int nrow = p.ncta;
+  for (int e = tid; e < nrow; e += ATT_WARPS * 32) base[e + 1] = p.nkv * c3_row<TREE>(p, e).ns;
+  __syncthreads();
+  if (warp == 0) {  // prefix sums: lane runs of per rows, then a warp scan
+    const int per = (nrow + 31) >> 5;
+    int sum = 0;
+    for (int k = 0; k < per; ++k) {
+      const int e = lane * per + k + 1;
+      if (e <= nrow) sum += base[e];
+    }
+    int inc = sum;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+      const int v = __shfl_up_sync(0xffffffffu, inc, o);
+      if (lane >= o) inc += v;
+    }
+    int run = inc - sum;
+    for (int k = 0; k < per; ++k) {
+      const int e = lane * per + k + 1;
+      if (e <= nrow) base[e] = run += base[e];
+    }
+    if (lane == 0) base[0] = 0;
+  }
+  __syncthreads();
+  const int U = base[nrow], P = int(gridDim.x);
+  const int lo = c3_lo(int(blockIdx.x), U, P), hi = c3_lo(int(blockIdx.x) + 1, U, P);
+  if (lo >= hi) return;
+  C3Cur I, C;
+  c3_seek<TREE>(I, p, base, nrow, lo);
+  C = I;
+  int pgI = I.r.trow[I.kp0 / PAGE];
+  bool iv = true;
+  int sti = 0;
+  auto step_issue = [&]() {  // coop2's raw NVFP4 copy of the issue cursor's sub-chunk, then the cursor moves on
+    if (iv) {
+      const int kp0 = I.kp0;
+      uint8_t* raw = smem + sti * COOP_RAWB;
+      const int64_t slot0 = int64_t(pgI) * PAGE + (kp0 % PAGE);
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        const int i = tid + u * ATT_WARPS * 32, kv = i >> 8, key = (i >> 2) & 63, ch = i & 3;
+        const int kp = kp0 + key;
+        const bool ok = kp >= I.r.first && kp <= I.r.last;
+        const int64_t sl =
+            TREE && ok && kp >= I.r.tanchor ? page_slot(I.r.trow, tree_key(kp, I.r.qpos, I.r.tm)) : slot0 + key;
+        const int64_t b = kv_row(sl, p.Gl, p.glayer, p.lmaj) * p.nkv + I.h;
+        cp_async16_z(raw + kv * 4096 + key * 64 + ch * 16, (kv ? p.pv : p.pk) + (ok ? b * 64 + ch * 16 : 0), ok);
+      }
+      {
+        const int kv = tid >> 6, key = tid & 63, kp = kp0 + key;
+        const bool ok = kp >= I.r.first && kp <= I.r.last;
+        const int64_t sl =
+            TREE && ok && kp >= I.r.tanchor ? page_slot(I.r.trow, tree_key(kp, I.r.qpos, I.r.tm)) : slot0 + key;
+        const int64_t b = kv_row(sl, p.Gl, p.glayer, p.lmaj) * p.nkv + I.h;
+        cp_async8_z(raw + 8192 + kv * 512 + key * 8, (kv ? p.pvs : p.pks) + (ok ? b * 8 : 0), ok);
+      }
+      sti = sti + 1 == NST ? 0 : sti + 1;
+      iv = c3_next<TREE>(I, p, base, hi);
+      if (iv) pgI = I.r.trow[I.kp0 / PAGE];  // (consumed at the next issue, a sub-chunk later)
+    }
+    cp_async_commit();
+  };
+#pragma unroll
+  for (int s = 0; s < NST - 1; ++s) step_issue();
+  uint32_t qa[D / 16][4];
+  int qe = -1, qh = -1;
+  auto loadq = [&]() {
+    qe = C.e;
+    qh = C.h;
+#pragma unroll
+    for (int hh = 0; hh < 2; ++hh) {
+      const __nv_bfloat16* qrow = p.q + (int64_t(C.r.x) * p.nh + attn_row_head(g + 8 * hh, HPG, C.h)) * D;
+#pragma unroll
+      for (int kk = 0; kk < D / 16; ++kk) {
+        qa[kk][hh] = *reinterpret_cast<const uint32_t*>(qrow + 16 * kk + 2 * t);
+        qa[kk][2 + hh] = *reinterpret_cast<const uint32_t*>(qrow + 16 * kk + 8 + 2 * t);
+      }
+    }
+  };
+  loadq();
+  float sm_[2] = {-INFINITY, -INFINITY}, sl_[2] = {0.f, 0.f}, so[4][4];
+  float gm[2] = {-INFINITY, -INFINITY}, gl[2] = {0.f, 0.f}, go[4][4];
+#pragma unroll
+  for (int a = 0; a < 4; ++a) go[a][0] = go[a][1] = go[a][2] = go[a][3] = so[a][0] = so[a][1] = so[a][2] = so[a][3] = 0.f;
+  const int dkey = tid >> 1, dhf = tid & 1;  // this thread's dequant share (store_pages' mapping)
+  int stc = 0;
+  bool fresh = true;  // the next sub-chunk starts a unit (split state reset)
+  uint32_t nsub = 0;
+  pr.lap(6);
+  while (true) {
+    const int kp0 = C.kp0, first = C.r.first, last = C.r.last, qpos = C.r.qpos;
+    cp_async_wait<NST - 2>();
+    __syncthreads();  // sub-chunk landed; every warp is past the previous one (its stage, V buffer, red free)
+    pr.lap(0);
+    step_issue();
+    pr.lap(1);
+    const uint8_t* raw = smem + stc * COOP_RAWB;
+    float* pf = reinterpret_cast<float*>(smem + stc * COOP_RAWB);  // (K codes: dead once K is in; reissued only
+                                                                   // after the next top barrier)
+    const bool dok = kp0 + dkey >= first && kp0 + dkey <= last;
+    {
+      const uint4 cc[2] = {*reinterpret_cast<const uint4*>(raw + dkey * 64 + dhf * 32),
+                           *reinterpret_cast<const uint4*>(raw + dkey * 64 + dhf * 32 + 16)};
+      store_blocks<4>(&cc[0].x, *reinterpret_cast<const uint32_t*>(raw + 8192 + dkey * 8 + dhf * 4), dok, kb, dkey,
+                      dhf * 8);
+    }
+    __syncthreads();  // K in
+    pr.lap(2);
+    if (fresh) {
+      fresh = false;
+      sm_[0] = sm_[1] = -INFINITY;
+      sl_[0] = sl_[1] = 0.f;
+#pragma unroll
+      for (int a = 0; a < 4; ++a) so[a][0] = so[a][1] = so[a][2] = so[a][3] = 0.f;
+    }
+    float sc[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+#pragma unroll
+    for (int kk = 0; kk < D / 16; ++kk) {
+      uint32_t r[4];
+      ldmatrix_x4(r, kb + swz(16 * warp + (mi >> 1) * 8 + mr, 2 * kk + (mi & 1)));
+      mma_bf16(sc[0], qa[kk][0], qa[kk][1], qa[kk][2], qa[kk][3], r[0], r[1]);
+      mma_bf16(sc[1], qa[kk][0], qa[kk][1], qa[kk][2], qa[kk][3], r[2], r[3]);
+    }
+    const int kl = kp0 + ATT_KC - 1;
+    const bool full = kp0 >= first && kl <= last && visible(qpos, kl, p.window) && visible(qpos, kp0, p.window);
+    float cmax[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int kp = kp0 + 8 * (2 * warp + a) + 2 * t + (i & 1);
+        const bool vis = full || (kp >= first && kp <= last && visible(qpos, kp, p.window));
+        const float v = vis ? __fmul_rn(sc[a][i], p.scale) : -INFINITY;
+        sc[a][i] = v;
+        cmax[i >> 1] = fmaxf(cmax[i >> 1], v);
+      }
+#pragma unroll
+    for (int hh = 0; hh < 2; ++hh) {
+      cmax[hh] = fmaxf(cmax[hh], __shfl_xor_sync(0xffffffffu, cmax[hh], 1));
+      cmax[hh] = fmaxf(cmax[hh], __shfl_xor_sync(0xffffffffu, cmax[hh], 2));
+    }
+    if (t == 0) {
+      red[warp * 16 + g] = cmax[0];
+      red[warp * 16 + g + 8] = cmax[1];
+    }
+    __syncthreads();  // every warp's max is in; every warp is done reading K
+    pr.lap(3);
+    {
+      const uint4 cc[2] = {*reinterpret_cast<const uint4*>(raw + 4096 + dkey * 64 + dhf * 32),
+                           *reinterpret_cast<const uint4*>(raw + 4096 + dkey * 64 + dhf * 32 + 16)};
+      store_blocks<4>(&cc[0].x, *reinterpret_cast<const uint32_t*>(raw + 8704 + dkey * 8 + dhf * 4), dok, kb, dkey,
+                      dhf * 8);
+    }
+    float mnew[2], alpha[2];
+    bool live[2];
+#pragma unroll
+    for (int hh = 0; hh < 2; ++hh) {
+      const int r = g + 8 * hh;
+      const float cm = fmaxf(fmaxf(fmaxf(red[r], red[16 + r]), red[32 + r]), red[48 + r]);
+      mnew[hh] = fmaxf(sm_[hh], cm);
+      live[hh] = mnew[hh] != -INFINITY;
+      alpha[hh] = sm_[hh] == -INFINITY ? 0.f : expf(sm_[hh] - mnew[hh]);
+    }
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+      for (int hh = 0; hh < 2; ++hh) {
+        float2 v;
+        v.x = (live[hh] && sc[a][2 * hh] != -INFINITY) ? expf(sc[a][2 * hh] - mnew[hh]) : 0.f;
+        v.y = (live[hh] && sc[a][2 * hh + 1] != -INFINITY) ? expf(sc[a][2 * hh + 1] - mnew[hh]) : 0.f;
+        *reinterpret_cast<float2*>(pf + c3_pidx(g + 8 * hh, 8 * (2 * warp + a) + 2 * t)) = v;
+      }
+    __syncthreads();  // every key's p and V are in
+    pr.lap(4);
+    float psum[2] = {0.f, 0.f};
+    uint32_t pa[4][4];
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+      const float2 lo2 = *reinterpret_cast<const float2*>(pf + c3_pidx(g, 8 * nt + 2 * t));
+      const float2 hi2 = *reinterpret_cast<const float2*>(pf + c3_pidx(g + 8, 8 * nt + 2 * t));
+      const float pv[4] = {lo2.x, lo2.y, hi2.x, hi2.y};
+#pragma unroll
+      for (int i = 0; i < 4; ++i) psum[i >> 1] = __fadd_rn(psum[i >> 1], pv[i]);
+      pa[nt >> 1][(nt & 1) * 2 + 0] = pack_bf16x2(pv[0], pv[1]);
+      pa[nt >> 1][(nt & 1) * 2 + 1] = pack_bf16x2(pv[2], pv[3]);
+    }
+#pragma unroll
+    for (int hh = 0; hh < 2; ++hh) {
+      psum[hh] = __fadd_rn(psum[hh], __shfl_xor_sync(0xffffffffu, psum[hh], 1));
+      psum[hh] = __fadd_rn(psum[hh], __shfl_xor_sync(0xffffffffu, psum[hh], 2));
+      if (live[hh]) {
+        sl_[hh] = __fadd_rn(__fmul_rn(sl_[hh], alpha[hh]), psum[hh]);
+        sm_[hh] = mnew[hh];
+      }
+    }
+#pragma unroll
+    for (int a = 0; a < 4; ++a)
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+        if (live[i >> 1]) so[a][i] = __fmul_rn(so[a][i], alpha[i >> 1]);
+#pragma unroll
+    for (int kk = 0; kk < 4; ++kk)
+#pragma unroll
+      for (int a = 0; a < 4; a += 2) {
+        uint32_t r[4];
+        ldmatrix_x4_trans(r, kb + swz(16 * kk + (mi & 1) * 8 + mr, 4 * warp + a + (mi >> 1)));
+        mma_bf16(so[a], pa[kk][0], pa[kk][1], pa[kk][2], pa[kk][3], r[0], r[1]);
+        mma_bf16(so[a + 1], pa[kk][0], pa[kk][1], pa[kk][2], pa[kk][3], r[2], r[3]);
+      }
+    pr.lap(5);
+    ++nsub;
+    if (kp0 + ATT_KC > C.ce) {  // unit end: fold the split into its group, or hand it over
+      fresh = true;
+      const int s = C.r.s0 + C.i, jg = s / p.G;
+      const int s0g = max(jg * p.G, C.r.s0), s1g = min(jg * p.G + p.G - 1, C.r.s0 + C.r.ns - 1);
+      const int u0 = C.u - (s - s0g), u1 = C.u + (s1g - s);
+      const bool own = u0 >= lo;  // this CTA holds the group's first split
+      if (own) {
+        if (C.u == u0) {
+          gm[0] = gm[1] = -INFINITY;
+          gl[0] = gl[1] = 0.f;
+#pragma unroll
+          for (int a = 0; a < 4; ++a) go[a][0] = go[a][1] = go[a][2] = go[a][3] = 0.f;
+        }
+        c3_fold(go, gm, gl, so, sm_, sl_);
+      } else {
+        c3_put(c3_rec(blockIdx.x, c3_piece(C.u, lo)), so, sm_, sl_);
+      }
+      if (own && C.u == u1) {
+        c3_part(p, C.r.x, C.h, jg - C.r.g0, go, gm, gl);
+      } else if (C.u == u1 || C.u == hi - 1) {
+        if (own) c3_put(c3_rec(blockIdx.x, 0), go, gm, gl);
+        const int owner = own ? int(blockIdx.x) : c3_cta(u0, U, P);
+        __threadfence();  // this CTA's records are visible device-wide before it counts itself
+        __syncthreads();
+        if (tid == 0) {
+          const int prev = atomicAdd(&g_c3_cnt[owner], 1);
+          *flag = prev == c3_contrib(u0, u1, U, P) - 1;
+          if (*flag) g_c3_cnt[owner] = 0;
+        }
+        __syncthreads();
+        if (*flag) {  // last to arrive: the owner's prefix, then every later split, ascending
+          __threadfence();
+          const int olo = c3_lo(owner + 1, U, P);
+          float fo[4][4], fm[2], fl[2];
+          c3_get(c3_rec(owner, 0), fo, fm, fl);
+          for (int u = olo; u <= u1; ++u) {
+            const int c = c3_cta(u, U, P);
+            float xo[4][4], xm[2], xl[2];
+            c3_get(c3_rec(c, c3_piece(u, c3_lo(c, U, P))), xo, xm, xl);
+            c3_fold(fo, fm, fl, xo, xm, xl);
+          }
+          c3_part(p, C.r.x, C.h, jg - C.r.g0, fo, fm, fl);
+          __syncthreads();  // every record read: drop its lines from L2 without a write-back
+          const int nl = (u1 - olo + 2) * (C3_REC / 32);
+          for (int q = tid; q < nl; q += ATT_WARPS * 32) {
+            const int k = q / (C3_REC / 32), ln = q - k * (C3_REC / 32);
+            const float* rec = c3_rec(owner, 0);
+            if (k) {
+              const int u = olo + k - 1, c = c3_cta(u, U, P);
+              rec = c3_rec(c, c3_piece(u, c3_lo(c, U, P)));
+            }
+            asm volatile("discard.global.L2 [%0], 128;" ::"l"(rec + ln * 32) : "memory");
+          }
+        }
+      }
+    }
+    pr.lap(6);
+    if (!c3_next<TREE>(C, p, base, hi)) break;
+    if (C.e != qe || C.h != qh) loadq();
+    stc = stc + 1 == NST ? 0 : stc + 1;
+  }
+  cp_async_wait<0>();
+  pr.flush(2, nsub);
   if (!p.early) pdl_launch();
 }
 

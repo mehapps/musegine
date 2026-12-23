@@ -663,6 +663,11 @@ def _qkvg_case(T, glob, seed, nh=32, nkv=2):
             sl = kw['tbl'][0].cpu().long()[i['pos'] // 256] * 256 + i['pos'] % 256
             res.append(exact('page write k at slots', kw['pk'].cpu()[sl, 1], r['p_k']))
             res.append(exact('page write vs at slots', kw['pvs'].cpu()[sl, 1], r['p_vs']))
+            lm = [torch.zeros_like(lmaj(t)) for t in (kw['pk'], kw['pks'], kw['pv'], kw['pvs'])]  # decode attn r7
+            ops.qkvg_post(dev_t(i['acc'], dev), nh, nkv, 3.87, 1e-5, inv, pos, slot, None, q, gate, None, 1, *lm,
+                          kw['tbl'], 1, k_out, v_out, None, None, None, None, None, None)
+            for nm, a, b in zip(('k', 'ks', 'v', 'vs'), lm, (kw['pk'], kw['pks'], kw['pv'], kw['pvs'])):
+                res.append(exact(f'r7: layer-major page write {nm} == token-major', a, lmaj(b)))
         else:
             res += [
                 close('q (RoPE; sin / cos 1 ulp)', q, r['q'], rel=2.0**-7, floor=0),
@@ -839,6 +844,12 @@ NH, NKV, HD = 32, 2, 128
 SCALE = float(torch.tensor(HD**-0.5, dtype=torch.float32))
 
 
+def lmaj(t):
+    """decode attn r7: a token-major pool tensor [slots, Gl, NKV, b] as the layer-major one [pages, Gl, 256, NKV, b]
+    (kvpool MG_KV_LAYOUT=layer; the 5-d shape selects it in the ops)."""
+    return t.view(-1, 256, *t.shape[1:]).transpose(1, 2).contiguous()
+
+
 def _pages(g, n_tokens):
     """Random NVFP4 page rows for one layer (positions 0..n-1) + a shuffled page table."""
     rows = {
@@ -906,7 +917,10 @@ def _attn_global_case(name, seqs, seed, small=False):
         Q, GATE, POS, RS = dev_t(q, dev), dev_t(gate, dev), dev_t(pos, dev), dev_t(row_slot, dev)
         want = torch.cat([r[f'out{j}'] for j in range(len(i))]).view(T, NH * HD)
 
-        def run(cta_rows, decode, rows_sel=None, rws=False, c2=0):
+        PL = {nm: lmaj(t) for nm, t in P.items()}
+
+        def run(cta_rows, decode, rows_sel=None, rws=False, c2=0, pg=None):
+            pg = pg or P
             cta = torch.tensor(cta_rows, dtype=torch.int32)
             out = torch.zeros(T, NH * HD, dtype=BF, device=dev)
             kw = {}
@@ -933,10 +947,10 @@ def _attn_global_case(name, seqs, seed, small=False):
                 0,
                 me.G_GLOBAL,
                 me.ATTN_GLOBAL,
-                P['k'],
-                P['ks'],
-                P['v'],
-                P['vs'],
+                pg['k'],
+                pg['ks'],
+                pg['v'],
+                pg['vs'],
                 TBL,
                 gl,
                 None,
@@ -991,7 +1005,8 @@ def _attn_global_case(name, seqs, seed, small=False):
         # (both kernels in one call); every split == coop alone
         ctxs = sorted(set(int(x) + 1 for x in pos))
         for c2 in (ctxs[len(ctxs) // 2], ctxs[0], ctxs[-1] + 1):
-            res.append(exact(f'coop/coop2 split at {c2} keys == coop alone', run(ones, True, c2=c2), coop1))
+            with env(MG_ATTN_COOP=3):  # (decode attn r6: the default is 4)
+                res.append(exact(f'coop/coop2 split at {c2} keys == coop alone', run(ones, True, c2=c2), coop1))
         res += [exact('coop2 single rows == coop (round 1) single rows', coop, coop1),
                 exact('coop single rows == attn_kernel single rows', coop, old), exact('coop single rows == verify rows', coop, dec)]
         # decode r5: the combine inside the coop kernels (n == 1 from registers, n > 1 by the last CTA) == the
@@ -1004,15 +1019,37 @@ def _attn_global_case(name, seqs, seed, small=False):
             res += [exact(f'r5: coop{cv if cv == 2 else ""} fused combine == combine kernel', coop if cv == 2 else coop1, nf),
                     exact(f'r5: coop{cv if cv == 2 else ""} fused combine, second call', again, nf)]
         c2 = ctxs[len(ctxs) // 2]
-        with env(MG_ATTN_FCOMB=0):
+        with env(MG_ATTN_COOP=3, MG_ATTN_FCOMB=0):
             nf = run(ones, True, c2=c2)
-        res.append(exact(f'r5: coop/coop2 split at {c2}: fused combine == combine kernel', run(ones, True, c2=c2), nf))
+        with env(MG_ATTN_COOP=3):
+            res.append(exact(f'r5: coop/coop2 split at {c2}: fused combine == combine kernel', run(ones, True, c2=c2), nf))
+        # decode attn r6: the persistent split-unit kernel (MG_ATTN_COOP=4) == coop, at its own CTA count and at
+        # counts that force every handoff shape (1: no handoff; 2 / 3 / 7 / 40: groups across CTAs, empty CTAs),
+        # twice (arrival counters reset), split with coop at the median context, and with the verify kernel on
+        for ncp in (0, 1, 2, 3, 7, 40):
+            with env(MG_ATTN_COOP=4, MG_ATTN_COOP3_P=ncp):
+                res.append(exact(f'r6: coop3 (P {ncp or "auto"}) == coop', run(ones, True), coop1))
+        with env(MG_ATTN_COOP=4):
+            res.append(exact('r6: coop3, second call == coop', run(ones, True), coop1))
+        with env(MG_ATTN_COOP=4, MG_ATTN_COOP3_FROM=c2):
+            res.append(exact(f'r6: coop/coop3 split at {c2} == coop', run(ones, True), coop1))
+        with env(MG_ATTN_COOP=4, MG_ATTN_COOP3_P=3):
+            res.append(exact('r6: coop3 (P 3) + attn_verify (per-row table) == verify rows', run(ones, True, c2=1 << 32), dec))
+        # decode attn r7: the layer-major pool (same bytes, [page][layer][slot]) gives the same bits on every path
+        dec_cta = [[starts[j], starts[j + 1], starts[j], starts[j + 1]] for j in range(len(i))]
+        res += [exact('r7: layer-major pool: decode == token-major', run(dec_cta, True, pg=PL), dec),
+                exact('r7: layer-major pool: prefill (direct) == token-major', run(pre_ctas, False, pg=PL), pre),
+                exact('r7: layer-major pool: prefill v2 == token-major', run(ctas8, False, rws=True, pg=PL), pre2)]
+        for cv in (1, 2, 4):
+            with env(MG_ATTN_COOP=cv, MG_ATTN_COOP3_P=3 if cv == 4 else 0):
+                res.append(exact(f'r7: layer-major pool: coop mode {cv} == coop (token-major)', run(ones, True, pg=PL), coop1))
         # spec perf: verify CTAs of 4 rows (MG_VERIFY_CTA=4) == one CTA per sequence (1-row CTAs: the checks above)
         res.append(exact('4-row verify CTAs == verify rows', run(_rows_ctas(starts, 4), True), dec))
         # spec perf: the 8-warp verify kernel (coop2_from bits 32+ = context from which it takes 8-row groups of one
         # request in a per-row table): mixed tables (groups that span requests stay on coop) and every 16-row
         # sequence alone (all its groups on the verify kernel) == the decode rows
-        res.append(exact('attn_verify (per-row table, mixed groups) == verify rows', run(ones, True, c2=1 << 32), dec))
+        with env(MG_ATTN_COOP=3):
+            res.append(exact('attn_verify (per-row table, mixed groups) == verify rows', run(ones, True, c2=1 << 32), dec))
         for j in range(len(i)):
             a0, a1 = starts[j], starts[j + 1]
             if (a1 - a0) % 8:
@@ -1050,6 +1087,90 @@ def _c16():
 @case('attn global decode, split / page / group boundaries')
 def _c17():
     return _attn_global_case('g-bound', [(4095, 1), (4096, 2), (16383, 2), (40000, 16), (8191, 4)], 17)
+
+
+@case('attn global decode long context: coop3 == coop2 == coop at 128k / 512k / 1M, ragged batch')
+def _c17l():
+    """decode attn r6: device-random NVFP4 pages (2 pool layers, layer 1: the strided per-layer layout), one row at
+    each long context and a ragged batch, bit for bit across the decode kernels; coop3 also inside a CUDA graph."""
+    def make():
+        return {}
+
+    def ref(i):
+        return {}
+
+    def gpu(i, r, dev, ops):
+        import musegine_ext as me
+
+        torch.manual_seed(17)
+        ctxs = ((1 << 20) - 64, 524288 + 37, 131072 + 5, 4097)
+        npg = [c // 256 + 1 for c in ctxs]
+        pages = [torch.randint(0, 256, (sum(npg) * 256 + 256, 2, NKV, n), dtype=U8, device=dev) for n in (64, 8, 64, 8)]
+        for t in pages[1::2]:
+            t.clamp_(0x28, 0x3f)
+        tbl = torch.zeros(len(ctxs), max(npg), dtype=torch.int32)
+        o = 1
+        for j, n in enumerate(npg):
+            tbl[j, :n] = torch.randperm(n) + o  # (scattered pages)
+            o += n
+        tbl = tbl.to(dev)
+        q = (torch.randn(len(ctxs), NH, HD, device=dev) * 2).to(BF)
+        gate = torch.randn(len(ctxs), NH * HD, device=dev).to(BF)
+
+        def args(rows):
+            B = len(rows)
+            J = max(ctxs[j] // (kref.SPLIT * me.G_GLOBAL) + 1 for j in rows)
+            idx = torch.tensor(rows, device=dev)
+            return (q[idx], gate[idx], torch.zeros(B, NH * HD, dtype=BF, device=dev),
+                    torch.tensor([ctxs[j] - 1 for j in rows], dtype=torch.int32, device=dev),
+                    torch.tensor(rows, dtype=torch.int32, device=dev),
+                    torch.tensor([[b, b + 1, b, b + 1] for b in range(B)], dtype=torch.int32, device=dev),
+                    torch.empty(B, NH, J, HD, device=dev), torch.empty(B, NH, J, 2, device=dev),
+                    torch.arange(B, dtype=torch.int32, device=dev))
+
+        def call(a):
+            qq, gg, out, pos, rs, cta, po, pm, rc = a
+            ops.attention(qq, gg, out, pos, rs, cta, NKV, SCALE, 0, me.G_GLOBAL, me.ATTN_GLOBAL, *pages, tbl, 1, None,
+                          0, None, None, None, None, None, po, pm, rc, None, coop2_from=1 << 19)
+            return out
+
+        def run(rows):
+            return call(args(rows))
+
+        res = []
+        for rows, nm in (([2], '128k'), ([1], '512k'), ([0], '1M'), ([0, 1, 2, 3], 'ragged B=4'), ([3, 2, 1], 'ragged B=3')):
+            with env(MG_ATTN_COOP=1):
+                want = run(rows)
+            with env(MG_ATTN_COOP=2):
+                res.append(exact(f'{nm}: coop2 == coop', run(rows), want))
+            with env(MG_ATTN_COOP=3):
+                res.append(exact(f'{nm}: coop/coop2 split at 512k == coop', run(rows), want))
+            for ncp in (0, 5):
+                with env(MG_ATTN_COOP=4, MG_ATTN_COOP3_P=ncp):
+                    res.append(exact(f'{nm}: coop3 (P {ncp or "auto"}) == coop', run(rows), want))
+        with env(MG_ATTN_COOP=1):
+            want = run([0, 1, 2, 3])
+        with env(MG_ATTN_COOP=4):
+            a = args([0, 1, 2, 3])
+            got = a[2]
+            st = torch.cuda.Stream()
+            st.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(st):
+                call(a)
+            torch.cuda.current_stream().wait_stream(st)
+            gr = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(gr, capture_error_mode='thread_local'):
+                call(a)
+            for _ in range(3):
+                got.zero_()
+                gr.replay()
+            torch.cuda.synchronize()
+            res.append(exact('ragged B=4: coop3 graph replay x3 == coop', got, want))
+        del pages, gr
+        torch.cuda.empty_cache()
+        return res
+
+    return make, ref, gpu
 
 
 def _attn_sliding_case(seqs, seed, prefill=False):
@@ -1337,6 +1458,10 @@ def _attn_tree_case(glob, ctx, seed):
             with env(MG_ATTN_COOP=coop, MG_ATTN_FCOMB=0):  # decode r5: combine kernel == fused (paths: fused)
                 tr = run(tree_st, rows, pos, msk, c2=c2)
             res.append(exact(f'r5: tree rows, combine kernel == path decode ({name})', tr, paths))
+        for ncp in ((0, 3) if glob else ()):  # decode attn r6: the persistent split-unit kernel's tree instantiation
+            with env(MG_ATTN_COOP=4, MG_ATTN_COOP3_P=ncp):
+                tr = run(tree_st, rows, pos, msk)
+            res.append(exact(f'r6: tree rows, coop3 (P {ncp or "auto"}) == path decode', tr, paths))
         # a linear request through tmask (masks 1, 11, 111, ...) == no tmask
         lin = [(1 << (r + 1)) - 1 for r in range(n)]
         res.append(exact('linear masks == no tmask', run(tree_st, rows, list(range(ctx, ctx + n)), lin),
@@ -1528,9 +1653,12 @@ def _attn_fp8_case(scen, seed):
         Q, GATE = dev_t(i['q'], dev), dev_t(i['gate'], dev)
         p0 = n - nq
 
-        def run(c0, c1, decode=False, kv=False, split=None):
+        PL = {nm: lmaj(t) for nm, t in P.items()}
+
+        def run(c0, c1, decode=False, kv=False, split=None, pg=None):
             """query rows [c0, c1) (of the nq) as one prefill step (8-row CTAs, row_ws); kv: with the kvs table (cold
             prefill: the fp8 v2 kernel under MG_ATTN_FP8=1); split: rows from there on are a second sequence"""
+            pg = pg or P
             T = c1 - c0
             out = torch.zeros(T, NH * HD, dtype=BF, device=dev)
             pos = dev_t(torch.arange(p0 + c0, p0 + c1, dtype=torch.int32), dev)
@@ -1550,8 +1678,8 @@ def _attn_fp8_case(scen, seed):
                     kvs = torch.tensor([[a, p0 + c0 + b] for a, b in zip(bs, bs[1:])], dtype=torch.int32)
             ops.attention(Q[c0:c1].contiguous(), GATE[c0:c1].contiguous(), out, pos,
                           torch.zeros(T, dtype=torch.int32, device=dev), dev_t(cta, dev), NKV, SCALE, 0, me.G_GLOBAL,
-                          me.ATTN_GLOBAL, P['k'], P['ks'], P['v'], P['vs'], tbl, gl, None, 0, None, None, None, None,
-                          None, kw['part_o'], kw['part_ml'], kw['row_cta'], kw['row_ws'], 0, None, kvs)
+                          me.ATTN_GLOBAL, pg['k'], pg['ks'], pg['v'], pg['vs'], tbl, gl, None, 0, None, None, None,
+                          None, None, kw['part_o'], kw['part_ml'], kw['row_cta'], kw['row_ws'], 0, None, kvs)
             return out
 
         def chunked(kv=False):
@@ -1575,6 +1703,9 @@ def _attn_fp8_case(scen, seed):
             with env(MG_ATTN_FP8=0):
                 dec0 = run(0, min(nq, 24), decode=True)
             res.append(exact(f'fp8 mode {mode}: decode rows unchanged (bf16)', dec, dec0))
+            with env(MG_ATTN_FP8=mode, MG_ATTN_FP8X=10 if mode == 1 else 3):  # decode attn r7: layer-major pool
+                res.append(exact(f'r7: fp8 mode {mode}: layer-major pool == token-major (kv8 fill / prefill)',
+                                 run(0, nq, kv=mode == 1, pg=PL), run(0, nq, kv=mode == 1)))
             if mode == 1:  # cold prefill: the v2 kernel (e4m3 K / V scratch) == the first fp8 kernel, bit for bit
                 for x in (1, 2, 3, 4, 5, 6, 9, 11):  # (3-5: r2 / r3 ping-pong; 6: r7 bulk; 9 / 11: r8 V transposed ..)
                     with env(MG_ATTN_FP8=1, MG_ATTN_FP8X=x):
@@ -2539,10 +2670,11 @@ class Layer:
     """One decode layer of the real shapes at B requests x W = 1 (model.Cuda._run's launches), random weights,
     sliding (ring) or global (NVFP4 pages at context ctx)."""
 
-    def __init__(self, dev, ops, B, glob, ctx):
+    def __init__(self, dev, ops, B, glob, ctx, gl=1, lm=False):
         import musegine_ext as me
 
         self.ops, self.B, self.glob, self.ctx = ops, B, glob, ctx
+        self.gl, self.gli = gl, gl // 2  # decode attn r6: pool layers (13 = the engine's strided per-layer layout)
         H, F, NQ = 6656, 19968, NH * HD
         z = lambda *sh, dt=torch.float32: torch.zeros(*sh, dtype=dt, device=dev)  # noqa: E731
         self.w = dict(qkvg=_rand_w(dev, (2 * NH + 2 * NKV) * HD, H, False, ops=ops), o=_rand_w(dev, H, NQ, False, ops=ops),
@@ -2568,10 +2700,12 @@ class Layer:
         self.inv = 1.0 / 500000.0 ** (torch.arange(0, HD, 2, dtype=torch.float32, device=dev) / HD)
         if glob:
             npg = ctx // 256 + 1
-            self.pages = [torch.randint(0, 256, (B * npg * 256 + 256, 1, NKV, n), dtype=U8, device=dev)
+            self.pages = [torch.randint(0, 256, (B * npg * 256 + 256, gl, NKV, n), dtype=U8, device=dev)
                           for n in (64, 8, 64, 8)]
             for t in self.pages[1::2]:
                 t.clamp_(0x28, 0x3f)  # (modest e4m3 scales)
+            if lm:  # decode attn r7: the layer-major pool (kvpool MG_KV_LAYOUT=layer)
+                self.pages = [lmaj(t) for t in self.pages]
             self.tbl = (1 + torch.arange(B * npg, dtype=torch.int32, device=dev)).view(B, npg)
         else:
             self.ring = (torch.randn(B + 1, 2112, 1, 2, NKV, HD, device=dev) * 0.5).to(BF)
@@ -2583,7 +2717,7 @@ class Layer:
         if self.glob:
             pk, pks, pv, pvs = self.pages
             o.attention(b['q'], b['gate'], b['att'], self.pos, self.rs, self.cta, NKV, SCALE, 0, me.G_GLOBAL,
-                        me.ATTN_GLOBAL, pk, pks, pv, pvs, self.tbl, 0, None, 0, None, None, None, None, None, self.po,
+                        me.ATTN_GLOBAL, pk, pks, pv, pvs, self.tbl, self.gli, None, 0, None, None, None, None, None, self.po,
                         self.pm, self.rc, None, coop2_from=self.c2)
         else:
             o.attention(b['q'], b['gate'], b['att'], self.pos, self.rs, self.cta, NKV, SCALE, 2048, me.G_SLIDING,
@@ -2595,7 +2729,8 @@ class Layer:
         if self.glob:
             pk, pks, pv, pvs = self.pages
             self.ops.qkvg_post(b['acc'], NH, NKV, 3.87, 1e-5, None, self.pos, self.rs, self.flg, b['q'], b['gate'],
-                               None, 0, pk, pks, pv, pvs, self.tbl, 0, None, None, None, None, None, None, None, None)
+                               None, 0, pk, pks, pv, pvs, self.tbl, self.gli, None, None, None, None, None, None, None,
+                               None)
         else:
             self.ops.qkvg_post(b['acc'], NH, NKV, 3.87, 1e-5, self.inv, self.pos, self.rs, self.flg, b['q'], b['gate'],
                                self.ring, 0, None, None, None, None, None, 0, None, None, None, None, None, None, None,
@@ -2964,6 +3099,57 @@ def bench_decode5(dev, out_path=BENCH_DECODE5_OUT):
     return 1 if bad else 0
 
 
+BENCH_DATTN_OUT = os.path.join(ROOT, 'data', 'gpu_bench_dattn.json')
+
+
+def bench_dattn(dev, out_path=BENCH_DATTN_OUT):
+    """--bench-dattn (decode attn r6): global decode attention (+ combine) per layer, old (MG_ATTN_COOP=3: coop /
+    coop2 by data/attn_variants.json) vs new (4: the persistent split-unit kernel), L2 cold, at 128k / 512k / 1M x
+    B = 1 / 2 / 4 (+ short B = 1 points and the engine's 13-layer page layout at 128k / 1M B = 1), each with new ==
+    old (and == coop) bit for bit. -> data/gpu_bench_dattn.json"""
+    import json
+
+    import musegine_ext as me
+
+    ops, bn, rows, checks = me.ops, Bench(dev), [], []
+    old, new = dict(R3), dict(R3, MG_ATTN_COOP=4)
+    pts = [(B, c, 1) for c in (131072, 524288, (1 << 20) - 64) for B in (1, 2, 4)]
+    pts += [(1, 8192, 1), (1, 32768, 1), (1, 131072, 13), (1, (1 << 20) - 64, 13)]
+    pts += [(1, 131072, -13), (1, (1 << 20) - 64, -13)]  # (-13: the same pool layer-major, decode attn r7)
+    torch.manual_seed(0)
+    with torch.no_grad():
+        for B, ctx, gl in pts:
+            L = Layer(dev, ops, B, True, ctx, gl=abs(gl), lm=gl < 0)
+            L.b['q'].copy_((torch.randn_like(L.b['q'], dtype=torch.float32) * 2).to(BF))
+            outs = {}
+            for nm, kv in (('coop', dict(R3, MG_ATTN_COOP=1)), ('old', old), ('new', new)):
+                with env(**kv):
+                    L.b['att'].zero_()
+                    L.attention()
+                    outs[nm] = L.b['att'].clone()
+            name = f'global decode attn ctx {ctx} B={B}' + (f' (Gl {gl})' if gl > 1 else ' (Gl 13 layer-major)' if gl < 0 else '')
+            for nm in ('old', 'new'):
+                checks.append(exact(f'{name}: {nm} == coop', outs[nm], outs['coop']))
+                print(f'  [{"PASS" if checks[-1][1] else "FAIL"}] {checks[-1][0]}: {checks[-1][2]}', flush=True)
+            with env(**old):
+                t0 = bn.us(L.attention)
+            with env(**new):
+                t1 = bn.us(L.attention)
+            gb = B * ctx * NKV * 144 / 1e9  # NVFP4 K + V codes and scales a layer reads
+            rows.append(dict(name=name, B=B, ctx=ctx, gl=gl, old_us=round(t0, 2), new_us=round(t1, 2),
+                             old_tbs=round(gb / (t0 * 1e-6) / 1e3, 3), new_tbs=round(gb / (t1 * 1e-6) / 1e3, 3)))
+            print(f'  {name:48s} old {t0:8.2f} us   new {t1:8.2f} us   x{t0 / max(t1, 1e-9):.2f}   '
+                  f'({gb / (t0 * 1e-6) / 1e3:.2f} -> {gb / (t1 * 1e-6) / 1e3:.2f} TB/s; 13 layers {13 * t0 / 1e3:.2f} '
+                  f'-> {13 * t1 / 1e3:.2f} ms)', flush=True)
+            del L
+            torch.cuda.empty_cache()
+    with open(out_path, 'w') as f:
+        json.dump(dict(rows=rows, checks=[dict(label=a, ok=b, detail=c) for a, b, c in checks]), f, indent=1)
+    bad = sum(not ok for _, ok, _ in checks)
+    print(f'{"ALL PASS" if not bad else f"{bad} FAILED"} -> {out_path}')
+    return 1 if bad else 0
+
+
 def bench(dev, out_path=BENCH_OUT):
     """--bench: old (every perf round 1 switch off) vs new, per op, per glue -> GEMM pair, per whole layer; plus
     the layer's output new (graph) == old (eager) bit for bit. -> data/gpu_bench.json"""
@@ -3274,10 +3460,13 @@ ATTN_PROF_OUT = os.path.join(ROOT, 'data', 'gpu_attn_prof.json')
 PROF_NAMES = (('wait for turn', 'load issue', 'turn (QK^T i + P V i-1)', 'arrive + folds', 'softmax', 'prologue / epilogue',
                '-'),
               ('wait K + barrier', 'V issue', 'QK^T', 'wait V + barrier', 'K issue', 'softmax + P V',
-               'folds / prologue / epilogue'))
+               'folds / prologue / epilogue'),
+              # decode attn r6: attn_coop3_kernel (MG_ATTN_COOP=4)
+              ('wait stage + barrier', 'issue + cursor', 'K dequant + barrier', 'QK^T + max + barrier',
+               'V dequant + p + barrier', 'psum + P V', 'unit end / prologue'))
 
 
-def attn_prof(dev, out_path=ATTN_PROF_OUT):
+def attn_prof(dev, out_path=ATTN_PROF_OUT, decode_only=False):
     """--attn-prof (cold prefill r4, the fallback where ncu can't run): the clock()-instrumented ping-pong (128k) and
     sliding (32k) prefill kernels (MG_ATTN_PROF=1), per-phase SM cycles per warp per sub-chunk and their shares, next
     to the e4m3 / bf16 MMA-only cycles a sub-chunk would take at the measured peaks (data/gpu_bench_cold.json) and the
@@ -3293,12 +3482,42 @@ def attn_prof(dev, out_path=ATTN_PROF_OUT):
     except (OSError, ValueError, KeyError):
         peaks = {'e4m3': 507, 'bf16': 254}
     nsm = torch.cuda.get_device_properties(dev).multi_processor_count
-    buf = torch.zeros(2, 8, dtype=torch.int64, device=dev)
+    buf = torch.zeros(3, 8, dtype=torch.int64, device=dev)
     with torch.no_grad():
-        for row, name, x in ((0, 'pp128k', 3), (0, 'pp128k_x9', 9), (0, 'pp128k_x11', 11), (0, 'pp128k_x7', 7),
+        # decode attn r6: the persistent decode kernel's phases (2 CTAs = 8 warps per SM over the whole launch)
+        for B, ctx in ((1, 131072), (1, (1 << 20) - 64), (4, (1 << 20) - 64)):
+            name = f'decode_{ctx // 1024}k_B{B}'
+            L = Layer(dev, ops, B, True, ctx)
+            with env(**R3, MG_ATTN_COOP=4, MG_ATTN_PROF=1):
+                L.attention()
+                torch.cuda.synchronize()
+                ops.attn_prof(buf, True)
+                a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                a.record()
+                L.attention()
+                b.record()
+                torch.cuda.synchronize()
+                us = a.elapsed_time(b) * 1e3
+                ops.attn_prof(buf, True)
+            v = buf[2].tolist()
+            nsub, tot = max(v[7], 1), sum(v[:7])
+            ghz = tot / (8 * nsm * us * 1e-6) / 1e9  # (upper bound on occupancy: a lower estimate of the clock)
+            gb = B * ctx * NKV * 144 / 1e9
+            ph = {PROF_NAMES[2][i]: dict(cycles_per_subchunk=round(v[i] / nsub), share=round(v[i] / max(tot, 1), 3))
+                  for i in range(7)}
+            res[name] = dict(us=round(us, 1), tbs=round(gb / (us * 1e-6) / 1e3, 3), est_clock_ghz=round(ghz, 3),
+                             subchunks=v[7], cycles_per_subchunk=round(tot / nsub), phases=ph,
+                             note='per warp, summed over the 4 warps of a CTA; 2 CTAs share an SM')
+            print(f"  {name}: {us:.0f} us ({gb / (us * 1e-6) / 1e3:.2f} TB/s of K / V), {tot / nsub:.0f} cycles / warp / "
+                  f"sub-chunk", flush=True)
+            for k, d in ph.items():
+                print(f"    {k:28s} {d['cycles_per_subchunk']:7d} cycles  {100 * d['share']:5.1f}%", flush=True)
+            del L
+            torch.cuda.empty_cache()
+        for row, name, x in (() if decode_only else ((0, 'pp128k', 3), (0, 'pp128k_x9', 9), (0, 'pp128k_x11', 11), (0, 'pp128k_x7', 7),
                              (0, 'pp128k_x10', 10), (0, 'pp128k_x12', 12), (0, 'pp128k_x13', 13), (0, 'pp128k_x8', 8),
                              (0, 'pp128k_x14', 14), (0, 'pp128k_x15', 15),
-                             (1, 'slide32k', 3)):
+                             (1, 'slide32k', 3))):
             with env(**R3, MG_ATTN_FP8=1, MG_ATTN_FP8X=x, MG_ATTN_PROF=1, MG_KV8_MB=128):  # (one key piece)
                 fn, keep = _ncu_fn(dev, name.split('_')[0])
                 fn()
@@ -3499,6 +3718,10 @@ def main():
     ap.add_argument('--bench-gemm', action='store_true', help='prefill GEMMs old vs new -> data/gpu_bench_gemm.json')
     ap.add_argument('--bench-decode5', action='store_true',
                     help='decode r5: r4 defaults vs glue fusion per edge / layer / switch -> data/gpu_bench_decode5.json')
+    ap.add_argument('--attn-prof-decode', action='store_true',
+                    help='decode attn r6: only the coop3 decode kernel phases of --attn-prof')
+    ap.add_argument('--bench-dattn', action='store_true',
+                    help='decode attn r6: global decode attention old vs coop3 at 128k-1M x B 1/2/4 -> data/gpu_bench_dattn.json')
     ap.add_argument('--bench-decode', action='store_true',
                     help='decode r4: round 3 vs r4 decode GEMMs / edges / layers -> data/gpu_bench_decode.json')
     args = ap.parse_args()
@@ -3539,10 +3762,12 @@ def main():
         return bench_decode(torch.device('cuda'))
     if args.bench_decode5:
         return bench_decode5(torch.device('cuda'))
+    if args.bench_dattn:
+        return bench_dattn(torch.device('cuda'))
     if args.ncu_target:
         return ncu_target(torch.device('cuda'), args.ncu_target)
-    if args.attn_prof:
-        return attn_prof(torch.device('cuda'))
+    if args.attn_prof or args.attn_prof_decode:
+        return attn_prof(torch.device('cuda'), decode_only=args.attn_prof_decode)
     if args.sanitize:
         cs = sanitizer()
         if cs is None:

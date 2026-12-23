@@ -5,7 +5,8 @@ Interface the engine uses (engine_api.PrefixCache is the scheduler-side summary 
     pool = KVPool(n_tokens, dev, wid=weights_id(dirs), edit=edit_id(path), cache_dir=..., io=HostIO())
     keys = engine_api.cache_keys(prompt)     # tree keys (list or int64 tensor): token ids, media pads -> negatives
     tbl = pool.new_table(); pool.reserve(tbl, n) / pool.release(tbl) / pool.can_admit(n, tbl) / pool.fork(tbl, P)
-    pool.t[name]                             # [pages, PAGE, *row] device tensors the kernels read through tbl.t
+    pool.t[name]                             # device tensors the kernels read through tbl.t: [pages, G, PAGE, NKV, b]
+                                             # (MG_KV_LAYOUT=layer, default) or [pages, PAGE, G, NKV, b] (=token)
     pool.publish(tbl, keys, n, keep)         # full pages of keys[:n] into the tree (keep: spill to SSD on eviction)
     pool.match(keys) -> (tbl, n)             # longest cached page prefix (GPU, else read from SSD extents)
     pool.park(tbl, keys, state, keep)        # GPU-parked state at P = len(keys) (end of prompt / end of reply)
@@ -66,7 +67,18 @@ PAGE_LAYOUT = {'k': ((G, NKV, HD // 2), torch.uint8), 'ks': ((G, NKV, HD // 16),
                'v': ((G, NKV, HD // 2), torch.uint8), 'vs': ((G, NKV, HD // 16), F8)}
 KV_BYTES = sum(math.prod(s) * dt.itemsize for s, dt in PAGE_LAYOUT.values())  # 3,744 B per token
 STATE_LAYOUT = {'win': ((SW, 2, NKV, HD), BF), 'dwin': ((DL, 2, DKV, HD), BF)}  # per window row; + 'logits' [VOCAB] fp32
-FORMAT = f'glimmer15-g{G}nvfp4u-page{PAGE}-sw{SW}w{W}-df{DL}x{DKV}-ext{EXTENT}-f1'  # bump on any payload/math change
+# decode attn r7: 'layer' (default) keeps one global layer's keys of a page contiguous ([page][layer][slot][head]), so a
+# decode / prefill read of one layer is a 32 KB span of codes + 4 KB of scales per page instead of 128 B every 1,664 B
+# (and half-used 32 B scale sectors); 'token' = the layout before r7 ([page][slot][layer][head]). Same bytes per token.
+LAYOUT = os.environ.get('MG_KV_LAYOUT', 'layer')
+assert LAYOUT in ('layer', 'token'), 'MG_KV_LAYOUT: layer | token'
+FORMAT = f'glimmer15-g{G}nvfp4u-page{PAGE}-sw{SW}w{W}-df{DL}x{DKV}-ext{EXTENT}-f1' + ('-lm' if LAYOUT == 'layer' else '')
+#                                                                                     (bump on any payload/math change)
+
+
+def page_shape(s, lmaj):
+    """Device / extent shape of one page of a PAGE_LAYOUT row s = (G, NKV, b)."""
+    return (s[0], PAGE, *s[1:]) if lmaj else (PAGE, *s)
 
 CACHE_DIR = os.environ.get('MG_CACHE_DIR', os.path.expanduser('~/llm/musecache'))
 CACHE_GB = float(os.environ.get('MG_CACHE_GB', 512))          # decision 14.10
@@ -334,7 +346,9 @@ class KVPool:
                  io=None, pin_mb=PIN_MB):
         self.dev, self.io = torch.device(dev), io or HostIO()
         self.n = -(-n_tokens // PAGE) + 1                        # + the zero page (never allocated)
-        self.t = {k: torch.zeros(self.n, PAGE, *s, dtype=dt, device=self.dev) for k, (s, dt) in PAGE_LAYOUT.items()}
+        self.lmaj = LAYOUT == 'layer'
+        self.t = {k: torch.zeros(self.n, *page_shape(s, self.lmaj), dtype=dt, device=self.dev)
+                  for k, (s, dt) in PAGE_LAYOUT.items()}
         self.ref, self.free = [0] * self.n, list(range(self.n - 1, 0, -1))
         self.wid, self.edit = wid, edit
         self.root = H(wid.encode(), b'\0', edit.encode(), b'\0', FORMAT.encode())
@@ -495,15 +509,39 @@ class KVPool:
                  'keys': torch.stack([n.keys for n in run])})
 
     # ------------------------------------------------------------------ rows (reference access for tests/tools)
+    def slot_rows(self, name, slots):
+        """Token rows [n, G, NKV, b] (u8) of page tensor `name` at flat pool slots (page * PAGE + offset), any layout."""
+        x = _u8(self.t[name])
+        return x[slots // PAGE, :, slots % PAGE] if self.lmaj else x.view(-1, *x.shape[2:])[slots]
+
+    def set_slot_rows(self, name, slots, rows):
+        """slot_rows' inverse (rows u8 [n, G, NKV, b], or [n, NKV, b] with layer = the one global layer gi)."""
+        x = _u8(self.t[name])
+        if self.lmaj:
+            x[slots // PAGE, :, slots % PAGE] = rows
+        else:
+            x.view(-1, *x.shape[2:])[slots] = rows
+
+    def set_slot_layer(self, name, slots, gi, rows):
+        """Write one global layer gi's rows [n, NKV, b] (u8) at flat slots."""
+        x = _u8(self.t[name])
+        if self.lmaj:
+            x[slots // PAGE, gi, slots % PAGE] = rows
+        else:
+            x.view(-1, *x.shape[2:])[slots, gi] = rows
+
+    def page_head(self, x, page, n):
+        """The first n token rows of a page of device tensor x, as a view in the pool's layout."""
+        return x[page, :, :n] if self.lmaj else x[page, :n]
+
     def put(self, tbl, name, p0, x):
         """Write token rows x [n, *row] of page tensor `name` at positions p0.. of tbl (p0 int, or int64 tensor [1])."""
         r = torch.arange(len(x), device=self.dev) + p0
-        _u8(self.t[name]).view(-1, *x.shape[1:]).index_copy_(0, tbl.t[r // PAGE] * PAGE + r % PAGE, _u8(x))
+        self.set_slot_rows(name, tbl.t[r // PAGE] * PAGE + r % PAGE, _u8(x))
 
     def get(self, tbl, name, a, b):
-        x, p0 = self.t[name], a // PAGE
-        return _u8(x).index_select(0, tbl.t[p0:-(-b // PAGE)]).view(-1, *x.shape[2:])[a - p0 * PAGE:b - p0 * PAGE] \
-            .view(x.dtype)
+        r = torch.arange(a, b, device=self.dev)
+        return self.slot_rows(name, tbl.t[r // PAGE] * PAGE + r % PAGE).view(self.t[name].dtype)
 
     # ------------------------------------------------------------------ prefix tree
     def chain(self, keys, k):
@@ -603,7 +641,7 @@ class KVPool:
         m, t = r
         n = len(m.get('pages', ()))
         return self._meta_ok(m, 'ext') and slot < n and m['pages'][slot] == key.hex() \
-            and all(t.get(k) is not None and tuple(t[k].shape) == (n, PAGE, *s) and t[k].dtype == dt
+            and all(t.get(k) is not None and tuple(t[k].shape) == (n, *page_shape(s, self.lmaj)) and t[k].dtype == dt
                     for k, (s, dt) in PAGE_LAYOUT.items()) \
             and tuple(t['keys'].shape) == (n, PAGE) and torch.equal(t['keys'][slot], blk)
 
@@ -703,7 +741,7 @@ class KVPool:
             return True
         a, t = P // PAGE * PAGE, {}
         if P > a:
-            t = {'p.' + n: x[tbl.pages[P // PAGE], :P - a] for n, x in self.t.items()}
+            t = {'p.' + n: self.page_head(x, tbl.pages[P // PAGE], P - a) for n, x in self.t.items()}
         t.update({'x.' + n: v for n, v in state.items() if n != 'logits'})
         if not self._save_many([(path, {'kind': 'state', 'key': k, 'P': P}, t)]):
             return False
@@ -748,7 +786,7 @@ class KVPool:
             if n == S // PAGE * PAGE and self.reserve(tbl, S) and (r := self._read_state(src, S)) is not None:
                 if S > n:
                     for name, x in self.t.items():
-                        self.io.to_device(_u8(x[tbl.pages[-1], :S - n]), _u8(r['p.' + name]))
+                        self.io.to_device(_u8(self.page_head(x, tbl.pages[-1], S - n)), _u8(r['p.' + name]))
                 self.restores['disk'] += 1
                 return tbl, S, {name[2:]: self._dev(v) for name, v in r.items() if name.startswith('x.')}
             self.release(tbl)
@@ -758,6 +796,10 @@ class KVPool:
         out = torch.empty(v.shape, dtype=v.dtype, device=self.dev)
         self.io.to_device(_u8(out), _u8(v))
         return out
+
+    def _head_shape(self, name, n):  # (page_head's shape)
+        s = PAGE_LAYOUT[name][0]
+        return (s[0], n, *s[1:]) if self.lmaj else (n, *s)
 
     def _read_state(self, path, P):
         """State file at P -> host tensors, or None (a bad file is deleted)."""
@@ -771,7 +813,7 @@ class KVPool:
             if self._meta_ok(m, 'state') and m.get('key') == k and m.get('P') == P \
                     and check_state({n[2:]: v for n, v in t.items() if n.startswith('x.')}, P) is None \
                     and set(part) == (set(PAGE_LAYOUT) if P > a else set()) \
-                    and all(tuple(v.shape) == (P - a, *PAGE_LAYOUT[n][0]) for n, v in part.items()):
+                    and all(tuple(v.shape) == self._head_shape(n, P - a) for n, v in part.items()):
                 self._touch(path)
                 return t
             rd.bad = True

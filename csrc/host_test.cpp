@@ -6,6 +6,7 @@
 //   host_test gumbel seed step V out.f32
 //   host_test sincos in.f32 out.f32            (sin, cos interleaved)
 //   host_test repack kind K map half row_bytes in.u8 out.u8   (the repack kernel's gather on the host)
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
@@ -387,6 +388,16 @@ static void test_slots() {
   CHECK(page_slot(tbl, 300) == 2 * 256 + 44, "page_slot 300");
   CHECK(page_slot(tbl, 1023) == 255, "page_slot 1023");
   CHECK(ring_slot(2112 + 5, 2112) == 5, "ring_slot");
+  // decode attn r7: kv_row is a bijection slot x layer -> row in both layouts; layer-major keeps a layer's page
+  // contiguous (rows of consecutive slots of one page and layer are consecutive)
+  for (int lm = 0; lm < 2; ++lm) {
+    std::vector<int> seen(4 * 256 * 13, 0);
+    for (int64_t sl = 0; sl < 4 * 256; ++sl)
+      for (int gl = 0; gl < 13; ++gl) seen[size_t(kv_row(sl, 13, gl, lm))]++;
+    for (int v : seen) CHECK(v == 1, "kv_row lm %d not a bijection", lm);
+  }
+  CHECK(kv_row(3 * 256 + 17, 13, 5, 1) == (3 * 13 + 5) * 256 + 17 && kv_row(700, 13, 5, 0) == 700 * 13 + 5 &&
+            kv_row(256 + 18, 13, 5, 1) == kv_row(256 + 17, 13, 5, 1) + 1, "kv_row");
   CHECK(split_of(511) == 0 && split_of(512) == 1, "split_of");
   CHECK(group_of(4095, G_GLOBAL) == 0 && group_of(4096, G_GLOBAL) == 1, "group_of");
   CHECK(first_key(5000, 2048) == 2953 && first_key(100, 2048) == 0 && first_key(5000, 0) == 0, "first_key");
@@ -404,6 +415,95 @@ static void test_slots() {
     for (int t = 0; t < tok; ++t)
       for (int hh = 0; hh < (hpg == 1 ? 1 : hpg); ++hh)
         CHECK(seen[t][hpg == 1 ? 1 : hpg + hh] == 1, "attn rows hpg %d tok %d head %d", hpg, t, hh);
+  }
+}
+
+// decode attn r6: attn_coop3_kernel's unit-end decisions (index.h c3_*) replayed with symbolic states (the ascending
+// list of split ids a fold holds) over random ragged row sets and CTA counts, CTAs arriving in random order: every
+// group's partial must be written once and hold exactly its splits in order (= coop2's in-register group fold), and
+// each handoff slot is written once per launch, before it is read.
+static void test_c3() {
+  for (int trial = 0; trial < 400; ++trial) {
+    const int G = 8, nkv = 2, rows = 1 + int(rng() % 6);
+    std::vector<int> s0(rows), ns(rows), base(rows + 1, 0);
+    for (int e = 0; e < rows; ++e) {
+      s0[e] = int(rng() % 20);
+      ns[e] = rng() % 5 == 0 ? 0 : 1 + int(rng() % (trial % 3 == 0 ? 70 : 12));  // (0: a skipped row)
+      base[e + 1] = base[e] + nkv * ns[e];
+    }
+    const int U = base[rows];
+    if (U == 0) continue;
+    const int P = 1 + int(rng() % (trial % 2 ? 9 : 400));
+    // unit -> (row, head, split) and its group's unit range
+    auto decode = [&](int u, int& e, int& s, int& u0, int& u1) {
+      e = 0;
+      while (base[e + 1] <= u) ++e;
+      const int rel = u - base[e], i = rel % ns[e], jg = (s0[e] + i) / G;
+      s = s0[e] + i;
+      const int s0g = std::max(jg * G, s0[e]), s1g = std::min(jg * G + G - 1, s0[e] + ns[e] - 1);
+      u0 = u - (s - s0g);
+      u1 = u + (s1g - s);
+    };
+    std::vector<std::vector<int>> slot(size_t(P) * 8);
+    std::vector<int> written(size_t(P) * 8, 0), cnt(P, 0);
+    std::vector<std::vector<int>> part(U);  // indexed by the group's first unit
+    std::vector<int> nparts(U, 0);
+    std::vector<int> order(P);
+    for (int i = 0; i < P; ++i) order[i] = i;
+    std::shuffle(order.begin(), order.end(), rng);
+    for (int i : order) {
+      const int lo = c3_lo(i, U, P), hi = c3_lo(i + 1, U, P);
+      std::vector<int> g;
+      for (int u = lo; u < hi; ++u) {
+        int e, s, u0, u1;
+        decode(u, e, s, u0, u1);
+        const bool own = u0 >= lo;
+        if (own) {
+          if (u == u0) g.clear();
+          g.push_back(u);  // (the unit id stands for its split state)
+        } else {
+          const int k = c3_piece(u, lo);
+          CHECK(k >= 1 && k <= 7, "c3 piece slot %d", k);
+          slot[size_t(i) * 8 + k] = {u};
+          written[size_t(i) * 8 + k]++;
+        }
+        if (u != u1 && u != hi - 1) continue;
+        if (own && u == u1) {
+          part[u0] = g;
+          nparts[u0]++;
+          continue;
+        }
+        if (own) {
+          slot[size_t(i) * 8] = g;
+          written[size_t(i) * 8]++;
+        }
+        const int owner = own ? i : c3_cta(u0, U, P);
+        if (++cnt[owner] < c3_contrib(u0, u1, U, P)) continue;
+        cnt[owner] = 0;  // last arriver: prefix, then every later CTA's pieces
+        std::vector<int> f = slot[size_t(owner) * 8];
+        for (int v = c3_lo(owner + 1, U, P); v <= u1; ++v) {
+          const int c = c3_cta(v, U, P);
+          const auto& r = slot[size_t(c) * 8 + c3_piece(v, c3_lo(c, U, P))];
+          CHECK(r.size() == 1 && r[0] == v, "c3 piece of unit %d missing (U %d P %d)", v, U, P);
+          f.insert(f.end(), r.begin(), r.end());
+        }
+        part[u0] = f;
+        nparts[u0]++;
+      }
+    }
+    for (int u = 0; u < U; ++u) {
+      int e, s, u0, u1;
+      decode(u, e, s, u0, u1);
+      if (u != u0) continue;
+      std::vector<int> want;
+      for (int v = u0; v <= u1; ++v) want.push_back(v);
+      CHECK(nparts[u0] == 1 && part[u0] == want, "c3 group at unit %d (U %d P %d): %d writes, %zu splits", u0, U, P,
+            nparts[u0], part[u0].size());
+    }
+    for (int i = 0; i < P; ++i) CHECK(cnt[i] == 0, "c3 counter %d left at %d", i, cnt[i]);
+    for (size_t k = 0; k < written.size(); ++k) CHECK(written[k] <= 1, "c3 slot %zu written %d times", k, written[k]);
+    for (int u = 0; u < U; ++u) CHECK(c3_lo(c3_cta(u, U, P), U, P) <= u && u < c3_lo(c3_cta(u, U, P) + 1, U, P),
+                                      "c3_cta %d", u);
   }
 }
 
@@ -466,6 +566,7 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 4; ++i) test_f8_vt();
     test_f8_state_layout();
     test_slots();
+    test_c3();
     std::printf(fails ? "%d failures\n" : "ok\n", fails);
     return fails ? 1 : 0;
   }

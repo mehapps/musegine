@@ -28,6 +28,7 @@ struct QkvgArgs {
   uint8_t *pk, *pks, *pv, *pvs;  // pool [slots, G, nkv, 64] / [slots, G, nkv, 8]
   const int32_t* tbl;        // page tables int32 [S, tbl_stride]
   int tbl_stride, G, glayer;
+  int lmaj;                  // decode attn r7: layer-major pool (index.h kv_row)
   // dense outputs (optional)
   float *k_out, *v_out;
   __nv_bfloat16 *k_scr, *v_scr;
@@ -106,7 +107,7 @@ __device__ __forceinline__ void qkvg_head(const QkvgArgs& p, int64_t row, int hh
     uint8_t* os = nullptr;
     if (p.pk != nullptr) {
       int64_t slot = page_slot(p.tbl + int64_t(p.row_slot[row]) * p.tbl_stride, wpos);
-      int64_t base = (slot * p.G + p.glayer) * nk + h;
+      int64_t base = kv_row(slot, p.G, p.glayer, p.lmaj) * nk + h;
       dc = (kv ? p.pv : p.pk) + base * 64;
       ds = (kv ? p.pvs : p.pks) + base * 8;
     }

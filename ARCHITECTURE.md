@@ -509,7 +509,7 @@ in `__host__ __device__` functions so CPU tests cover it. Startup captures every
   L2 prefetch: 1.00-1.07x on pairs, 1.00 on whole layers.
   - Coop / coop2 per row: graphs are per (B, W) bucket, never per context (the context lives in the device meta), so
     a host-side pick by context would freeze in the captured graph. The op takes `coop2_from` (keys); with
-    `MG_ATTN_COOP=3` (default) the launcher runs coop with `csel = coop2_from` and coop2 with `csel = -coop2_from`,
+    `MG_ATTN_COOP=3` (default until decode attn r6: 4) the launcher runs coop with `csel = coop2_from` and coop2 with `csel = -coop2_from`,
     and each CTA, after its PDL wait, drops a row on the other side of the split (`coop_skip`: last key + 1 vs csel).
     The partials are equal bit for bit, so any split (even a mixed batch) gives the same bits (matrix: splits at
     the median / below / above every row == coop alone; bench: the auto split == coop at 128k / 1M). A call whose J
@@ -1283,6 +1283,79 @@ in `__host__ __device__` functions so CPU tests cover it. Startup captures every
     `--bench-decode5` (R4D vs R5 per edge L2-cold, layers in graphs, each switch off alone, r5 graph == old eager)
     -> `gpu_profile.py --r4` vs `--tag decode_r5` (decode, tree, trace) -> window A engine kl / tokens / batched /
     drafter / decode -> window B concurrency, spec.
+- **Decode attn r6** (long-context global decode attention; CPU-built, gate clean, not yet timed; window:
+  `window_dattn.sh`; exact: `MG_ATTN_COOP=3` restores coop / coop2, same bits).
+  - *Starting point* (global decode attention a step, 13 layers): 128k B = 1 ~1.35 ms, 1M B = 1 ~4.7 (bytes ~2.1),
+    1M B = 4 ~12.4 (~8.4); bench per layer (pool of 1 layer): coop2 1M B = 1 278 us, B = 4 917, coop 128k B = 1 87.
+  - *Bottleneck* (from data/attn_variants.json's sweep; no profiler yet): the work unit, not the bytes. coop / coop2
+    give one CTA a whole 4,096-key group, 64 sub-chunks in one serial chain (~1.3 us each alone, ~2 us at 2 CTAs /
+    SM). Steady state is near the bandwidth: coop2 B = 4 1M moves 1.21 GB in 917 us = 1.32 TB/s over 7 rounds of 340
+    CTAs (~1.5 TB/s a full round). The loss is quantization and idle SMs: 1M B = 1 = 512 CTAs on 340 slots (a full
+    round + a half round at one CTA per SM, latency-bound: 278 us vs 168 of bytes); B = 4 2,048 = 6.02 -> 7 rounds;
+    128k B = 1 64 CTAs = one ~85 us chain each while 106 SMs idle (32k / 64k / 256k B = 1 cost the same ~85 us). Not
+    the cause: NVFP4 dequant (~5% of issue slots a sub-chunk), page-table indirection (smem slice), bytes in flight
+    (2 x 18 KB per SM covers ~1 us of DRAM latency at 1.8 TB/s). Separate, in-kernel unfixable: the engine's pool is
+    [slot][13 layers][2 heads][64 B], so a layer reads 128 B of codes per key at a 1,664 B stride and uses half of
+    each 32 B scale sector (+11% bytes): the bench now also runs that layout (Gl 13) to price it.
+  - *Fix* (attn.cuh `attn_coop3_kernel`, `MG_ATTN_COOP=4`, the default): the unit is the 512-key split. Splits are
+    already independent (the split state restarts at every split); only the split -> group fold is ordered.
+    gridDim.x persistent CTAs (2 per SM from the occupancy API, <= 384; `MG_ATTN_COOP3_P` overrides) take contiguous
+    ranges of the U = sum over rows of 2 heads x splits units (index.h `c3_lo` / `c3_cta`; split fastest, so a range
+    streams consecutive keys of one row and head). The 3-stage cp.async ring of coop2 runs straight across unit /
+    head / row boundaries: an issue cursor 2 sub-chunks ahead of the compute cursor, its page-table entry loaded one
+    sub-chunk early (no smem slice: any range length), q reloaded only on a (row, head) change. The sub-chunk body
+    is coop2's, operation for operation (p moves into its stage's dead K codes, columns swizzled: same values; 45 KB,
+    211-219 registers, 2 CTAs / SM). Group fold: a CTA holding a group's first split folds its run of the group in
+    registers exactly as coop2 and writes the partial; a group crossing CTAs is handed over through a fixed buffer
+    (`g_c3_ws`, 8 records of 16 x 130 fp32 per CTA, 25.6 MB static): the owner's prefix state in slot 0, each later
+    split's state in slot 1 + (unit - range start) of its CTA (only a CTA's first group can start before it, <= 7
+    splits); after a threadfence each counts on the owner's counter (`g_c3_cnt`, one handed-over group per owner),
+    and the last folds prefix then splits ascending (coop2's fold_ml / fadd / fmul per element), writes the partial,
+    resets the counter, and `discard.global.L2`s the records (no write-back of dead lines). The combine kernel is
+    unchanged (FCOMB is off with coop3). Partials == coop2 == coop bit for bit, so decode == prefill, verify ==
+    single, batched == alone and spec == plain hold as before. `MG_ATTN_COOP3_FROM` (keys, default 1 = every row)
+    splits rows with coop like coop2_from; above 256 rows a call keeps mode 3. host_test `test_c3` replays the
+    unit-end decisions with symbolic states over random ragged row sets, CTA counts and arrival orders.
+  - *Profiler*: `MG_ATTN_PROF=1` launches `attn_coop3_kernel<TREE, true>` (clock() laps into g_attn_prof row 2:
+    wait + barrier, issue + cursor, K dequant, QK^T + max, V dequant + p, psum + P V, unit end);
+    `tests/gpu_kernels.py --attn-prof-decode` prints the shares at 128k / 1M B = 1 and 1M B = 4.
+  - *Expected* [e] (per SM ~1 sub-chunk / us at 2 CTAs, as coop2's full rounds; ±1 unit of imbalance): 1M B = 1
+    ~200-210 us a layer in the bench (278), engine ~3.3-3.7 ms a step (4.7); 1M B = 4 ~780 (917), engine ~10.5
+    (12.4); 128k B = 1 512 units -> ~30-35 us (87), engine ~0.5-0.7 ms (1.35); short contexts gain too (a 4k row
+    = 16 units across CTAs instead of 2 serial 64-sub-chunk CTAs). Gap left to the bytes: the per-SM steady state
+    (2 chains of 4 barriers a sub-chunk) and the pool layout's strided / half-used sectors.
+  - *Measure* (window_dattn.sh): matrix (coop3 == coop at P = 1 / 2 / 3 / 7 / 40 / auto, twice, split with coop,
+    with the verify kernel, tree rows; 128k / 512k / 1M rows and ragged B = 3 / 4 with 2 pool layers, coop3 graph
+    x3) + sanitizer -> `--bench-dattn` (old = mode 3 vs new, 128k / 512k / 1M x B = 1 / 2 / 4, 8k / 32k, Gl 13 at
+    128k / 1M; each point new == old == coop) -> `--attn-prof-decode` -> `gpu_profile.py -k decode` old vs new ->
+    window A tokens / batched / decode -> window B spec (128k prompt on == off).
+
+- **Decode attn r7** (layer-major global KV pool; CPU-built, gate clean, not yet timed; window: `window_dattn.sh`;
+  exact: same bytes per token, only their order changes; `MG_KV_LAYOUT=token` restores the old pool).
+  - *Window dattn (r6)*: coop3 default. Bench x3.9 at 8k, x4.7 at 32k, x2.1 at 128k B = 1, x1.22 at 1M B = 1 with a
+    one-layer pool, but with the engine's 13-layer pool 128k x1.56 and 1M only x1.01 (5.16 -> 5.09 ms a step): the
+    pool layout caps long context. Engine: 128k B = 1 decode 11.98 -> 11.34 ms, 1M 15.55 -> 15.26, spec at 128k
+    299 -> 345 tok/s.
+  - *Cause*: pool tensors were [page][slot][13 layers][2 heads][b]: one layer's read is 128 B of codes every 1,664 B
+    and 16 B of scales every 208 B (half of each 32 B sector, +11% bytes), poor DRAM row locality.
+  - *Layout* (kvpool `LAYOUT`, `MG_KV_LAYOUT=layer` default): [page][layer][slot][head][b], device tensors
+    [pages, 13, 256, 2, 64 / 8]. One layer of one page = 32 KB of codes + 4 KB of scales, contiguous. index.h
+    `kv_row(slot, Gl, gl, lm)` is the one formula every kernel uses (fetch_pages / fetch_pages_q: decode attn_kernel,
+    prefill v1 / v2 / fp8, the kv8 fill, the verify kernel; coop / coop2 / coop3 incl. tree remaps; qkvg_post's and
+    the fused qkvg GEMM's page write). The ops pick it from the pool tensor's rank (5-d = layer-major, Gl = size 1;
+    4-d as before), so graphs and tests choose per call and both stay selectable. Python: `KVPool.slot_rows /
+    set_slot_rows / set_slot_layer / page_head` (put / get, model.py tree K / V moves and the torch path's layer
+    writes, partial-page state parts) and kemu's page reads / writes. Whole-page moves (fork's copy-on-write,
+    extents, loads) are layout-blind. Disk: FORMAT gets `-lm` (extents hold pages in the device layout, state parts
+    [13, n, 2, b]); size unchanged (3,744 B a token, 15.3 MB an extent). An old-layout cache is not matched (cold
+    misses once after the switch; the cap evicts the old files).
+  - *Expected* [e]: global decode attention at 1M B = 1 from 5.09 ms toward the one-layer bench's ~3.0 ms (r6 x1.22
+    over coop2's 278 us a layer), i.e. a 1M step ~15.3 -> ~13.3-13.6 ms; 128k B = 1 ~-0.2 ms (x1.56 -> toward x2.1);
+    B = 4 at 1M proportionally more (~-5 ms). Cold prefill's page reads (kv8 fill, attention) get contiguous too
+    (compute-bound; small).
+  - *Checks*: host_test (kv_row bijective, a page's layer rows contiguous); test_kvpool in both layouts; matrix
+    `r7:` rows (decode / prefill / prefill v2 / coop 1, 2, 4 / fp8 kv8 fill + prefill / qkvg_post page write:
+    layer-major == token-major bit for bit); `--bench-dattn` adds Gl 13 layer-major rows at 128k / 1M B = 1.
 
 **cuda wiring (as built in model.py `Cuda` / engine.py, CPU-checked through emulated ops; window A runs it):**
 - `Model(dir, edit, device='cuda')`: weights go to the GPU at load, NVFP4 text linears repacked by the `repack` op
