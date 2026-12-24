@@ -1132,6 +1132,52 @@ in `__host__ __device__` functions so CPU tests cover it. Startup captures every
     kl8long 16k / 64k / 128k (frozen prompts, 8 seeds) scoring 10 / 16 in one step. Adoption is the user's call (7
     went in at a 1.06x kl8 near miss).
 
+- **Cold prefill r13** (exact: == 10 == 7 bit for bit; CPU-built, gate clean, not yet timed; window:
+  `window_attn13.sh`, no accuracy gates). The first round driven by Nsight Compute instead of clock() probes.
+  - ncu (window ncu root, `logs/ncu_pp128k*`, variant 3, 2,040 rows at 128k, 15.3 ms, 254 registers, 8 warps / SM):
+    tensor pipe 70.7%, issue 36%. Warp-state samples (1.56 M) per SASS line: 21.9% sit on the two named-barrier
+    waits (group 0's `bar.sync 1` 9.5%, group 1's `bar.sync 2` 12.5%), the turn (QMMA + LDSM + V permutes) ~43% (QMMA
+    lines 31%: math throttle 20.7, wait 7.8), the softmax ~19%, the rest loads / folds / loop. So each warp spends
+    about a turn waiting for the other group, and the period is two turns at ~71% pipe use inside a turn.
+  - SASS control bits (decoded from cuobjdump/nvdisasm of the built .so, variant 10): every QMMA, f16 or f32
+    accumulate, issues with an 11-cycle stall (pairs: S11, S1, then an LDSM S10). That is the "wait" reason, and it
+    is under both pipe rates (f16 13.5, f32 27 cycles a sub-partition), so one warp can keep the pipe fed. A turn of
+    10 is 32 f16 + 32 f32 QMMAs = 1,296 pipe cycles. r9's phases for 10 (turn 1,936, softmax + folds + loads 2,126,
+    waiting 613) and 430 TF (~4,150 cycles a sub-chunk per sub-partition, pipe ~62% busy) mean the warp's own chain,
+    turn + non-turn work, is longer than two turns.
+  - Limiter: the two-group ping-pong itself. There are only 2 warps per sub-partition, and a warp's non-turn work
+    outlasts the other group's turn, so the pipe idles between turns. Refuted: math-pipe throttle from mixed f16 / f32
+    (r9's all-f16 P V, 13, gained nothing; the pipe is not full), and fixed-latency chains as the cause (QMMA "wait" is
+    its issue cadence; the softmax chain matters only because nobody covers it).
+  - Change: bit 16 TRI (MG_ATTN_FP8X 18 = 10 + TRI, VAR 65624): three warpgroups, 12 warps, turns in a ring (bar 1:
+    group 0 waits, group 2 arrives; bar 2: 1 waits, 0 arrives; bar 3: 2 waits, 1 arrives). Each warp now has two
+    turns for its softmax / folds, so turns run back to back: period = max(3 turns, turn + own work). Same K / V
+    stage protocol (2 stages suffice: turns are strictly ordered; mbarrier phases checked for 3 groups). r12 said a
+    third group doesn't fit; what made it fit:
+    - the 12 group states (8,320 B each) live in a global scratch indexed by %smid x warp (TRI_SLOTS 256 x 12 x 8,320
+      B = 25.6 MB, caching allocator), plain columns (fold_into_smem PL). One CTA per SM is guaranteed by registers;
+      the launcher checks the occupancy is 1 and else runs 10's kernel. The split fold (every 8 sub-chunks) now
+      makes an L2 round trip, inside the new slack.
+    - Q fragments are parked in smem (24 KB) and reloaded with 4 LDS.128 before each QK^T, which saves 16 registers.
+    - the split state is reset right after its fold (it was reset before the next softmax anyway), the group fold
+      goes 4 n-tiles at a time (fold_smem_smem_n), and out_row goes 2 n-tiles at a time (the division slow-path call
+      had forced spills). 168 registers, no spills, 57,344 B smem. 10's SASS is unchanged (same instruction
+      stream, the epilogue's register names aside).
+    - model.py: steps with >= G12_MIN (1,024) eager rows give the global layers a 12-row CTA table (behind the 8-row
+      one in cta_pre); sliding layers keep 8. For 18, run_prefill8x runs 10's key-split kernel on calls that split (it
+      loops over 12 rows).
+  - Expected (not measured): turn T between 1,296 (pipe) and 1,936 (r9, includes the previous turn's queue). Per
+    warp-sub-chunk 1 / T vs 1 / ~2,075 now: x1.07 (T stays 1,936) to x1.38 (T ~1,500, own work 2.3k < 2T). Best
+    guess ~500-550 TF at 128k-512k (10: 420-435). Cold 256k ~45 -> ~38-41 s, 1M ~390 -> ~310-350 s. 2,040 rows = 170
+    CTAs x 2 kv heads = exactly 2 waves on 170 SMs (10: 3).
+  - Checks: CPU test_pingpong_schedule / test_pingpong_bulk_mbarriers replay 3 groups (barrier balance, stage
+    contents, mbarrier phases), numerics follow the flag (18 == 7), emu == torch under 18 on the 12-row table. GPU
+    matrix: 18 == 7 on 12-row and 8-row CTAs (whole / chunked / two sequences / 4,096-key pieces), 7 on 12-row CTAs,
+    18's key-split fallback; bench-cold 18 (SAMEAS 7).
+  - Gate (window_attn13.sh): matrix -> --bench-cold 10 vs 18 (0 / 32k / 128k / 256k / 512k) -> as root, ncu of 10
+    and 18 at 128k (source CSVs for the per-line stalls) -> cold TTFT 256k / ~1M with 18 then 10 -> needle 256k with
+    18. If ncu shows 18's barrier share still high, the turn itself (pipe backlog / prologue) is the next limiter.
+
 - **Prefill perf r2** (W4A4 prefill GEMM mainloop; CPU-built, gate clean, not yet timed; window: `window_gemm4.sh`).
   - Where v1 stands (window cold, measured): mxf4nvf4 `mma.sync` peak 2,036 TFLOPS; gu 1,211 us = 895 TFLOPS, down
     610 us = 890 (44%), at 2,040 rows with RASTER + OCC2. Both land on the same rate although down's weights sit in
@@ -1579,6 +1625,138 @@ in `__host__ __device__` functions so CPU tests cover it. Startup captures every
     with MG_XPF=0 / default / MG_XPF=2 MG_GEMM_WS=1 -> window A tokens / batched / decode (default and x2ws) ->
     window B spec. Pick the default from the profile (adopt x2ws only if short and 1M B = 1 / 4 all gain).
 
+- **Decode megakernel** (`MG_MEGA=1`, default off; plain B = 1 decode, bucket (1, 1); **SHELVED after window #5**:
+  bit-exact (matrix equal at 512 / 3k / 33k / 128k, 94 greedy steps equal) but 16.97 ms vs the graph's 10.69 at
+  ctx 512; per-CTA profile: ~7.1 ms of dependency waits (a grid-wide hand-off at each of ~520 GEMV ops, set by the
+  slowest CTA), ~4.6 ms of ring waits (a 69 KB ring drains at every hand-off), refill try-lock contended 2x as often
+  as taken; L2 lookahead 64 / 192 chunks made it worse (25.7 / 26.2 ms). Graph + PDL already overlaps the launch
+  edges this design was meant to remove; window: `window_mega.sh`; exact: every output is computed by the graph path's own code, MG_MEGA=0 is the
+  graph). Files: csrc/mega_plan.h (table contract + index math), csrc/mega.cuh (kernel), csrc/ops_mega.cu (records,
+  launch), mega.py (record, plan, scheduler model), tests/kemu_mega.py, tests/test_mega.py, tests/gpu_mega.py.
+  - *Why.* Decode r6's table: the GEMVs stream at ~1.6 TB/s, but per layer DRAM idles ~33 us under qkvg_post,
+    attention + combine, post_attn, down_act_quant and post_mlp (~1.7 ms of the 10.78 ms step; floor ~9.0). Kernel
+    boundaries + PDL serialize those gaps, and the L2 hints that were to fill them (MG_XPF) measured neutral. Hazy
+    Research's low-latency Llama megakernel showed the fix at B = 1: keep streaming the next op's weights into
+    on-chip memory while the current op finishes, with an on-GPU schedule and counters instead of launches.
+  - *Plan* (mega.py, once per bucket at graph capture). `record`: model.Cuda._run runs with a recording ops object,
+    so the plan is the graph step's op sequence with its tensors, scalars and variants (nothing restated). The calls
+    before the first GEMM (embed_rows, prenorm) stay launches; every later call is one instruction (attention: the
+    body + the combine): 526 a step (52 x 10 + 5 taps + lm_head). Dependencies come from the calls' tensors: RAW /
+    WAW / WAR over byte ranges (reg.cpp's `(x!)` marks the written arguments), reduced to the direct ones (max 2
+    in practice, <= 4 allowed); `hazards_covered` re-checks that every hazardous pair is ordered. CTA mapping:
+    GEMVs split their 16-row tiles evenly over all 170 CTAs (`mega_range`); every other instruction runs one virtual
+    block per CTA, rotating through the CTAs (`MG_MEGA_C3P` = 64 virtual blocks for coop3). One int32 row per
+    instruction (`MF_*`: kind, items, CTA range, need, deps, virtual grid, threads, exclusive, k-steps, param slot)
+    and one 512 B record built by `mega_rec_<op>(rec, i, *the call's arguments)`, which fills the struct the op's
+    launcher would have passed its kernel (QkvgArgs through ops_glue's `qkvg_args`, AttnArgs / PostArgs / HeadArgs
+    as attention() / post_edit_residual() / head_norm_rope() build them, the same checks). The SwiGLU amax partials
+    move to per-layer slices of the plan's workspace (behind the counters; both zeroed by mega_step's one memset).
+  - *Kernel* (one CTA of 8 warps per SM, cooperative launch so all are resident; dynamic smem 98,560 B + 1,024 static,
+    254 registers, no spill / stack). Each CTA walks the table in order and runs what maps to it; thread 0 waits for an
+    instruction's deps (`ld.acquire.gpu` on the counters), every task ends with a CTA barrier, `__threadfence` and one
+    atomicAdd on its counter. GEMVs: warp w takes tiles w, w + 8, ...; each 16-row tile's weights arrive in chunks of
+    8 k-steps (4,096 B codes + 512 B scales, contiguous in the repacked order) through a ring of 15 chunks (69 KB)
+    filled by `cp.async.bulk` + mbarriers (full / empty per slot); x is staged once in shared memory. The consumer is
+    w4a4_decode / w4a16_decode_main at T = 1: the same mma.sync calls on the same fragments, k-steps ascending, then
+    gemm.cuh's `epilogue`; the SwiGLU 128-column amax partial (an exact max of non-negative, non-NaN floats) folds
+    with an int atomicMax instead of the CTA reduction. Every other instruction runs the kernel's own source: glue.cuh,
+    attn.cuh, drafter.cuh are included under macros that turn `__global__` into an inlined `__device__` function and
+    redirect blockIdx / gridDim / blockDim / `__syncthreads` to the instruction's virtual block (named barrier 1 over
+    its threads), so qkvg_post_kernel, attn_coop_kernel<KS_RING>, attn_coop3_kernel, attn_combine_kernel,
+    down_act_quant_kernel and head_norm_rope_kernel are the same code. post_edit_residual_v2 alone is restated
+    (`mega_post`, same operations and order, its per-layer constants read where used): its 28 KB of static smem per
+    instantiation would not fit twice next to the ring. The attention bodies' AttnArgs also travel in the kernel
+    parameters (`__grid_constant__`, 56 slots): as kernel parameters their fields are constant-bank operands, a copy
+    in shared memory would be held in registers through the body; attn_coop_kernel<KS_RING> is a separate
+    (`__noinline__`) function, because inlined next to coop3 ptxas spilled 8 B that neither needs alone.
+  - *The issuer* (the point of the design). Thread 0 issues the CTA's chunks in table order (`mega_seq`: tile
+    fastest, then chunk, then wave of 8 tiles), chunk F into the slot chunk F - 15 freed, whenever it would otherwise
+    wait (dependency spins, its own warp's chunk waits, the end of a GEMV) and after each chunk its warp consumes. So
+    the ring is full with the next GEMVs' weights while the CTA waits for, or runs, attention and glue: ~7.4 us of
+    DRAM time per SM ahead of every gap (15 x 4.6 KB at 9.4 GB/s per SM). An attention body uses the ring's memory
+    (coop<KS_RING> needs 98.5 KB): such an instruction is *exclusive*; the cursor stops at it until the CTA's task
+    warps are done with it, so the ring is empty while it runs (coop blocks whose key group is past the row's keys
+    touch no shared memory and don't stop it; coop3 blocks always do, hence the separate MG_MEGA_C3P). A dedicated
+    producer warp was the first version: with 9 warps one SM sub-partition holds 3, capping registers at 168 and
+    spilling the attention bodies; with thread 0 as the issuer the CTA has 8 warps and 255 registers. All named
+    barriers are `barrier.sync` (non-aligned): thread 0 may still be issuing when the rest of its warp arrives. Any
+    wait (counters, chunks, a GEMV's warps) longer than 2^34 SM clocks (~8 s) traps: a protocol fault surfaces as a
+    CUDA error in the window instead of a hung GPU.
+  - *Bits.* GEMV elements are the graph kernels' chains (only the bytes' route changes), every other instruction is
+    the graph kernels' source, and the plan's dependencies order every hazard: so megakernel == graph step bit for
+    bit, and decode == prefill, batched == alone, spec == plain hold as before.
+  - *When it runs.* model.Cuda.capture_all plans and captures it after the ordinary graphs (bucket (1, 1) keeps its
+    graph); forward replays it for a pure decode step of one request with one row below `MG_MEGA_CTX` keys (default
+    32,768: its global attention runs on MG_MEGA_C3P = 64 CTAs, the graph's coop3 on 340). Anything else (verify
+    buckets, B > 1, eager rows, hidden / tap outputs outside the drafter's buffer, tree rows, MG_GRAPHS=0) takes the
+    graph path; a planning or capture failure is logged and leaves the bucket on its graph.
+  - *Checks* (CPU, tests/test_mega.py): mega_host_test (ranges partition, ring order bijective and per-warp
+    ascending, chunk offsets tile the weights) == mega.py's mirror; the tiny model's plan == the graph step's op list,
+    hazards covered, direct deps, mappings; `mega.simulate` (the device protocol: per-CTA task order, counters, the
+    issuer's in-order chunks into the ring, exclusive stops, asserting an empty ring at every exclusive start) over
+    random interleavings, 13 / 33 / 40 / 170 CTAs and rings of 1 / 2 / 8 / 15 chunks: no deadlock, no task before its
+    inputs; engine on emulated ops (kemu runs mega_step's records in a simulated order): MG_MEGA=1 tokens and logits
+    rows == MG_MEGA=0, with the drafter's taps, the context gate. GPU (window_mega.sh, tests/gpu_mega.py): megakernel
+    step == graph step bit for bit (logits, residual, every K / V row written, counters) over 6 positions at 512 /
+    3,000 (ring wrapped) / 33k / 128k; bench; greedy tokens on == off; sanitizer racecheck / synccheck; window A / B.
+  - *Expected* [e] at short B = 1: the gaps after o and down (post glue, down_act_quant) are covered by the ring;
+    of qkvg_post + attention + combine (~20 us) ~7 us is; o's single-warp W4A16 chain (~5 us from smem) partly
+    overlaps the next weights. ~13-18 us exposed per layer instead of ~33: 52 x ~180 us + lm_head 0.46 + ~0.1 =
+    ~9.6-10.2 ms (~98-104 tok/s; graph 10.78 / 93). 128k (gate raised): global attention on 64 CTAs costs back
+    ~0.3-0.8 ms, hence the 32k gate; spec / verify unchanged (W > 1 stays on the graphs).
+  - *Risks.* The ring-fed GEMVs reaching ~1.6 TB/s (bulk copies of 4.6 KB, 7-15 in flight per SM; the graph kernels
+    hold more bytes in flight in registers); thread 0's issue latency between its own chunks; o / q|k|v|gate chains
+    on single warps (o's 64 steps are on the critical path after the combine); the cooperative launch inside a graph
+    capture (a failure leaves the bucket on its graph); 25.6 MB more VRAM (coop3's handover buffer in this module).
+  - *L2 hints past the ring* (`MG_MEGA_L2` chunks, default 0, read at plan time): a second cursor in thread 0 runs up
+    to that many chunks ahead of the issue cursor, through exclusive instructions, and `prefetch.global.L2`s them,
+    so DRAM can keep moving the next weights during the attention gap beyond the ring's 69 KB (32 chunks = 147 KB a
+    SM, 25 MB in all; L2 96 MB). Hints only: same bits. MG_XPF found cross-kernel hints neutral; the window A/Bs 32 /
+    96 here, where the hint comes from a CTA that is idle anyway.
+  - *Window mega #1* (2026-12-23): the first launch faulted (719, unspecified launch failure) in every load, and the
+    "bucket keeps its graph" fallback could not work (a device fault poisons the context). Not yet located: offline
+    audit found co-residency (1 CTA / SM: 254 x 256 registers, 98,560 + 1,024 B smem <= the opt-in limit, both now
+    checked at launch), smem opt-in, virtual block sizes (each body runs at its kernel's thread count), the barriers
+    (barrier 1 over the body's threads, 2 over the CTA's, both non-aligned), plan indices (now validated on the host,
+    `Mega.validate`) and the restated post's smem all consistent. Diagnosis added: `MG_MEGA_TRACE=1` (thread 0 of
+    every CTA leaves (instruction, phase, aux) in host-mapped memory, `Mega.trace_report` prints it after a fault),
+    the watchdog records what it waited on (`MG_MEGA_HANG_S`, default 8), tests/gpu_mega.py loads the engine without
+    the megakernel and runs it alone (step `mega`, `MG_MEGA_N` = a prefix), window_mega.sh runs memcheck first and the
+    engine with MG_MEGA=1 only after the matrix passes. MG_MEGA stays off everywhere else (never in prod).
+  - *Window mega #2*: the trace put it in gate|up (instruction 6): 160 CTAs had finished it, 6 were still in it,
+    0.5 s in (no watchdog). Cause: the ring's slots are shared by 8 warps out of order, so a warp could reach chunk
+    s while the slot's previous use (another warp's chunk s - 15) had not landed or not even been issued; a parity
+    wait cannot tell phase u from u - 2, so it passed, read stale bytes and released the slot early, and thread 0
+    then armed a slot twice in one phase (mbarrier misuse: the fault). `mega.ring_replay` models one CTA's ring at the
+    mbarrier level with the hardware's parity test and reproduces it on the real gate|up shares; fix: a warp first
+    waits until thread 0 has issued its chunk (the issue count in shared memory, written after the slot is armed),
+    so the previous use was consumed and the parity names this use (replay clean on every CTA). simulate had modelled
+    one in-order consumer per CTA, which cannot show it. The memcheck step had not attached (venv python path).
+  - *Window mega #3*: correct (no fault; matrix all equal at 512 / 3,000 / 33k / 128k; 94 greedy steps equal; window
+    A passes) but slow: 16.73 ms vs the graph's 10.70 (59 tok/s), 25.6 with MG_MEGA_L2=32, measured with the trace
+    on (2-3 `__threadfence_system` writes to host memory per instruction per CTA: likely ms of it; now off by
+    default). Changes for #4: every warp's lane 0 refills the ring slot it frees under a shared try-lock (thread 0
+    alone refilled only after its own chunks, so the ring drained between its turns; the issue itself was already one
+    `cp.async.bulk` per 4.6 KB chunk); dependency spins back off 16 -> 256 ns; `MG_MEGA_PROF=1` keeps thread 0's
+    clock64 totals per phase (deps, gemv, ring wait, warps wait, attention, glue, issue, total, ns, chunks) per CTA
+    in device memory (`Mega.prof_report`, in gpu_mega's bench). o_proj's single-warp chain is unchanged.
+  - *Window mega #4*: still correct, still 16.9 ms vs 10.7 (the trace was not it). Profile at 512 (thread 0, median
+    over CTAs, overlapping): dependency waits 6,980 us, GEMV 8,899 (of which waiting for chunks 4,562), issuer 6,505
+    (mostly its polling inside those waits), warps 707, attention 20, total 16,806. The GEMV phases themselves move
+    the 14.9 GB at ~1.67 TB/s; the loss is ~13 us per hand-off (520 a step) where DRAM idles past the ring. Read:
+    (a) every CTA walked all 526 table rows from L2 and each mapped instruction cost ~10 dependent L2 loads (row
+    fields, its deps one by one, each dep's need, the record) on the critical path of every hand-off; (b) the ring
+    (69 KB a SM) covers ~7 us; (c) per-op imbalance of one tile (o / down: 2 vs 3 tiles a CTA = 50%; q|k|v|gate 3
+    vs 4) adds the slowest CTA's extra tile to each hand-off. Changes for #5: per-CTA task lists in shared memory
+    (only the instructions a CTA works in), the next task's row and record prefetched into L1, each dep's need
+    carried in the row (MF_NEED0..3, one round of loads per wait); the L2 hint cursor uses one
+    `cp.async.bulk.prefetch.L2` per chunk part (was 36 line prefetches); issuer try-lock taken / contended counts in
+    MG_MEGA_PROF. Not done: chunk-level balance would split a tile's k chain across CTAs (exact with an fp32
+    hand-off, but the tail's wait holds ring slots of its CTA: a serial chain across CTAs unless the tail runs in
+    a separate last wave, which adds a single-warp tail per op), left for the profile to justify.
+  - *Not done.* Verify buckets (T = 16 / 32: NT = 2 / 4 consumers, the 8-warp verify attention); o / q|k|v|gate
+    dequant split over warps (decode r4's ws kernel structure) to shorten their chains.
+
 **cuda wiring (as built in model.py `Cuda` / engine.py, CPU-checked through emulated ops; window A runs it):**
 - `Model(dir, edit, device='cuda')`: weights go to the GPU at load, NVFP4 text linears repacked by the `repack` op
   into the A4 / A16 tile orders (q|k|v|gate and gate|up fused; gate|up rows interleaved), embed_tokens raw (gathered
@@ -1664,6 +1842,71 @@ in `__host__ __device__` functions so CPU tests cover it. Startup captures every
 At load, weights are repacked in place on the GPU into the decode kernels' tile order (same bytes), and the
 checkpoint's pages are dropped from the page cache. (cuda wiring: repacked into a second buffer one matrix at a time,
 so the peak is one extra matrix, 133 MB for gate|up; the page-cache drop is not built yet.)
+
+**Lossless weights (entropy coding), studied 2026-12-23, not built.** We asked whether decode could read fewer
+weight bytes per step without changing any bit (DFloat11-style). The measurement covered layers 0/3/13/26/39/51
+and a row sample of lm_head and embed, on CPU. The e2m1 codes are nearly incompressible: order-0 entropy is 3.899
+bits per code for every matrix type. Conditioning on position-in-block gives 3.899, on the block scale 3.886, and
+on the code pair 3.898. A Huffman code with a ≤8-bit table reaches 3.925 bits, and a byte-pair code with a ≤12-bit
+table reaches 3.915. Every block contains a ±6 code (QAT uses the full e2m1 range), so the codes carry little
+structure. The e4m3 scales compress better. Per matrix they come to 3.57-3.84 bits; pooled across matrices
+4.1-4.25. A neighbour in K, the row above, or both together gives ≤0.1 bit more. The codes are 8/9 of the step
+bytes and save about 1.9%. The scales are 1/9 and save about 5.9%. The practical total is about 7.5% of 14.91
+GB, and the ideal entropy bound is about 8.6%. That is under the 8% bar. Kernel time would gain less than bytes,
+because the decode GEMMs are long-scoreboard bound at about 1.6 TB/s and a variable-length decode adds dependent
+latency to the load path. The one cheap leftover is scales-only: 4 bits relative to the row maximum, with
+escapes. 90-98% of the scales fall within 15 codes of their row max, which would save about 5% of bytes. Built as
+scale4 below.
+
+**scale4 (compact block scales, built 2026-12-23, MG_SCALE4=1; shelved after window scale4: exact but slower, default off, code kept).** The decode
+GEMMs read each weight's e4m3 scales from a 4-bit form and rebuild the exact bytes in registers, so every output bit is
+unchanged. *Scheme (fixed length, no variable streams).* One base byte per physical row, plus a 36-byte record per
+(16-row tile, 64-k step), which is exactly the 64 B of scales one decode k-step reads today. The record holds 32 bytes
+of nibbles, and nibble v < 15 is the scale byte base + v. The other 4 bytes are escape slots. Nibble 15 takes the next
+slot in a fixed lane rank (`kref.scale4_order`). A record with more than 4 escapes is an overflow record, and the
+kernel reads those 64 scales from the full repacked array. That array stays in memory for prefill (+0.95 GB of
+VRAM, which shrinks the pool by about 250k tokens when free memory binds). *Group size from the real weights* (CPU, scales only,
+layers 0 / 13 / 26 / 39 / 51). A base taken as the row max covers only 84-96% of the scales.
+The best 15-wide window per row covers 96.8% (q|k|v|gate), 97.7% (o), 99.1% (gate|up) and 98.7% (down). That is ≈ the
+row's 15 most frequent values (the distribution is unimodal, so a value table buys nothing over base + v). The same
+window per 16 rows covers 95-98%, per matrix 93-98%. Per row costs 1 B per 208-624 B of nibbles and halves the escape
+rate, so the base is per row. With per-row bases a step record sees 0.6 (gate|up), 0.8 (down), 0.9 (q|k|v|gate) and
+1.5 (o) escapes on average. Expected bytes per record, 32 + E + 64 P(> E escapes), are lowest at E = 4 for every
+type (36.1 / 36.2 / 38.4 / 38.8 B), so E = 4 everywhere: one kernel form. *Bytes (scale4.py report,
+data/scale4_convert.json, overflow records counted at their full 64 B).* Per step 1.657 GB of scales become 0.947 GB
+read (-0.710 GB = 4.8% of 14.91 GB). By type, scales saved / step saved: gate|up 43.4% / 4.8%, down 43.4% / 4.8%,
+q|k|v|gate 41.8% / 4.6%, o 36.9% / 4.1%, lm_head 42.9% / 4.8%. Overflow records run 0.1-0.9% of the MLP records
+and up to 16% of q|k|v|gate in the last layers. *Kernels* (`csrc/scale4.cuh`, launchers `csrc/scale4_ops.cuh`).
+w4a4_decode_s4 and w4a4_skinny_s4 (gate|up, down) and w4a16_s4 (q|k|v|gate, o, lm_head; the decode kernel is its
+G = 1) copy w4a4_decode / w4a4_skinny / w4a16_skinny with only the scale loads swapped. Each lane loads its u16 / u8 of
+nibbles and the record's escape word (one broadcast transaction). A record is decoded PF / 2 k-steps after its load
+into a ring of decoded words, so the decode work and an overflow record's dependent load land several k-steps ahead
+of the MMA that uses them. A record without escapes costs ~5 ALU ops: byte-permute spread, carry-free add of the
+bases. One with escapes adds a vote, 2-4 ballots and popcounts. Gate|up at 4 n-tiles runs PF 4 and the skinny gate|up
+at 8 n-tiles PF 2, because an 8 / 4-deep ring spills at 128 registers; the prefetch depth changes no bit. *Wiring.*
+gemm_w4a4 / gemm_w4a16 hand their decode and skinny launches to scale4 when MG_SCALE4=1 (read at launch) and the
+weight is linked. The variant, warps, PF, n-tile and token-group choices are the old launcher's. The cc / ws / fused
+q|k|v|gate / megakernel / prefill paths keep the full scales. model.Cuda links a matrix from the sidecar
+(`<model_dir>/scale4.bin`, MG_SCALE4_PATH) only after `scale4_check` has decoded every record on the device
+with the GEMMs' own function and matched the repacked scales, so a stale sidecar links nothing. *Correctness.*
+tests/test_scale4.py (CPU) covers the kref round trip, physical order == the index.h repack, and the kernels' lane
+algorithm emulated bit for bit against kref on real-shaped, edge and overflow-heavy records; through kemu it covers
+the converter → link → reject-stale path on the tiny model. tests/gpu_scale4.py checks every matrix of the model on
+the device, then the GEMM matrix MG_SCALE4=1 == 0 for T = 1..64 × variants + xpf (with a check that the scale4 kernel
+really ran), then the per-GEMM bench. *Expected* [e]: the GEMMs are DRAM-bound at ~1.5 TB/s, so -4.8% of their bytes
+is ≈ -0.45 ms of the ~10.75 ms step at B = 1 (93 → ~97 tok/s) if the extra loads and ALU work stay hidden.
+*Window scale4 (2026-12-23) [m]: exact, slower; shelved.* Exactness held everywhere: 209 matrices passed
+scale4_check, 2,812 GEMM matrix cases were bit-equal, and engine tokens / batched / spec matched plain. The step got
+slower: short B = 1 10.79 → 15.21 ms, 128k 11.22 → 15.70 ms, 1M 14.19 → 18.73 ms; spec code tok/s 263 → 226. Per op,
+gemm:down went 2.56 → 5.66 ms, gate|up 4.86 → 4.81 ms (about no gain), and q|k|v|gate also rose. The deciding
+result is gate|up: it read 43% fewer scale bytes for the same time. So the decode GEMMs are bound by load latency, not
+by bytes. Saving bytes then cannot pay, and the extra per-step loads (nibbles + escape word in place of one scale
+word) and the decode ALU work only add, so scale4 cannot beat the baseline even with down fixed. MG_SCALE4 stays off
+and the code stays in. *Open item:* the isolated bench (gpu_scale4.py, L2-cold, one GEMM) projected a step saving
+(projected_ms), while the engine's down got 2.2× slower. Either the engine's down links a slower config than the one
+benched (suspects: the PF 4 / PF 2 spill workarounds, or the variant / warp choice at the engine's T), or the engine's
+down path differs from the benched launch (graph capture, xpf links, PDL neighbours). Unresolved; check with ncu on
+the engine's down launch before reusing any of this.
 
 ## 8. Speculative decoding
 - **Drafter.** DFlash-2, block 16. One drafter round reads ~1.66 GB of drafter weights (the codebooks are gathered,
@@ -2073,6 +2316,92 @@ so the peak is one extra matrix, 133 MB for gate|up; the page-cache drop is not 
     sits above the live window (4.54; different, longer prompts), so there is no sign that drafting on Glimmer's own
     text is the gap: misses split between the drafter's top-16 (30%) and tree width (65%). FINETUNE_PLAN's
     +2-5% (on-policy) stands; no-go unchanged.
+
+- **Spec r8: cheap wide verify (CPU-built, gate clean, not yet timed: `window_spec8.sh`).**
+  - *Where verify time goes* (data/gpu_profile.json `verify`, short context, B = 1, kernel ms summed over the step;
+    graph = the replayed step; W = 64 columns [e]: a model of each kernel, below):
+
+    | op | W=1 | W=16 | W=32 | W=64 old [e] | W=32 r8 [e] | W=64 r8 [e] |
+    |---|---|---|---|---|---|---|
+    | gate\|up W4A4 | 4.87 | 5.04 | 5.25 | ~5.4 (prefill v1 kernel) | ~5.05 | ~5.2 |
+    | down W4A4 | 2.55 | 2.59 | 2.75 | ~3.3 | ~2.62 | ~2.85 |
+    | q\|k\|v\|gate W4A16 | 1.36 | 1.40 | 1.86 | ~2.65 | ~1.40 | ~1.87 |
+    | o_proj W4A16 | 0.83 | 0.83 | 1.14 | ~1.6 | ~0.84 | ~0.95 |
+    | lm_head W4A16 | 0.45 | 0.47 | 0.49 | ~0.9 | 0.49 | ~0.70 |
+    | sliding attention (39) | 0.63 | 1.11 | 1.14 | 1.2-2.2 | 1.14 | ~1.4 |
+    | global attention (13) | 0.35 | 0.43 | 0.45 | ~0.51 | 0.45 | ~0.51 |
+    | glue (post_attn, post_mlp, qkvg_post, down_act_quant, misc) | 1.22 | 1.33 | 1.35 | ~1.4 | 1.35 | ~1.4 |
+    | ops sum / graph | 12.26 / 10.69 | 13.18 / 11.72 | 14.44 / 13.22 | ~17 / ~15.5 | ~13.35 / ~12.1 | ~14.9 / ~13.5 |
+
+    Outside the graph a round adds the sampler (greedy 0.25 ms at ~25 rows, ~0.3 at 64), the extend (0.38, ~0.5 at
+    64 rows) and host (0.97, ~1.3 with a 63-node tree build). So the +1.06 ms of W = 16 is attention (+0.56: per-row
+    coop CTAs, sliding +0.49) and gate|up / glue (+0.3); W = 32 adds GEMMs (+1.45: q|k|v|gate +0.50, gate|up +0.39,
+    o +0.31, down +0.20); the live 24.6-row mean (12.16 ms) is half each.
+  - *What the W = 16 / 32 / 64 GEMMs did.* Decode kernels at T > 1, not prefill kernels, except gate|up at T > 32
+    (the smem-staged prefill v1, 156 CTAs, one barrier a k-step). w4a16_decode gives one warp a 16-row tile over all
+    of K: q|k|v|gate is 544 tiles on 680 sub-partitions, and each k-step the warp runs its dequant (~170 instructions)
+    and then 4 NT bf16 HMMAs in series, each ~26 cycles of its sub-partition's tensor pipe at the GeForce bf16 rate
+    (256 TF): ~760 cycles a k-step at NT = 4 vs 470 of DRAM time, so W = 32 runs q|k|v|gate / o 35-40% over W = 1.
+    w4a4_decode at NT = 4 / 8 loads 3 NT scattered 32-bit activation words per lane and k-step (lane g reads token
+    8 j + g: 8 lines a load): ~1,500 / ~3,000 L1 wavefronts per SM and k-step for gate|up against ~2,400 cycles of
+    DRAM time, which is why gate|up / down grow at 32 rows and gate|up left for the prefill kernel at 64.
+  - *The floor at 64 rows is not a 1-row step.* The W4A4 MLP (11.7 GB, 2.65 TFLOP at 64 rows) hides under its
+    bytes at the 2,036 TF mxf4nvf4 rate, but the W4A16 projections and lm_head (3.25 GB, 5.8 B params) must stay bf16
+    HMMAs for the bits: 64 x 2 x 5.8 B = 0.74 TFLOP = 2.9 ms at 256 TF vs 2.0 ms of their bytes, ~+0.25 ms over
+    today's W = 1 at a perfect spread and ~+0.6 with q|k|v|gate's 544 tiles on 680 sub-partitions (the busiest holds
+    two warps of 4 n-tiles: 832 cycles a k-step vs 666 average). Attention for 64 tree rows is the other +0.6-1.6 ms.
+  - *Built (exact: every output element keeps the same warp's ascending k-step chain of the same MMA on the same
+    fragment registers, so skinny == decode == prefill, verify == single, batched == alone):*
+    - `w4a4_skinny` (csrc/skinny.cuh): w4a4_decode's register-streamed weights (PF-deep prefetch, L2 prefetch before
+      the PDL wait, xpf hooks), but the CTA stages its tokens' activations for 8 k-steps at a time in shared memory
+      (cp.async, double buffered, one barrier per 8 k-steps; codes 272 B and scales 48 B per token row: conflict-free
+      b0 / b1 / sb words) and every warp reads its fragments there. gate|up: 16 warps x 256 rows (one amax partial),
+      4 / 8 n-tiles, PF 4 at 8 n-tiles (8 spills at 128 registers); down: the decode config's 2 / 4 warps. Needs K %
+      512 (both MLP matrices); else the old kernels.
+    - `w4a16_skinny`: w4a16_decode's loop with the token columns split over G CTAs per row block (block b = row block
+      b / G, token group b % G, consecutive ids: the G copies of a weight line are co-resident, so DRAM reads it once
+      and L2 serves the rest). G per matrix from a sub-partition model (ops_gemm.cu `sk_groups`: the busiest
+      sub-partition's warps x max(104 cycles per n-tile, ~200 issue slots), a lone warp serial): q|k|v|gate and o 2 at
+      32 rows; at 64 rows q|k|v|gate 2, o 4, lm_head 1. Dequant of the extra copies hides under the other warps' HMMAs.
+    - Dispatch: decode-kind launches of `MG_SKINNY_FROM` (17) .. 64 rows (the 32 / 64-row verify buckets, batched B = 2
+      / 4 x 16 rows, the extend's 17-64 rows) take them; `MG_SKINNY=0` the old kernels, variant kind `GEMM_SKINNY` (4)
+      forces them, `MG_SKINNY_G` the W4A16 group count. ws / fused-q|k|v|gate paths (T <= 16 / 4) untouched.
+    - 64-row bucket: model.BUCKETS_W (1, 16, 32, 64), (1, 64) only (`Cuda.wide`, when MG_TREE >= 63 or MG_WIDE=1;
+      bucket_list, jb, CTA tables, capture, extend graph); engine rows max(B 32, 64), DecodeBuf.WIDE id columns. The
+      ring margin holds: a step writes storage rows [P, P + 64) while its rows read back to P - 2047, and 64 + 2047 <=
+      R = 2112 (test_constants: R - 2048 >= max(BUCKETS_W)); qkvg_post's row - depth field (6 bits) reaches 63.
+    - 64-bit tree masks: attention's `tmask` is int64 (meta tmk + tmh rows viewed as one int64 row), index.h
+      `tree_key(.., uint64_t)` (__popcll, __fns on the word holding the k-th set bit; a path is still <= 16 rows), the
+      coop / coop2 / coop3 TREE instantiations read 64 bits (coop3 tree 219 -> 245 registers, still two CTAs per SM;
+      plain instantiations unchanged), kemu / host_test / the GPU tree cases follow.
+    - 63-node trees (`MG_TREE=63`): spec.tree_size gives a lone adaptive request 63 nodes when the bucket exists;
+      adapt_cut picks 15 / 31 / 63 by calibrated expected tokens per round cost (round_cost: + TREE63_REST 0.04 [e]);
+      Spec.tcap keeps nodes + 1 within the reserved rows; verify_cost reads '512:64' (until measured: linear in rows).
+  - *Not built.* Shared-context tree attention (64 rows reading one request's 2,047 sliding keys each: one MMA pass
+    over the common keys + per-row path tails, exact only if it keeps the coop kernels' split / fold order per row);
+    the sampler at 64 rows (multi-CTA greedy passes already scale with rows: ~+0.05 ms [e]).
+  - *Expected* [e, spec_eval.py `live r8`: spec r7's live-round replay, now committed, with the modeled table W = 16 /
+    32 / 64 = 1.059 / 1.125 / 1.25]: 31 calibrated + cut code 322 -> 331, prose 243 -> 247, tools 518 -> 540,
+    reasoning 587 -> 616 replay tok/s (+3 / +2 / +4 / +5%; live ~290 / ~202 / ~482 / ~519 from 282 / 199 / 462 /
+    495); batched B = 2 / 4 (32 / 64 verify rows) +5-8%. 63 + cut at W64 1.25: code 331, prose 251, tools 523,
+    reasoning 595 (no gain: tools / reasoning lose); 63 beats 31 only from W64 <= ~1.18 (1.15: code 349, prose 254,
+    tools 575, reasoning 612; 1.10: 351 / 262 / 588 / 624). So MG_TREE stays 15 (31 + cut) unless the window measures
+    W64 near 1.15, i.e. tree attention is the next lever. Fixed-63 trees keep 5.64 / 4.19 / 9.39 / 9.96 tokens per
+    round vs 5.30 / 3.94 / 8.56 / 9.77 for 31 + cut.
+  - *Checks.* tests/test_spec_r8.py (every thread's stage copies and every lane's b0 / b1 / sb reads == w4a4_decode's
+    global words, conflict-free banks, smem fits; W4A16 groups cover each token once with decode's x rows; the
+    sk_groups picks), host_test `tree_key 64`, tests/test_cuda_wiring.py `tree63_wide_bucket_equals_plain` (63 / 31
+    / 15-node rounds forced, the 64-row bucket ran: tokens and logits rows == spec off; then batched), GPU matrix
+    (`r8: skinny == old` at every decode width / config / G, `GEMM_SKINNY == decode`, K = 1,024 small cases, `r8:
+    attn tree64` global / sliding == path decode on every coop kernel), --bench-skinny (bits new == old per GEMM),
+    window A tokens / batched with MG_TREE=63, window B spec == off under all three configs.
+  - *Window spec8* [m]: matrix all pass; --bench-skinny at T = 64 old -> new q|k|v|gate x1.46, o x1.19, gate|up
+    x1.13, down x1.96, lm_head x0.97, bits equal; engine tokens / batched pass. Both verify profiles and window A
+    MG_TREE=63 failed `load` only on its hard-coded (1, 16, 32) graph count (13 with the 64-row bucket; fixed, load
+    now prints why), so data/verify_cost_r8.json == r7's and the r8 runs priced 64 rows by extrapolation (1.56).
+    Window B on a loaded host (r7 / r8 / r8 + MG_TREE=63, same window): code 247 / 249 / 275, prose 186 / 174 / 192,
+    tools 382 / 426 / 444, reasoning 458 / 458 / 496, B = 2 / 4 / 8 323-465-541 / 317-487-560 / 336-521-590: 63 + cut
+    beat the replay's prediction. `window_spec8b.sh` re-measures (verify W = 1 / 16 / 32 / 64, interleaved window B).
 
 ## 9. Speed targets
 **Decode bytes per step at B=1** [e]: weights 14.91 GB + sliding window 39 × 2,048 × 1,024 B = 81.8 MB + global KV

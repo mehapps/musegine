@@ -27,8 +27,8 @@ import numpy as np
 import torch
 
 # Relative cost of a verify round with n drafts (n + 1 rows) vs a plain step, at context ctx. Verify rows run in the
-# decode buckets W in {1, 16, 32} (model.BUCKETS_W), so 1..15 drafts cost the 16-row bucket and 16..31 (copies) the
-# 32-row one: flat inside a bucket. The W-row step grows with context faster than a plain one (every verify row reads
+# decode buckets W in {1, 16, 32, 64} (model.BUCKETS_W; 64 rows: a lone request's 63-node tree, spec r8), so 1..15
+# drafts cost the 16-row bucket, 16..31 the 32-row one and 32..63 the 64-row one: flat inside a bucket. The W-row step grows with context faster than a plain one (every verify row reads
 # its own keys: attention compute is W x), so the ratio comes per context from data/verify_cost.json, written by
 # `tests/gpu_profile.py -k verify drafter` (window_spec.sh): {"ratio": {"<ctx>:<W>": step ms / W = 1 step ms},
 # "draft": drafter round / plain step}, linear in ctx between measured contexts, clamped outside (ARCHITECTURE §8
@@ -60,7 +60,9 @@ def verify_cost(n, ctx=0):
     """A verify step of n drafts at context ctx, in plain steps (n = 0: a plain step)."""
     if n == 0:
         return 1.0
-    pts = VERIFY[16 if n < 16 or 32 not in VERIFY else 32]
+    if n >= 32 and 64 not in VERIFY and 32 in VERIFY:  # spec r8: no measured 64-row bucket yet: linear in rows
+        return verify_cost(31, ctx) + 2.0 * (verify_cost(31, ctx) - verify_cost(15, ctx))
+    pts = VERIFY[16 if n < 16 or 32 not in VERIFY else 32 if n < 32 or 64 not in VERIFY else 64]
     if ctx <= pts[0][0]:
         return pts[0][1]
     for (c0, r0), (c1, r1) in zip(pts, pts[1:]):
@@ -270,6 +272,7 @@ class Spec:
         self.tree_n = 0   # tree spec: the engine sets the tree's node count when this request may verify a tree
         self.tree = None  # (parents, depths) of the last proposal when it is a tree (drafts in topological order)
         self.gram = None  # grammar.Drafts of this round's grammar state (the engine sets it; None: unconstrained)
+        self.tcap = 63      # spec r8: tree nodes this round may take (rows = nodes + 1 must fit the reserved pages)
         self.adapt = False  # spec r5: calibrated tree values (+ the per-round 15 / 31 cut when tree_n > 15); greedy
         self.cal = True  # spec r7: adapt with calibrated values (greedy); False: the cut alone (T > 0, MG_SPEC_ADAPT_T)
 
@@ -283,6 +286,7 @@ class Spec:
         self.last = self.tree = None
         self.look.extend([x0])
         cap = COPY_K if left is None else min(COPY_K, left - 1)
+        self.tcap = TREE_MAX if left is None else min(TREE_MAX, left - 1)
         if not self.enabled or cap <= 0:
             return False, None
         j, n = self.look.match()
@@ -311,7 +315,7 @@ class Spec:
             if m and (self.fixed or self.gate.here >= copy[1] / (self.cost("copy", copy[0]) + drf)):
                 if self.tree_n and d.z is not None and not self.fixed:  # tree spec: the lattice's best nodes
                     cut = (lambda v: adapt_cut(v, self.ctx)) if self.adapt and self.tree_n > 15 else None
-                    ids, par, dep = tree(d.cand, d.z, min(self.tree_n, cap), gram=self.gram,
+                    ids, par, dep = tree(d.cand, d.z, min(self.tree_n, self.tcap), gram=self.gram,
                                          cal=CAL_W if self.adapt and self.cal else None, cut=cut)
                     self.tree = (par, dep)
                     return ids, None
@@ -387,14 +391,19 @@ TREE_CTX = int(os.environ.get("MG_TREE_CTX", 1 << 19))
 # lost batched).
 TREE31_GAIN = float(os.environ.get("MG_TREE31_GAIN", "1.15"))
 ROUND_REST = 0.134
+# spec r8: MG_TREE=63 lets a lone adaptive request build 63 nodes (the 64-row bucket, B = 1 only: model.Cuda.wide),
+# which adapt_cut cuts to 15 / 31 / 63 per round by expected tokens per round cost. Offline (spec r7's live-round
+# replay): 63 calibrated nodes keep code 5.64 tokens per round vs 5.17 for r5's 31 + cut.
+TREE_MAX = 63
 
 
-def tree_size(B, ctx, cap=None, adapt=False):
+def tree_size(B, ctx, cap=None, adapt=False, wide=False):
     """Draft-tree nodes for a request decoding with B - 1 others at context ctx (cap: the largest, TREE). adapt (spec r5,
-    a lone greedy request): 31, which Spec.take cuts back to 15 per round unless adapt_cut says the 32-row verify pays."""
+    a lone greedy request): 31, which Spec.take cuts back to 15 per round unless adapt_cut says the 32-row verify pays;
+    spec r8: 63 when cap >= 63 and the 64-row bucket exists (wide), cut to 15 / 31 / 63."""
     cap = TREE if cap is None else cap
     if adapt and cap and B == 1:
-        return 31
+        return 63 if cap >= 63 and wide else 31
     if cap < 31 or B > 1:
         return min(cap, 15)
     r = (verify_cost(31, ctx) + DRAFT + ROUND_REST) / (verify_cost(15, ctx) + DRAFT + ROUND_REST)
@@ -419,6 +428,9 @@ CAL_W = (0.7733, 0.0595, 0.0022, 0.4045, -0.9404, 0.5733, 0.2973, -0.2861, 1.038
 # extra per-round host + extend of a 32-row tree vs a 16-row one, in plain steps (window decode: extend 0.456 vs
 # 0.34 ms, host 0.779 vs 0.711, of a 10.6 ms step)
 TREE31_REST = 0.017
+# spec r8 [e]: extra per-round host / extend / sampler of a 64-row tree vs a 32-row one, in plain steps (tree build ~0.27
+# -> ~0.55 ms, the extend's 64 rows ~+0.1, the sampler's ~+0.05, of a 10.6 ms step); the window's MG_SPEC_STATS measure it
+TREE63_REST = float(os.environ.get("MG_TREE63_REST", "0.04"))
 
 
 def cal_feats(z):
@@ -452,17 +464,25 @@ def cal_logp(z, w=CAL_W):
 
 def round_cost(n, ctx=0):
     """A B = 1 tree round of n nodes in plain steps: drafter + verify + sampler / extend / host."""
-    return verify_cost(n, ctx) + DRAFT + ROUND_REST + (TREE31_REST if n > 15 else 0.0)
+    return verify_cost(n, ctx) + DRAFT + ROUND_REST + (TREE31_REST if n > 15 else 0.0) + (TREE63_REST if n > 31 else 0.0)
 
 
 def adapt_cut(val, ctx=0):
-    """val: -(calibrated path log-probability) of the nodes in pop order (best first) -> how many to verify: all (up to
-    31) when 1 + their expected kept count per round cost beats the first 15's, else 15."""
+    """val: -(calibrated path log-probability) of the nodes in pop order (best first) -> how many to verify: the first
+    15, 31 or 63 (spec r8; a shorter list: all of it in that bucket), whichever has the most expected tokens (1 + the
+    expected kept count) per round cost."""
     if len(val) <= 15:
         return len(val)
     pr = [math.exp(-v) for v in val]
-    e15, e31 = 1.0 + sum(pr[:15]), 1.0 + sum(pr)
-    return len(val) if e31 / round_cost(31, ctx) > e15 / round_cost(15, ctx) else 15
+    best, br = 15, (1.0 + sum(pr[:15])) / round_cost(15, ctx)
+    for s in (31, 63):
+        m = min(s, len(val))
+        if m <= best:
+            break
+        r = (1.0 + sum(pr[:m])) / round_cost(s, ctx)
+        if r > br:
+            best, br = m, r
+    return best
 
 
 def tree(cand, S, n, chain=(), z=None, gram=None, cal=None, cut=None):

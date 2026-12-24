@@ -28,9 +28,11 @@ namespace {
 // row block's key groups over S CTAs (index.h gp_splits / gp_lo): attn_prefill8pp_kernel GP leaves the group states
 // in a scratch (MG_KV8_MB too; pieces shrink to what it holds) and attn_gfold8_kernel folds them into row_ws per
 // piece; same bits. MG_ATTN_KSPLIT_S forces S (tests).
+// 18 = 10 on three warpgroups (cold prefill r13, == 10 bit for bit; 12-row CTAs from model.py, its key-split calls
+// run 10's).
 bool run_prefill8x(AttnArgs p, int ncta, int heads_y, int T) {
   const int v = env_int("MG_ATTN_FP8X", 3);
-  if (v < 1 || v > 17) return false;
+  if (v < 1 || v > 18) return false;
   cudaStreamCaptureStatus cap;
   C10_CUDA_CHECK(cudaStreamIsCapturing(c10::cuda::getCurrentCUDAStream(), &cap));
   if (cap != cudaStreamCaptureStatusNone) return false;
@@ -44,7 +46,7 @@ bool run_prefill8x(AttnArgs p, int ncta, int heads_y, int T) {
   int S = 1;
   // r12b: the group states' scratch cap, MG_KSPLIT_MB (default = MG_KV8_MB): larger lets 512-1,500-row calls split
   const int64_t gcap = int64_t(std::max(env_int("MG_KSPLIT_MB", int(cap_b >> 20)), 0)) << 20;
-  if ((v == 3 || v == 10 || v == 16) && !prof && env_int("MG_ATTN_KSPLIT", 1)) {
+  if ((v == 3 || v == 10 || v == 16 || v == 18) && !prof && env_int("MG_ATTN_KSPLIT", 1)) {
     static const int slots = [] {
       int dev = 0, sms = 0, occ = 0;
       C10_CUDA_CHECK(cudaGetDevice(&dev));
@@ -111,6 +113,28 @@ bool run_prefill8x(AttnArgs p, int ncta, int heads_y, int T) {
   MG_ALLOW_SMEM(attn_prefill8pp_kernel<49244>, Pf8xSmem::BYTES);
   MG_ALLOW_SMEM(attn_prefill8pp_kernel<49240 | 8192>, Pf8xSmem::BYTES);
   MG_ALLOW_SMEM(attn_prefill8pp_kernel<16472>, Pf8xSmem::BYTES);
+  // r13 (18): the 12 warps' group states per SM slot in a scratch; %smid indexes it, so one CTA per SM is required
+  // (registers give it; checked once). Without either: 10's kernel (same bits, it loops over a 12-row CTA's rows).
+  at::Tensor tri;
+  bool v18 = v == 18 && S == 1;
+  if (v18) {
+    static const bool one = [] {
+      int occ = 0;
+      MG_ALLOW_SMEM(attn_prefill8pp_kernel<88 | 65536>, Pf8xSmem::TRI_BYTES);
+      C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, attn_prefill8pp_kernel<88 | 65536>, 12 * 32,
+                                                                   Pf8xSmem::TRI_BYTES));
+      return occ == 1;
+    }();
+    v18 = one;
+    if (v18) {
+      try {
+        tri = at::empty({int64_t(TRI_SLOTS) * 12 * GP_STATE}, at::TensorOptions().dtype(at::kFloat).device(at::kCUDA));
+        p.gpart = tri.data_ptr<float>();
+      } catch (const c10::OutOfMemoryError&) {
+        v18 = false;
+      }
+    }
+  }
   for (int64_t k0 = 0; k0 < keys; k0 += P) {
     p.kv8_k0 = int(k0);
     const dim3 fg(unsigned((std::min(P, keys - k0) + ATT_KC - 1) / ATT_KC), p.kv8_n, p.nkv);
@@ -124,7 +148,7 @@ bool run_prefill8x(AttnArgs p, int ncta, int heads_y, int T) {
       if (v == 16) {
         launch(attn_prefill8pp_kernel<49240 | 8192>, dim3(ncta, heads_y, S), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
         launch(attn_gfold8_kernel<true>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), 0, p);
-      } else if (v == 10) {
+      } else if (v == 10 || v == 18) {
         launch(attn_prefill8pp_kernel<88 | 8192>, dim3(ncta, heads_y, S), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
         launch(attn_gfold8_kernel<true>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), 0, p);
       } else {
@@ -133,7 +157,9 @@ bool run_prefill8x(AttnArgs p, int ncta, int heads_y, int T) {
       }
       continue;
     }
-    if (prof && v == 16) launch(attn_prefill8pp_kernel<49244>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+    if (v18) launch(attn_prefill8pp_kernel<88 | 65536>, dim3(ncta, heads_y), dim3(12 * 32), Pf8xSmem::TRI_BYTES, p);
+    else if (v == 18) launch(attn_prefill8pp_kernel<88>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
+    else if (prof && v == 16) launch(attn_prefill8pp_kernel<49244>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
     else if (v == 16) launch(attn_prefill8pp_kernel<49240>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
     else if (v == 17) launch(attn_prefill8pp_kernel<16472>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
     else if (prof && v == 14) launch(attn_prefill8pp_kernel<1116>, dim3(ncta, heads_y), dim3(PF_WARPS * 32), Pf8xSmem::BYTES, p);
@@ -380,11 +406,11 @@ void attention(const Tensor& q, const OptT& gate, const Tensor& out, const OptT&
   p.cta = reinterpret_cast<const int4*>(cta.data_ptr());
   if (tmask.has_value()) {  // tree spec: per-row ancestor masks (decode rows on the coop / coop2 kernels only)
     MG_CHECK_CUDA((*tmask));
-    MG_CHECK_DT((*tmask), at::kInt);
+    MG_CHECK_DT((*tmask), at::kLong);  // (spec r8: 64-bit masks, 64-row trees)
     TORCH_CHECK(tmask->numel() == T && part_o.has_value() && (kind == 0 || kind == 1) && T == ncta &&
                     !k_scr.has_value() && env_int("MG_ATTN_COOP", 4) != 0,
                 "attention: tmask needs decode rows with one CTA each on the coop kernels");
-    p.tmask = optr<const int32_t>(tmask);
+    p.tmask = optr<const int64_t>(tmask);
   }
   // (coop kernels and combine only) MG_PDL_EARLY: 1 (default) right after the PDL wait, 2 before it (perf round 2,
   // measured no gain: round 3 restored 1), 0 at the end

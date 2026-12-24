@@ -497,10 +497,10 @@ def attn_fp8_mode():
 
 
 def attn_fp8_fast():
-    """MG_ATTN_FP8X 7 (cold prefill r7) and its exact twins 10 / 12 (r8) / 14 / 15 (r10), or 13 (r9, + fast_pv), with
-    MG_ATTN_FP8=1: the GPU's eager global rows run attn_prefill_fp8 fast."""
+    """MG_ATTN_FP8X 7 (cold prefill r7) and its exact twins 10 / 12 (r8) / 14 / 15 (r10) / 18 (r13), or 13 (r9, +
+    fast_pv), with MG_ATTN_FP8=1: the GPU's eager global rows run attn_prefill_fp8 fast."""
     return attn_fp8_mode() == 1 and os.environ.get('MG_ATTN_FP8X', '3').strip() in ('7', '10', '12', '13', '14', '15',
-                                                                                   '16', '17')
+                                                                                   '16', '17', '18')
 
 
 def attn_fp8_poly():
@@ -1005,3 +1005,99 @@ def codebook_scores(u, g, pred_rows, cand_rows):
     S [B, 16 pred, 16 cand] = u[:, None, :] + (pred * g) @ cand^T (fp32; the rank-256 dot in any order)."""
     A = pred_rows.float() * g[:, None]
     return u[:, None, :] + A @ cand_rows.float().transpose(1, 2)
+
+
+# --------------------------------------------------------------------- scale4 (ARCHITECTURE §7 "scale4", MG_SCALE4)
+S4_REC, S4_ESC = 36, 4  # bytes per (16-row tile, 64-k step) record; escape slots per record
+
+
+def scale4_order(a4):
+    """(tile row, block) of a record's 64 scales in escape order: A4 (W4A4 tile order) lanes L with L & 2 == 0
+    ascending (row (L >> 2) + 8 (L & 1), the sfa_row of the lane), blocks 0..3 each; A16 (W4A16) lanes L = 4 g + t
+    ascending, row g then row g + 8, block t. The order the decode kernels rank escapes in (csrc/scale4.cuh)."""
+    import numpy as np
+    if a4:
+        ls = [L for L in range(32) if not L & 2]
+        return (np.array([(L >> 2) + 8 * (L & 1) for L in ls for _ in range(4)]),
+                np.array([j for _ in ls for j in range(4)]))
+    return (np.array([(L >> 2) + 8 * h for L in range(32) for h in range(2)]),
+            np.array([L & 3 for L in range(32) for _ in range(2)]))
+
+
+def scale4_tiles(ws, N, K, a4):
+    """Repacked e4m3 scale bytes (csrc/index.h W4A4 / W4A16 scale order, u8 numpy [N K / 16]) -> P u8 [N / 16, K / 64,
+    16 tile rows, 4 blocks]: the 64 scales one decode k-step of a row tile reads."""
+    import numpy as np
+    w = np.asarray(ws, np.uint8).reshape(-1)
+    NB, KS = N // 16, K // 64
+    if a4:  # tile (nb, kb): 64 B, row m at 4 m + j
+        return w.reshape(NB, KS, 16, 4)
+    u = w.reshape(NB, KS // 4, 8, 4, 4, 2)  # unit (nb, kq): byte 8 L + 2 c + h, L = 4 g + t -> [nb, kq, g, t, c, h]
+    return u.transpose(0, 1, 4, 5, 2, 3).reshape(NB, KS, 16, 4)  # [nb, 4 kq + c, g + 8 h, t]
+
+
+def scale4_encode(P, base, a4):
+    """P u8 [NB, KS, 16, 4] physical scales (scale4_tiles), base u8 [NB * 16] per physical row (base + 15 <= 255) ->
+    records u8 [NB, KS, 36]. Scale v of row r is the nibble v - base[r] when 0 <= v - base[r] <= 14, else 15 (escape).
+    Bytes 0..31: A4 byte 2 m + (j >> 1), nibble j & 1 = (row m, block j) (the lane's u16 at 2 sfa_row: nibble j =
+    block j); A16 byte L = 4 g + t: low nibble (row g, block t), high (row g + 8, block t). Bytes 32..35: the record's
+    escaped scales in scale4_order when there are at most 4, zero-padded; more than 4 = overflow, bytes 32..35 zero, and
+    the kernel reads that record's scales from the full repacked array instead (still kept for prefill)."""
+    import numpy as np
+    NB, KS = P.shape[:2]
+    b = np.asarray(base, np.int64).reshape(NB, 1, 16, 1)
+    assert int(b.max()) + 15 <= 255
+    d = P.astype(np.int64) - b
+    win = (d >= 0) & (d <= 14)
+    nib = np.where(win, d, 15).astype(np.uint8)
+    rec = np.zeros((NB, KS, S4_REC), np.uint8)
+    if a4:
+        q = nib.reshape(NB, KS, 16, 2, 2)
+        rec[..., :32] = (q[..., 0] | (q[..., 1] << 4)).reshape(NB, KS, 32)
+    else:
+        rec[..., :32] = (nib[:, :, :8, :] | (nib[:, :, 8:, :] << 4)).reshape(NB, KS, 32)
+    rows, blk = scale4_order(a4)
+    E, V = ~win[:, :, rows, blk], P[:, :, rows, blk]
+    rank = np.cumsum(E, -1) - 1
+    ok = E.sum(-1) <= S4_ESC
+    for r in range(S4_ESC):
+        rec[..., 32 + r] = np.where(ok, (V * (E & (rank == r))).sum(-1), 0).astype(np.uint8)
+    return rec
+
+
+def scale4_decode(rec, base, P_full, a4):
+    """What the scale4 decode kernels feed the MMA for every record: u8 [NB, KS, 16, 4] (equal to P_full whenever rec
+    / base came from scale4_encode(P_full)); nibble v < 15 -> base + v, escape -> the next escape byte in scale4_order,
+    a record with > 4 escapes -> P_full (the full scales). rec u8 [NB, KS, 36], base u8 [NB * 16]."""
+    import numpy as np
+    rec = np.asarray(rec, np.uint8)
+    NB, KS = rec.shape[:2]
+    by = rec[..., :32]
+    lo, hi = by & 15, by >> 4
+    if a4:
+        nib = np.stack([lo, hi], -1).reshape(NB, KS, 16, 4)
+    else:
+        nib = np.concatenate([lo.reshape(NB, KS, 8, 4), hi.reshape(NB, KS, 8, 4)], 2)
+    out = (np.asarray(base, np.int64).reshape(NB, 1, 16, 1) + nib).astype(np.uint8)
+    rows, blk = scale4_order(a4)
+    E = nib[:, :, rows, blk] == 15
+    rank = np.cumsum(E, -1) - 1
+    over = E.sum(-1) > S4_ESC
+    vals = np.take_along_axis(rec[..., 32:], np.clip(rank, 0, S4_ESC - 1), -1)
+    o = out[:, :, rows, blk]
+    o[E] = vals[E]
+    out[:, :, rows, blk] = o
+    out[over] = np.asarray(P_full, np.uint8)[over]
+    return out
+
+
+def scale4_base(P):
+    """Converter choice (scale4.py): per physical row the base b maximizing the scales in [b, b + 14] (lowest b on a
+    tie). P u8 [NB, KS, 16, 4] -> base u8 [NB * 16]."""
+    import numpy as np
+    NB = P.shape[0]
+    s = P.transpose(0, 2, 1, 3).reshape(NB * 16, -1).astype(np.int64)
+    R, W = s.shape[0], 256 + 15
+    h = np.bincount((np.arange(R)[:, None] * W + s).ravel(), minlength=R * W).reshape(R, W)
+    cs = np.concatenate([np.zeros((R, 1), np.int64), np.cumsum(h, 1)], 1)
+    return np.argmax(cs[:, 15:15 + 241] - cs[:, :241], 1).astype(np.uint8)

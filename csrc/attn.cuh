@@ -56,7 +56,7 @@ struct AttnArgs {
                   // context (first row position + 1) is >= vsel run on attn_verify (mma_owns), the coop kernels skip
                   // them; 0 off
   int ncta;       // CTA entries (vsel)
-  const int32_t* tmask;  // tree spec (coop / coop2 decode rows only): [T] ancestor mask of each row (index.h
+  const int64_t* tmask;  // tree spec (coop / coop2 decode rows only): [T] ancestor mask of each row (index.h
                          // tree_key), 0 = not a tree row (keys read in place); null: none
   // cold prefill (attn_prefill8x_kernel / kv8_fill_kernel): e4m3 K / V of key piece [kv8_k0, kv8_k0 + kv8_P) of
   // kv8_n sequences, K at ((j P + kp - k0) nkv + h) 128, V after the kv8_n P nkv 128 K bytes; sequence j's rows start
@@ -254,26 +254,33 @@ struct Prof {
 // scale), gated, bf16. cold prefill r5: every state value and gate is loaded before the first store (a store to
 // p.out could alias the next load, so load -> store per element serialized 32 L2 round trips). Same arithmetic.
 // SW (cold prefill r11): orow is row r of an fp8 smem state (fold_into_smem<D, true>'s swizzled columns, f8_st_col)
-template <int D, bool F8, bool SW = false>
+// JB (cold prefill r13, FP8X=18): columns in batches of JB n-tiles (fewer values live across the division's
+// slow-path call in a 168-register kernel); same elements, same arithmetic
+template <int D, bool F8, bool SW = false, int JB = D / 8>
 __device__ __forceinline__ void out_row(const AttnArgs& p, const float* orow, float l, int64_t o0, int r = 0) {
   const int t = threadIdx.x & 3;
-  float v[D / 8][2], gt[D / 8][2];
 #pragma unroll
-  for (int j = 0; j < D / 8; ++j)
+  for (int j0 = 0; j0 < D / 8; j0 += JB) {
+    float v[JB][2], gt[JB][2];
 #pragma unroll
-    for (int e = 0; e < 2; ++e) {
-      v[j][e] = orow[SW ? f8_st_col(r, 2 * t + 8 * j + e) : 2 * t + 8 * j + e];
-      gt[j][e] = p.gate != nullptr ? __bfloat162float(p.gate[o0 + 2 * t + 8 * j + e]) : 0.f;
-    }
+    for (int jj = 0; jj < JB; ++jj)
 #pragma unroll
-  for (int j = 0; j < D / 8; ++j)
+      for (int e = 0; e < 2; ++e) {
+        const int j = j0 + jj;
+        v[jj][e] = orow[SW ? f8_st_col(r, 2 * t + 8 * j + e) : 2 * t + 8 * j + e];
+        gt[jj][e] = p.gate != nullptr ? __bfloat162float(p.gate[o0 + 2 * t + 8 * j + e]) : 0.f;
+      }
 #pragma unroll
-    for (int e = 0; e < 2; ++e) {
-      float x = __fdiv_rn(v[j][e], l);
-      if constexpr (F8) x = __fmul_rn(x, 1.f / 256.f);  // (1 / F8_P)
-      if (p.gate != nullptr) x = __fmul_rn(x, __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-gt[j][e]))));
-      p.out[o0 + 2 * t + 8 * j + e] = __float2bfloat16_rn(x);
-    }
+    for (int jj = 0; jj < JB; ++jj)
+#pragma unroll
+      for (int e = 0; e < 2; ++e) {
+        const int j = j0 + jj;
+        float x = __fdiv_rn(v[jj][e], l);
+        if constexpr (F8) x = __fmul_rn(x, 1.f / 256.f);  // (1 / F8_P)
+        if (p.gate != nullptr) x = __fmul_rn(x, __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-gt[jj][e]))));
+        p.out[o0 + 2 * t + 8 * j + e] = __float2bfloat16_rn(x);
+      }
+  }
 }
 
 // issue_kv_async for one of K / V by NTH threads, for the sliding prefill kernel (KS_RING, head_dim 128), with the
@@ -313,7 +320,9 @@ __device__ __forceinline__ float* st_o(float* base, int warp) { return base + wa
 
 // fold a frag-held state (ms, ls, os) into a smem state (lane-owned elements; m / l written by lane t == 0).
 // F8: o in the fp8 P V accumulator layout (index.h f8_o_col; the smem state keeps plain columns)
-template <int D, bool F8 = false, bool L2 = false>
+// PL (cold prefill r13, FP8X=18; F8 only): plain columns instead of f8_st_col's swizzle (a global-memory state: no
+// banks, and lane-constant offsets keep the addresses out of registers); same elements, same arithmetic
+template <int D, bool F8 = false, bool L2 = false, bool PL = false>
 __device__ __forceinline__ void fold_into_smem(float* st, const WarpState<D>& s) {
   const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   float* so = st;
@@ -340,7 +349,8 @@ __device__ __forceinline__ void fold_into_smem(float* st, const WarpState<D>& s)
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
           const int r = g + 8 * h;
-          x[j][h] = reinterpret_cast<float4*>(so + r * D + f8_st_col(r, 16 * (k0 + j) + 4 * t));
+          const int cc = 16 * (k0 + j) + 4 * t;
+          x[j][h] = reinterpret_cast<float4*>(so + r * D + (PL ? cc : f8_st_col(r, cc)));
           v[j][h] = *x[j][h];
         }
 #pragma unroll
@@ -429,6 +439,52 @@ __device__ __forceinline__ void fold_smem_smem(float* dst, float* src) {
       for (int e = 0; e < 2; ++e)
         s.o[nd][2 * h + e] = src[(g + 8 * h) * D + (SW ? f8_st_col(g + 8 * h, 8 * nd + 2 * t + e) : 8 * nd + 2 * t + e)];
   fold_into_smem<D, false, L2>(dst, s);
+}
+
+// cold prefill r13 (FP8X=18): fold_smem_smem<D, SW, L2> four n-tiles at a time (16 src + 16 dst values live, not
+// the whole 64-value src state): the same fold_ml and the same per-element operations on the same values
+template <int D, bool SW = false, bool L2 = false>
+__device__ __forceinline__ void fold_smem_smem_n(float* dst, const float* src) {
+  const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  float* sm = dst + 16 * D;
+  float* sl = sm + 16;
+  float a[2], b[2], mm[2], ll[2];
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    mm[h] = sm[g + 8 * h];
+    ll[h] = sl[g + 8 * h];
+    fold_ml<L2>(mm[h], ll[h], src[16 * D + g + 8 * h], src[16 * D + 16 + g + 8 * h], a[h], b[h]);
+  }
+#pragma unroll
+  for (int n0 = 0; n0 < D / 8; n0 += 4) {
+    float v[4][2][2], w[4][2][2];
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+      for (int h = 0; h < 2; ++h)
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+          const int r = g + 8 * h, c = 8 * (n0 + j) + 2 * t + e;
+          v[j][h][e] = dst[r * D + c];
+          w[j][h][e] = src[r * D + (SW ? f8_st_col(r, c) : c)];
+        }
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+      for (int h = 0; h < 2; ++h)
+#pragma unroll
+        for (int e = 0; e < 2; ++e)
+          dst[(g + 8 * h) * D + 8 * (n0 + j) + 2 * t + e] =
+              __fadd_rn(__fmul_rn(v[j][h][e], a[h]), __fmul_rn(w[j][h][e], b[h]));
+  }
+  __syncwarp();
+  if (t == 0)
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      sm[g + 8 * h] = mm[h];
+      sl[g + 8 * h] = ll[h];
+    }
+  __syncwarp();
 }
 
 template <int D>
@@ -1018,8 +1074,8 @@ __global__ void __maxnreg__(coop_maxreg(KS, TREE)) attn_coop_kernel(AttnArgs p) 
   const int qpos = p.pos[c.x];
   const int rs = p.row_slot[c.x];
   // tree spec: keys from the anchor on come from the row's path (index.h tree_key); tm == 0 reads keys in place
-  const uint32_t tm = TREE && p.tmask != nullptr ? uint32_t(p.tmask[c.x]) : 0u;
-  const int tanchor = TREE && tm ? qpos - (__popc(tm) - 1) : 0x7fffffff;
+  const uint64_t tm = TREE && p.tmask != nullptr ? uint64_t(p.tmask[c.x]) : 0ull;
+  const int tanchor = TREE && tm ? qpos - (__popcll(tm) - 1) : 0x7fffffff;
   // ---- loads: per-thread constants first (no global reads inside the pipeline but the data itself)
   const int pg0 = cs / PAGE;
   const uint8_t *kpage = nullptr, *vpage = nullptr, *kspage = nullptr, *vspage = nullptr;
@@ -2091,8 +2147,10 @@ constexpr int KV8_KB = ATT_KC * 128;  // one e4m3 K or V sub-chunk
 struct Pf8xSmem {
   static constexpr int ST = 4 * KV8_KB;  // K and V, two stages each
   static constexpr int BYTES = ST + PF_WARPS * 16 * (128 + 2) * 4;
+  static constexpr int TRI_BYTES = ST + 12 * 128 * 16;  // r13 (FP8X=18): stages + 12 warps' parked Q fragments
 };
 static_assert(Pf8xSmem::BYTES == attn_prefill8x_smem(), "smem.h attn_prefill8x_smem");
+static_assert(Pf8xSmem::TRI_BYTES <= Pf8xSmem::BYTES, "r13: within the 8-warp kernel's smem");
 
 // grid (ceil(keys / 64), kv8_n, nkv), 256 threads: thread (key tid / 4, quarter tid % 4) as fetch_pages_q
 // HM (cold prefill r7, MG_ATTN_FP8X 6 / 7): head-major rows in the smem layout, K at ((j nkv + h) P + kr) 128 with
@@ -2285,7 +2343,8 @@ __device__ __forceinline__ void load_qi8(const AttnArgs& p, int4 c, int tk, int 
 }
 
 // the row's output from its folded state in row_ws (attn_prefill8_kernel's epilogue)
-template <bool F8 = true, bool SW = false>  // (F8 false: FP8X=7, l carries the P scale; SW: my_glob is an fp8 smem state)
+template <bool F8 = true, bool SW = false, int JB = 16>  // (F8 false: FP8X=7, l carries the P scale; SW: my_glob is an
+                                                        // fp8 smem state; JB: out_row's batches, r13)
 __device__ __forceinline__ void write_out8(const AttnArgs& p, int4 c, int tk, int h, const float* my_glob) {
   constexpr int D = 128, HPG = 16;
   const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
@@ -2294,7 +2353,7 @@ __device__ __forceinline__ void write_out8(const AttnArgs& p, int4 c, int tk, in
     const int r = g + 8 * hh;
     const int64_t tok = int64_t(c.x) + tk, head = attn_row_head(r, HPG, h);
     const float l = my_glob[16 * D + 16 + r];
-    out_row<D, F8, SW>(p, my_glob + r * D, l, (tok * p.nh + head) * D, r);
+    out_row<D, F8, SW, JB>(p, my_glob + r * D, l, (tok * p.nh + head) * D, r);
   }
 }
 
@@ -2474,13 +2533,26 @@ __device__ __forceinline__ void nbar_arrive(int id) { asm volatile("bar.arrive %
 // cold prefill r12 (new numerics, kref attn_prefill_fp8 fast + poly / cr): bit 14 POLY (softmax8f POLY: half the exps
 // of a fully visible sub-chunk as an FMA-pipe polynomial), bit 15 CR (softmax8f CR: conditional o rescale).
 // MG_ATTN_FP8X 16 = 10 + POLY + CR (VAR 49240; GP 57432; --attn-prof 49244), 17 = 10 + POLY (16472).
+// cold prefill r13 (exact, == 10 == 7): bit 16 TRI, three warpgroups (12 warps, 3 per sub-partition) taking turns
+// in a ring (bar 1: group 0 waits, group 2 arrives; bar 2: 1 waits, 0 arrives; bar 3: 2 waits, 1 arrives). ncu
+// (pp128k, variant 3: barrier 22% of warp time, the turn ~43%) and r9's phases for 10 (turn ~1.9k, the rest of the
+// warp's sub-chunk ~2.1k + ~0.6k waiting) put the two-group ping-pong at period = max(2 turns, turn + softmax +
+// folds), with the tensor pipe idle whenever a warp's own non-turn work outlasts the other group's turn. With three
+// groups each warp has two turns' time for its softmax / folds, so turns run back to back on the pipe. The per-warp
+// arithmetic is 10's (same calls, same order, same bytes); only which warps exist and the turn order change. The 12
+// group states (8,320 B each) no longer fit next to the stages, so they live in p.gpart (per SM slot x warp, %smid:
+// one CTA per SM by registers, checked by the launcher). CTA rows: up to 12 (model.py's 12-row global table).
+// MG_ATTN_FP8X 18 = 10 + TRI (VAR 65624).
 template <int VAR>
-__global__ void __launch_bounds__(PF_WARPS * 32, 1) attn_prefill8pp_kernel(AttnArgs p) {
+__global__ void __launch_bounds__(((VAR & 65536) ? 12 : PF_WARPS) * 32, 1) attn_prefill8pp_kernel(AttnArgs p) {
   constexpr bool ILV = VAR & 1, SKIP = (VAR & 2) != 0, PROF = (VAR & 4) != 0, BULK = (VAR & 8) != 0;
   constexpr bool F16 = (VAR & 16) != 0, I8 = (VAR & 32) != 0, FAST = F16 || I8;
   constexpr bool VT = (VAR & 64) != 0, LEAN = (VAR & 128) != 0, DEFER = (VAR & 256) != 0, PVH = (VAR & 512) != 0;
   constexpr bool DR = (VAR & 1024) != 0, DRF = (VAR & 2048) != 0, SL = (VAR & 4096) != 0, GP = (VAR & 8192) != 0;
-  constexpr bool POLY = (VAR & 16384) != 0, CR = (VAR & 32768) != 0;
+  constexpr bool POLY = (VAR & 16384) != 0, CR = (VAR & 32768) != 0, TRI = (VAR & 65536) != 0;
+  constexpr int NG = TRI ? 3 : 2, NW = 4 * NG;  // warpgroups, warps
+  static_assert(!TRI || (F16 && VT && !DEFER && !PVH && !DR && !SL && !GP && !PROF && !POLY && !CR),
+                "TRI (FP8X=18) = 10 on three warpgroups");
   static_assert(!(POLY || CR) || (F16 && VT && !DEFER && !PVH && !DR && !SL), "POLY / CR (FP8X 16 / 17) = 10 + ..");
   static_assert(!GP || (!SL && !DEFER && !DR && !PVH && !PROF), "GP (r12): 3 / 10's group fold only");
   static_assert(!SL || (F16 && VT && !DEFER && !PVH && !DR), "SL (MG_ATTN_SLIDE8) = 10 on a sliding layer");
@@ -2500,7 +2572,15 @@ __global__ void __launch_bounds__(PF_WARPS * 32, 1) attn_prefill8pp_kernel(AttnA
   auto sv = [&](int i) { return smem + (2 + i) * KV8_KB; };
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, t = lane & 3, wg = warp >> 2;
   const int h = blockIdx.y;
-  float* my_grp = st_o<D>(reinterpret_cast<float*>(smem + Pf8xSmem::ST), warp);
+  float* my_grp;
+  if constexpr (TRI) {
+    uint32_t sm;
+    asm volatile("mov.u32 %0, %%smid;" : "=r"(sm));
+    if (sm >= TRI_SLOTS) __trap();  // (the launcher sized p.gpart for TRI_SLOTS SMs)
+    my_grp = p.gpart + (int64_t(sm) * 12 + warp) * GP_STATE;
+  } else {
+    my_grp = st_o<D>(reinterpret_cast<float*>(smem + Pf8xSmem::ST), warp);
+  }
   const float scale = p.scale * (1.f / (F8_Q * F8_K));  // (exact: a power of two)
   const float c2 = p.scale * (1.44269504088896341f / (F8_Q * F8_KF));  // (F16: log2(e) scale / 32, kref c2)
   const float cb = __fmul_rn(p.scale, __fdiv_rn(1.44269504088896341f, KI8));  // (I8: kref cb)
@@ -2555,7 +2635,7 @@ __global__ void __launch_bounds__(PF_WARPS * 32, 1) attn_prefill8pp_kernel(AttnA
   };
   uint32_t nw = 0;  // (BULK: batches waited)
   const int nrows = c.y - c.x;
-  for (int r0 = 0; r0 < nrows; r0 += PF_WARPS) {
+  for (int r0 = 0; r0 < nrows; r0 += NW) {
     const int tk = min(r0 + warp, nrows - 1);  // this warp's token (a warp without one still takes its turns)
     const bool has = r0 + warp < nrows;
     const int qpos = p.pos[c.x + tk];
@@ -2563,6 +2643,13 @@ __global__ void __launch_bounds__(PF_WARPS * 32, 1) attn_prefill8pp_kernel(AttnA
     float c2v[2] = {c2, c2};
     if constexpr (I8) load_qi8(p, c, tk, h, cb, qa, c2v);
     else load_q8(p, c, tk, h, qa);
+    // TRI: Q fragments parked in smem (warp-private, conflict-free uint4 per lane) and reloaded for each QK^T: 16
+    // registers fewer across the softmax / folds (168-register budget); same bytes
+    uint4* qs = reinterpret_cast<uint4*>(smem + Pf8xSmem::ST) + warp * 128;
+    if constexpr (TRI) {
+#pragma unroll
+      for (int k = 0; k < 4; ++k) qs[32 * k + lane] = make_uint4(qa[k][0], qa[k][1], qa[k][2], qa[k][3]);
+    }
     float* my_glob = SL ? my_grp : p.row_ws + ((int64_t(c.x) + tk) * p.nkv + h) * (16 * (D + 2));
     if (!SL && !GP && has && init) reset_smem_state<D>(my_glob);  // (SL: my_grp is reset at kp0 == cs below)
     WarpState<D> st;
@@ -2573,7 +2660,7 @@ __global__ void __launch_bounds__(PF_WARPS * 32, 1) attn_prefill8pp_kernel(AttnA
     if constexpr (BULK) {
       batch(sk(0), cs, nullptr, -1);
       ++nb;
-      if (wg != 0) nbar_arrive(1);
+      if (TRI ? wg == NG - 1 : wg != 0) nbar_arrive(1);  // (the last group hands group 0 the first turn)
     } else if (wg == 0) {
       kv8_issue<128>(sk(0), kb, cs, k0, first, last, stride);
       cp_async_commit();
@@ -2619,7 +2706,7 @@ __global__ void __launch_bounds__(PF_WARPS * 32, 1) attn_prefill8pp_kernel(AttnA
         }
         pr.lap(1);
       } else {
-        nbar_sync(2);
+        nbar_sync(TRI ? 1 + wg : 2);
         if constexpr (BULK) {  // (complete: group 0 waited for it before its turn; this gives group 1 the acquire)
           mbar_wait(&mbar[nw & 1], (nw >> 1) & 1);
           ++nw;
@@ -2632,6 +2719,13 @@ __global__ void __launch_bounds__(PF_WARPS * 32, 1) attn_prefill8pp_kernel(AttnA
           turn8(sc, qa, sk(i & 1), st, pa, sv((i - 1) & 1));
         } else {
           if (i < n) {
+            if constexpr (TRI) {
+#pragma unroll
+              for (int k = 0; k < 4; ++k) {
+                const uint4 w = qs[32 * k + lane];
+                qa[k][0] = w.x, qa[k][1] = w.y, qa[k][2] = w.z, qa[k][3] = w.w;
+              }
+            }
             if constexpr (F16) qk8h(sh, qa, sk(i & 1));
             else if constexpr (I8) qki8(si, qa, sk(i & 1));
             else qk8(sc, qa, sk(i & 1));
@@ -2656,8 +2750,8 @@ __global__ void __launch_bounds__(PF_WARPS * 32, 1) attn_prefill8pp_kernel(AttnA
         }
       }
       pr.lap(2);
-      if (wg == 0) nbar_arrive(2);
-      else if (i < n) nbar_arrive(1);
+      if (wg + 1 < NG) nbar_arrive(2 + wg);  // (the next group's turn i)
+      else if (i < n) nbar_arrive(1);       // (group 0's turn i + 1)
       if (DRF && pgrp) {  // (the group fold of the split folded in this turn, and its reset, as after a fold)
         if (has) fold_smem_smem<D, true, FAST>(my_glob, my_grp);
         reset_smem_state<D>(my_grp);
@@ -2672,11 +2766,17 @@ __global__ void __launch_bounds__(PF_WARPS * 32, 1) attn_prefill8pp_kernel(AttnA
           if ((kp0 % SPLIT) == 0 || !more)
             add_part(st, *reinterpret_cast<const uint32_t(*)[16][2]>(&part), back);
         }
-        if ((kp0 % SPLIT) == 0 || !more) fold_into_smem<D, true, FAST>(my_grp, st);
+        if ((kp0 % SPLIT) == 0 || !more) {
+          fold_into_smem<D, true, FAST, TRI>(my_grp, st);
+          // TRI: the split state's reset right here (it follows below for i < n anyway; at i == n st is dead), so the
+          // group fold that may come next holds no live o (the 168-register budget); same values
+          if constexpr (TRI) reset_state<D>(st);
+        }
         if constexpr (GP) {  // r12: the closed group's state (sub-chunk i - 1's group) to its slot
           if (gk0 || !more) gp_store(p, int64_t(c.x) + tk, h, (kp0 - ATT_KC) / GK - k0 / GK, my_grp);
         } else if (!SL && (gk0 || !more)) {
-          fold_smem_smem<D, true, FAST>(my_glob, my_grp);
+          if constexpr (TRI) fold_smem_smem_n<D, false, FAST>(my_glob, my_grp);  // (my_grp: plain columns)
+          else fold_smem_smem<D, true, FAST>(my_glob, my_grp);
         }
       }
       pr.lap(3);
@@ -2749,7 +2849,7 @@ __global__ void __launch_bounds__(PF_WARPS * 32, 1) attn_prefill8pp_kernel(AttnA
       }
       pr.lap(4);
     }
-    if (!GP && has && fin) write_out8<!FAST, SL>(p, c, tk, h, my_glob);  // (SL: my_glob = my_grp, swizzled columns)
+    if (!GP && has && fin) write_out8<!FAST, SL, TRI ? 2 : 16>(p, c, tk, h, my_glob);  // (SL: my_glob = my_grp, swizzled columns)
   }
   pr.lap(5);
   pr.flush(0, nsub);
@@ -2828,8 +2928,8 @@ __global__ void __launch_bounds__(ATT_WARPS * 32, 2) attn_coop2_kernel(AttnArgs 
   const int ce = int(min(kr.last, (jg + 1) * p.G * int64_t(SPLIT) - 1));
   const int n = (ce - cs) / ATT_KC + 1;
   const int qpos = p.pos[c.x];
-  const uint32_t tm = TREE && p.tmask != nullptr ? uint32_t(p.tmask[c.x]) : 0u;  // tree spec: coop's remap
-  const int tanchor = TREE && tm ? qpos - (__popc(tm) - 1) : 0x7fffffff;
+  const uint64_t tm = TREE && p.tmask != nullptr ? uint64_t(p.tmask[c.x]) : 0ull;  // tree spec: coop's remap
+  const int tanchor = TREE && tm ? qpos - (__popcll(tm) - 1) : 0x7fffffff;
   const int32_t* trow_g = p.tbl + int64_t(p.row_slot[c.x]) * p.tbl_stride;
   const int pg0 = cs / PAGE;
   {
@@ -3043,7 +3143,7 @@ __device__ __forceinline__ int c3_pidx(int r, int col) { return r * 64 + (col ^ 
 
 struct C3Row {  // a decode row's key range and split units (ns = 0: another kernel of the launch owns it)
   int first, last, s0, ns, cend, g0, qpos, x, tanchor;
-  uint32_t tm;
+  uint64_t tm;  // (spec r8: 64-row trees)
   const int32_t* trow;
 };
 
@@ -3062,8 +3162,8 @@ __device__ __forceinline__ C3Row c3_row(const AttnArgs& p, int e) {
   r.s0 = int((kr.first & ~int64_t(ATT_KC - 1)) / SPLIT);
   const bool skip = mma_owns(p, e) || (p.csel > 0 ? kr.last + 1 >= p.csel : (p.csel < 0 && kr.last + 1 < -int64_t(p.csel)));
   r.ns = skip ? 0 : r.cend / SPLIT - r.s0 + 1;
-  r.tm = TREE && p.tmask != nullptr ? uint32_t(p.tmask[c.x]) : 0u;
-  r.tanchor = TREE && r.tm ? r.qpos - (__popc(r.tm) - 1) : 0x7fffffff;
+  r.tm = TREE && p.tmask != nullptr ? uint64_t(p.tmask[c.x]) : 0ull;
+  r.tanchor = TREE && r.tm ? r.qpos - (__popcll(r.tm) - 1) : 0x7fffffff;
   r.trow = p.tbl + int64_t(p.row_slot[c.x]) * p.tbl_stride;
   return r;
 }

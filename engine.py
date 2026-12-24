@@ -14,7 +14,7 @@ every row whose K/V stays, prompt rows included). A step drafts for all of them 
 request's own sampler state (penalties, grammar mask, min_tokens, logprobs, the noise of that output step) and keeps
 drafts while the sample equals the draft. So every emitted token is exactly the token plain decoding emits, greedy or
 seeded (§10.5 "spec on == off"), and grammar / host-side constraints need no rollback. Rejected rows' K/V are simply
-overwritten later (no recurrent state; the ring margin R - 2048 = 64 covers 32 verify rows). Window snapshots of
+overwritten later (no recurrent state; the ring margin R - 2048 = 64 covers 64 verify rows: W + 2047 <= R). Window snapshots of
 parks and end-of-generation states carry the drafter window ('dwin'); mid-prompt SSD snapshots don't (§5), and a
 restore without one restarts the drafter's context there (drafts only get worse, output is unchanged).
 
@@ -261,13 +261,14 @@ class DecodeBuf:
     floats (temperature, top_p, min_p), page table [pool pages], logits [W rows, V] the sampler reads. A bucket of B
     requests is the prefix [:B], so every bucket shares the same addresses."""
     W = spec.COPY_K + 1            # verify rows per request: anchor + up to 31 copied drafts (ring margin 64)
+    WIDE = spec.TREE_MAX + 1       # spec r8: a lone request's 63-node tree (the B = 1, 64-row bucket: model.Cuda.wide)
     POS, ROWS, SLOT, STEP, SEED, TOPK, IDS = range(7)
 
     def __init__(self, slots, pages, V, dev, tbl=None, rows=None):
         """tbl: the page tables (CUDA path: int32 rows of model.Cuda's table); rows: logits rows (CUDA path: the
         bucket-padded decode block, >= slots W)."""
         pin = dev.type == 'cuda'
-        self.hi = torch.zeros(slots, self.IDS + self.W, dtype=torch.long, pin_memory=pin)
+        self.hi = torch.zeros(slots, self.IDS + self.WIDE, dtype=torch.long, pin_memory=pin)
         self.hf = torch.zeros(slots, 3, pin_memory=pin)
         self.ni, self.nf = self.hi.numpy(), self.hf.numpy()
         self.di, self.df = torch.zeros_like(self.hi, device=dev), torch.zeros_like(self.hf, device=dev)
@@ -596,7 +597,8 @@ class Engine(ea.Engine):
         chunk = chunk or CHUNK
         self.chunk, self.mix_chunk = chunk, mix_chunk
         W = DecodeBuf.W
-        tmax = max(chunk, mix_chunk) + self.slots * W
+        wide = DecodeBuf.WIDE if self.m.cuda is not None and self.m.cuda.tree and model.wide_on() else 0
+        tmax = max(chunk, mix_chunk) + max(self.slots * W, wide)
         if cuda:
             dev = torch.device('cpu') if self.device == 'emu' else torch.device(self.device)
             c = self.m.cuda
@@ -607,13 +609,15 @@ class Engine(ea.Engine):
                 free = torch.cuda.mem_get_info(dev)[0]
                 ring_b = (self.slots + 1) * R * kvpool.SW * 2 * kvpool.NKV * kvpool.HD * 2
                 bmax = next((b for b in (1, 2, 3, 4, 6, 8) if b >= self.slots), self.slots)
-                wsb = workspace_bytes(self.m.d, max(tmax, bmax * W), bmax * W,
-                                      (min(1 << 20, n or POOL_DEFAULT) + W) // (kref.SPLIT * G_GLOBAL) + 1, W)
+                rows = max(bmax * W, wide)  # (spec r8: >= the 64-row bucket)
+                wsb = workspace_bytes(self.m.d, max(tmax, rows), rows,
+                                      (min(1 << 20, n or POOL_DEFAULT) + W) // (kref.SPLIT * G_GLOBAL) + 1,
+                                      max(W, wide))
                 self.reserve = dict(rings=ring_b, workspace=wsb['rows'] + wsb['part'],
-                                    logits=bmax * W * self.m.d.vocab * 4, graphs=GRAPH_RESERVE)
+                                    logits=rows * self.m.d.vocab * 4, graphs=GRAPH_RESERVE)
                 if self.dr is not None:
                     from model import drafter_bytes
-                    db = drafter_bytes(self.dr, self.slots, max(tmax, bmax * W), bmax)
+                    db = drafter_bytes(self.dr, self.slots, max(tmax, rows), bmax)
                     self.reserve['drafter'] = sum(db.values())
                 n = size_pool(free, sum(self.reserve.values()), n)
             n = n or 65536
@@ -623,7 +627,8 @@ class Engine(ea.Engine):
             rings = torch.zeros(self.slots + 1, R, kvpool.SW, 2, kvpool.NKV, kvpool.HD, dtype=BF, device=dev)
             self.rings = rings[:self.slots]  # (+ the trash ring: padding rows of the decode block)
             bmax = next((b for b in (1, 2, 3, 4, 6, 8) if b >= self.slots), self.slots)
-            self.buf = DecodeBuf(self.slots, self.pool.n, self.m.d.vocab, dev, rows=bmax * W,
+            rows = max(bmax * W, wide)
+            self.buf = DecodeBuf(self.slots, self.pool.n, self.m.d.vocab, dev, rows=rows,
                                  tbl=torch.zeros(1, dtype=torch.int32))
             self.buf.tbl = c.attach(self.pool, rings, self.slots, tmax, self.buf.logits, W, self.max_ctx)
             if self.dr is not None:  # drafter rings: per-slot rows + the trash row of the decode block's padding
@@ -631,7 +636,7 @@ class Engine(ea.Engine):
                 drings = torch.zeros(self.slots + 1, R, dr.L, 2, dr.nkv, dr.hd, dtype=BF, device=dev)
                 self.dr.attach(drings)
                 self.drings = drings[:self.slots]
-            self.samp = DevSampler(self, dev, bmax * W)
+            self.samp = DevSampler(self, dev, rows)
             self.graph_s = c.capture_all()  # (decode buckets <= 256 rows get v1 + OCC2 by T in ops_gemm.cu: prefill perf r3)
             if dev.type == 'cuda':  # (bytes parks may hold: what is free now, less MG_PARK_FREE_GB)
                 torch.cuda.synchronize(dev)
@@ -926,7 +931,8 @@ class Engine(ea.Engine):
                 # spec r7 (MG_SPEC_ADAPT_T=1): sampled requests take the cut too, on uncalibrated values
                 sp.cal = r.sp.temperature <= 0
                 sp.adapt = spec.ADAPT and tok and (sp.cal or spec.ADAPT_T)
-                sp.tree_n = spec.tree_size(len(dec), r._n, self.m.cuda.tree, sp.adapt) if tok else 0
+                sp.tree_n = spec.tree_size(len(dec), r._n, self.m.cuda.tree, sp.adapt, bool(self.m.cuda.wide)) \
+                    if tok else 0  # (spec r8: 63 nodes for a lone adaptive request with the 64-row bucket)
                 # host + tools spec: grammar states of this round's draft rows (tree pruning, forced runs, row masks)
                 sp.gram = grammar.Drafts(r.cons) if hasattr(r.cons, 'fork') else None
                 go, plan = sp.prep(r.pending[0], left)
@@ -1049,7 +1055,8 @@ class Engine(ea.Engine):
         b, out, j = self.buf, [], 0
         for r, d in zip(dec, drafts):
             ids = r.pending + d
-            if r.slot is None or r.slot >= self.slots or len(ids) > b.W:
+            wide = self.m.cuda is not None and self.m.cuda.wide and len(dec) == 1  # (spec r8: (1, 64) bucket)
+            if r.slot is None or r.slot >= self.slots or len(ids) > (b.WIDE if wide else b.W):
                 assert not (d and r._sp is not None and r._sp.tree), 'tree drafts need a decode-buffer slot'
                 g = Rows(r._s, r._n, ids, logits='all' if d else 'last', tap=r._s.dring is not None)
                 g.buffered = False

@@ -127,18 +127,22 @@ MG_HD bool visible(int64_t qpos, int64_t kpos, int window) {
 // itself or one of its ancestors (popc = depth + 1; ancestors precede it, one per depth). Logical key kp at or after
 // the anchor lives at anchor + (index of the (kp - anchor)-th set bit): the key sequence a row reads equals the W = 1
 // decode of its path, so every kernel decision (splits, groups, sub-chunks, masks) and every bit match it.
-MG_HD int64_t tree_key(int64_t kp, int64_t qpos, uint32_t m) {
+MG_HD int64_t tree_key(int64_t kp, int64_t qpos, uint64_t m) {
+  // (spec r8: 64-bit masks for the 64-row bucket; a path is still <= 16 rows, so popc <= 16)
 #ifdef __CUDA_ARCH__  // (the same answer from the bit intrinsics: fewer registers in the coop kernels' load loops)
-  const int64_t anchor = qpos - (__popc(m) - 1);
+  const int64_t anchor = qpos - (__popcll(m) - 1);
   if (m == 0 || kp < anchor || kp > qpos) return kp;
-  return anchor + int64_t(__fns(m, 0u, int(kp - anchor) + 1));
+  const int k = int(kp - anchor);
+  const uint32_t lo = uint32_t(m), hi = uint32_t(m >> 32);
+  const int pl = __popc(lo);
+  return anchor + int64_t(k < pl ? __fns(lo, 0u, k + 1) : 32 + __fns(hi, 0u, k - pl + 1));
 #else
   int n = 0;
-  for (int i = 0; i < 32; ++i) n += (m >> i) & 1;
+  for (int i = 0; i < 64; ++i) n += int((m >> i) & 1);
   const int64_t anchor = qpos - (n - 1);
   if (m == 0 || kp < anchor) return kp;
   int64_t k = kp - anchor;
-  for (int i = 0; i < 32; ++i)
+  for (int i = 0; i < 64; ++i)
     if ((m >> i) & 1) {
       if (k == 0) return anchor + i;
       --k;
@@ -168,6 +172,9 @@ MG_HD int c3_contrib(int u0, int u1, int U, int P) {  // CTAs holding units of [
 MG_HD int gp_lo(int s, int ng, int S) { return int(int64_t(s) * ng / S); }
 // fp32 floats of one warp's group state (16 rows x (128 o + m + l)): a partial slot, as the row_ws state
 constexpr int GP_STATE = 16 * (128 + 2);
+// cold prefill r13 (MG_ATTN_FP8X=18): SM slots of the 3-warpgroup kernel's group states (%smid < this; GB202 has
+// at most 192 SMs), 12 warp states each
+constexpr int TRI_SLOTS = 256;
 // Splits S for a call of C CTAs (ncta x nkv) over NG key groups at `slots` resident CTAs, a piece holding <= gmax
 // groups. The CTAs of a long-context call all take ~the same time (~86 us a group a CTA at fp8x 10: window kvl's
 // 2,040 rows at 128k, 3 waves), so a piece costs ceil(C S / slots) waves of a split's ceil(groups / S) groups; a

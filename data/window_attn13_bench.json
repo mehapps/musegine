@@ -1,0 +1,189 @@
+{
+ "peaks": {
+  "bf16": 256,
+  "e4m3": 511,
+  "nvfp4": 2035,
+  "e4m3_f16acc": 1018,
+  "s8": 1018,
+  "e4m3_1warp_8ch": 505,
+  "e4m3_1warp_4ch": 501,
+  "e4m3_1warp_2ch": 492,
+  "e4m3_1warp_1ch": 453
+ },
+ "rows": [
+  {
+   "name": "cold: fp8 prefill attn global 2040 rows at 0",
+   "fp8_us": 268.7,
+   "fp8_tflops": 127,
+   "x10_us": 175.0,
+   "x10_tflops": 195,
+   "x10_x": 1.536,
+   "x18_us": 234.2,
+   "x18_tflops": 146,
+   "x18_x": 1.148
+  },
+  {
+   "name": "cold: fp8 prefill attn global 2040 rows at 32768",
+   "fp8_us": 3839.8,
+   "fp8_tflops": 294,
+   "x10_us": 2690.4,
+   "x10_tflops": 420,
+   "x10_x": 1.427,
+   "x18_us": 2963.1,
+   "x18_tflops": 381,
+   "x18_x": 1.296
+  },
+  {
+   "name": "cold: fp8 prefill attn global 2040 rows at 131072",
+   "fp8_us": 14661.7,
+   "fp8_tflops": 301,
+   "x10_us": 10579.0,
+   "x10_tflops": 417,
+   "x10_x": 1.386,
+   "x18_us": 11631.8,
+   "x18_tflops": 380,
+   "x18_x": 1.26
+  },
+  {
+   "name": "cold: fp8 prefill attn global 2040 rows at 262144",
+   "fp8_us": 31276.0,
+   "fp8_tflops": 281,
+   "x10_us": 21293.9,
+   "x10_tflops": 413,
+   "x10_x": 1.469,
+   "x18_us": 23190.3,
+   "x18_tflops": 379,
+   "x18_x": 1.349
+  },
+  {
+   "name": "cold: fp8 prefill attn global 2040 rows at 524288",
+   "fp8_us": 63560.5,
+   "fp8_tflops": 276,
+   "x10_us": 42527.7,
+   "x10_tflops": 413,
+   "x10_x": 1.495,
+   "x18_us": 45894.4,
+   "x18_tflops": 383,
+   "x18_x": 1.385
+  }
+ ],
+ "sliding": [
+  {
+   "name": "cold: sliding prefill attn 2040 rows at 0",
+   "plain_us": 433.6,
+   "pf_us": 310.5,
+   "plain_tflops": 79,
+   "pf_tflops": 110,
+   "pf_x": 1.396,
+   "slide8_us": 142.5,
+   "slide8_tflops": 239,
+   "slide8_x": 2.18
+  },
+  {
+   "name": "cold: sliding prefill attn 2040 rows at 32768",
+   "plain_us": 663.5,
+   "pf_us": 455.1,
+   "plain_tflops": 103,
+   "pf_tflops": 150,
+   "pf_x": 1.458,
+   "slide8_us": 203.8,
+   "slide8_tflops": 336,
+   "slide8_x": 2.234
+  },
+  {
+   "name": "cold: sliding prefill attn 2040 rows at 131072",
+   "plain_us": 662.9,
+   "pf_us": 453.5,
+   "plain_tflops": 103,
+   "pf_tflops": 151,
+   "pf_x": 1.462,
+   "slide8_us": 203.4,
+   "slide8_tflops": 337,
+   "slide8_x": 2.23
+  }
+ ],
+ "suggested_fp8x": 0,
+ "suggested_fp8x_prod": 10,
+ "checks": [
+  {
+   "label": "ctx 0: fp8x 10 ~ fp8 (rel rms <= 2^-5, finite)",
+   "ok": true,
+   "detail": "rel rms 5.05e-03"
+  },
+  {
+   "label": "ctx 0: fp8x 18 ~ fp8 (rel rms <= 2^-5, finite)",
+   "ok": true,
+   "detail": "rel rms 5.05e-03"
+  },
+  {
+   "label": "ctx 32768: fp8x 10 ~ fp8 (rel rms <= 2^-5, finite)",
+   "ok": true,
+   "detail": "rel rms 3.71e-03"
+  },
+  {
+   "label": "ctx 32768: fp8x 18 ~ fp8 (rel rms <= 2^-5, finite)",
+   "ok": true,
+   "detail": "rel rms 3.71e-03"
+  },
+  {
+   "label": "ctx 131072: fp8x 10 ~ fp8 (rel rms <= 2^-5, finite)",
+   "ok": true,
+   "detail": "rel rms 4.11e-03"
+  },
+  {
+   "label": "ctx 131072: fp8x 18 ~ fp8 (rel rms <= 2^-5, finite)",
+   "ok": true,
+   "detail": "rel rms 4.11e-03"
+  },
+  {
+   "label": "ctx 262144: fp8x 10 ~ fp8 (rel rms <= 2^-5, finite)",
+   "ok": true,
+   "detail": "rel rms 4.40e-03"
+  },
+  {
+   "label": "ctx 262144: fp8x 18 ~ fp8 (rel rms <= 2^-5, finite)",
+   "ok": true,
+   "detail": "rel rms 4.40e-03"
+  },
+  {
+   "label": "ctx 524288: fp8x 10 ~ fp8 (rel rms <= 2^-5, finite)",
+   "ok": true,
+   "detail": "rel rms 4.69e-03"
+  },
+  {
+   "label": "ctx 524288: fp8x 18 ~ fp8 (rel rms <= 2^-5, finite)",
+   "ok": true,
+   "detail": "rel rms 4.69e-03"
+  },
+  {
+   "label": "sliding ctx 0: ring pf == plain",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "sliding ctx 0: slide8 ~ bf16 (rel rms <= 2^-4, finite)",
+   "ok": true,
+   "detail": "rel rms 3.83e-02"
+  },
+  {
+   "label": "sliding ctx 32768: ring pf == plain",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "sliding ctx 32768: slide8 ~ bf16 (rel rms <= 2^-4, finite)",
+   "ok": true,
+   "detail": "rel rms 4.24e-02"
+  },
+  {
+   "label": "sliding ctx 131072: ring pf == plain",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "sliding ctx 131072: slide8 ~ bf16 (rel rms <= 2^-4, finite)",
+   "ok": true,
+   "detail": "rel rms 4.21e-02"
+  }
+ ]
+}

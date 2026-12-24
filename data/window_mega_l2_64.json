@@ -1,0 +1,268 @@
+{
+ "load": {
+  "ok": true,
+  "seconds": 11.8,
+  "result": {
+   "seconds": 11.8,
+   "failed": {},
+   "graphs": 12
+  }
+ },
+ "mega": {
+  "ok": true,
+  "seconds": 0.1,
+  "result": {
+   "instructions": 526,
+   "ctas": 170,
+   "chunks_min": 17342,
+   "chunks_max": 21151,
+   "mb_per_cta": 97.46,
+   "deps_max": 2,
+   "plan_s": 0.1,
+   "trace": false,
+   "graph": true
+  }
+ },
+ "bench": {
+  "ok": true,
+  "seconds": 36.9,
+  "result": {
+   "ctx 512": {
+    "graph": 10.793,
+    "mega": 25.853,
+    "graph_replay": 10.692,
+    "mega_replay": 25.717,
+    "speedup": 0.417,
+    "prof_us": {
+     "deps": {
+      "median": 13752.7,
+      "max": 14708.0
+     },
+     "gemv": {
+      "median": 10533.1,
+      "max": 11508.9
+     },
+     "ring": {
+      "median": 4527.8,
+      "max": 5410.4
+     },
+     "warps": {
+      "median": 2248.4,
+      "max": 2845.5
+     },
+     "attn": {
+      "median": 20.4,
+      "max": 344.9
+     },
+     "glue": {
+      "median": 0.0,
+      "max": 398.5
+     },
+     "issue": {
+      "median": 10402.6,
+      "max": 12491.8
+     },
+     "total": {
+      "median": 25442.4,
+      "max": 25755.5
+     },
+     "ns": {
+      "median": 25432.5,
+      "max": 25740.4
+     },
+     "chunks": {
+      "median": 6550.0,
+      "max": 8026.0
+     },
+     "lock_ok": {
+      "median": 29342.0,
+      "max": 35075.0
+     },
+     "lock_fail": {
+      "median": 43167.0,
+      "max": 53138.0
+     }
+    },
+    "tok_s_graph": 92.7,
+    "tok_s_mega": 38.7
+   },
+   "ctx 4096": {
+    "graph": 10.854,
+    "mega": 26.242,
+    "graph_replay": 10.756,
+    "mega_replay": 26.102,
+    "speedup": 0.414,
+    "prof_us": {
+     "deps": {
+      "median": 13744.4,
+      "max": 15032.0
+     },
+     "gemv": {
+      "median": 10512.8,
+      "max": 11486.2
+     },
+     "ring": {
+      "median": 4524.3,
+      "max": 5427.9
+     },
+     "warps": {
+      "median": 2221.2,
+      "max": 2861.8
+     },
+     "attn": {
+      "median": 36.8,
+      "max": 572.3
+     },
+     "glue": {
+      "median": 0.0,
+      "max": 400.8
+     },
+     "issue": {
+      "median": 10465.1,
+      "max": 12611.3
+     },
+     "total": {
+      "median": 25693.7,
+      "max": 26076.4
+     },
+     "ns": {
+      "median": 25683.5,
+      "max": 26076.1
+     },
+     "chunks": {
+      "median": 6622.0,
+      "max": 8194.0
+     },
+     "lock_ok": {
+      "median": 29681.0,
+      "max": 35705.0
+     },
+     "lock_fail": {
+      "median": 43835.0,
+      "max": 52979.0
+     }
+    },
+    "tok_s_graph": 92.1,
+    "tok_s_mega": 38.1
+   },
+   "ctx 32768": {
+    "graph": 10.935,
+    "mega": 26.499,
+    "graph_replay": 10.823,
+    "mega_replay": 26.352,
+    "speedup": 0.413,
+    "prof_us": {
+     "deps": {
+      "median": 14025.4,
+      "max": 15287.3
+     },
+     "gemv": {
+      "median": 10523.3,
+      "max": 11497.4
+     },
+     "ring": {
+      "median": 4530.5,
+      "max": 5234.6
+     },
+     "warps": {
+      "median": 2250.3,
+      "max": 2812.9
+     },
+     "attn": {
+      "median": 46.8,
+      "max": 877.2
+     },
+     "glue": {
+      "median": 0.0,
+      "max": 400.1
+     },
+     "issue": {
+      "median": 10408.7,
+      "max": 12629.8
+     },
+     "total": {
+      "median": 25965.3,
+      "max": 26349.7
+     },
+     "ns": {
+      "median": 25954.8,
+      "max": 26349.0
+     },
+     "chunks": {
+      "median": 6544.0,
+      "max": 8002.0
+     },
+     "lock_ok": {
+      "median": 29927.0,
+      "max": 36121.0
+     },
+     "lock_fail": {
+      "median": 44559.0,
+      "max": 52706.0
+     }
+    },
+    "tok_s_graph": 91.4,
+    "tok_s_mega": 37.7
+   },
+   "ctx 131072": {
+    "graph": 11.228,
+    "mega": 27.61,
+    "graph_replay": 11.127,
+    "mega_replay": 27.468,
+    "speedup": 0.407,
+    "prof_us": {
+     "deps": {
+      "median": 15100.3,
+      "max": 16431.4
+     },
+     "gemv": {
+      "median": 10526.0,
+      "max": 11495.4
+     },
+     "ring": {
+      "median": 4540.2,
+      "max": 5210.1
+     },
+     "warps": {
+      "median": 2228.5,
+      "max": 2901.2
+     },
+     "attn": {
+      "median": 57.2,
+      "max": 1920.7
+     },
+     "glue": {
+      "median": 0.0,
+      "max": 401.5
+     },
+     "issue": {
+      "median": 10595.1,
+      "max": 13171.9
+     },
+     "total": {
+      "median": 27084.3,
+      "max": 27484.3
+     },
+     "ns": {
+      "median": 27069.7,
+      "max": 27469.6
+     },
+     "chunks": {
+      "median": 6681.0,
+      "max": 8016.0
+     },
+     "lock_ok": {
+      "median": 30335.0,
+      "max": 38305.0
+     },
+     "lock_fail": {
+      "median": 43859.0,
+      "max": 52954.0
+     }
+    },
+    "tok_s_graph": 89.1,
+    "tok_s_mega": 36.2
+   }
+  }
+ }
+}

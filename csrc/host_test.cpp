@@ -406,6 +406,11 @@ static void test_slots() {
             tree_key(102, 102, 0b1011u) == 103 && tree_key(7, 9, 0u) == 7 && tree_key(5, 7, 0b111u) == 5 &&
             tree_key(7, 7, 0b111u) == 7 && tree_key(1, 1, (1u << 31) | 1u) == 31,
         "tree_key");
+  // spec r8: 64-row trees (bits past 31; a path straddling the two words)
+  CHECK(tree_key(1, 1, (1ull << 63) | 1ull) == 63 && tree_key(10, 12, 1ull | (1ull << 5) | (1ull << 40)) == 10 &&
+            tree_key(11, 12, 1ull | (1ull << 5) | (1ull << 40)) == 15 &&
+            tree_key(12, 12, 1ull | (1ull << 5) | (1ull << 40)) == 50 && tree_key(9, 12, 1ull | (1ull << 40)) == 9,
+        "tree_key 64");
   for (int L = 0; L < 32; ++L) CHECK(sfa_row(L) == (L >> 2) + 8 * (L & 1), "sfa_row");
   // attention warp rows cover each (token, head) of their tokens exactly once: 16 / hpg tokens x hpg heads
   for (int hpg : {16, 4, 1}) {

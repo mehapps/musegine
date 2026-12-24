@@ -141,16 +141,19 @@ class Emu:
                 assert isinstance(v, int) and not isinstance(v, bool), f'{where}: int expected, got {v!r}'
             elif typ == 'float':
                 assert isinstance(v, (int, float)) and not isinstance(v, bool), f'{where}: float expected, got {v!r}'
-            if isinstance(v, torch.Tensor) and name == 'head_norm_rope' and an in ('x', 'out'):
+            if isinstance(v, torch.Tensor) and name in ('head_norm_rope', 'mega_rec_head_norm_rope') and \
+                    an in ('x', 'out'):
                 assert v.dim() == 3 and v.shape[2] == 128 and v.stride(2) == 1 and v.stride(1) == 128, \
                     f'{where}: [T, heads, 128], rows may be strided'
             elif isinstance(v, torch.Tensor) and name != 'drafter_conv':
                 assert v.is_contiguous(), f'{where}: must be contiguous (MG_CHECK_CUDA)'
         a = dict(zip([n for n, *_ in sch], args))
         for k in ('ids', 'pos', 'row_slot', 'row_flags', 'tbl', 'cta', 'row_cta', 'idx', 'top_k', 'ban', 'lp_k',
-                  'token', 'tmask'):
+                  'token'):
             if a.get(k) is not None and not (name in ('topk_rows', 'drafter_walk') and k == 'ids'):  # (int64 ids)
                 assert a[k].dtype == torch.int32, f'{name}({k}): int32 expected, got {a[k].dtype}'
+        if name == 'attention' and a.get('tmask') is not None:  # spec r8: 64-bit ancestor masks
+            assert a['tmask'].dtype == torch.int64, f'attention(tmask): int64 expected, got {a["tmask"].dtype}'
         for k in ('seed', 'step', 'bias', 'counts', 'seen', 'bits') if name == 'sample' else ():
             if a.get(k) is not None:
                 assert a[k].dtype == torch.int64, f'sample({k}): int64 expected'
@@ -398,9 +401,10 @@ class Emu:
         if tmask is not None:
             assert part_o is not None and kind in (0, 1) and len(tmask) == q.shape[0] == cta.shape[0] and \
                 k_scr is None, 'attention: tmask needs decode rows with one CTA each'
-            tm = tmask.long() & 0xFFFFFFFF
+            assert tmask.dtype == torch.int64, 'attention: tmask int64 (spec r8: 64-row trees)'
+            tm = [int(v) & ((1 << 64) - 1) for v in tmask.tolist()]
         for x0, x1, z, w in self._seqs(cta):
-            if tmask is not None and bool((tm[x0:x1] != 0).any()):  # tree rows: one kref call per row
+            if tmask is not None and any(tm[x0:x1]):  # tree rows: one kref call per row
                 for r in range(x0, x1):
                     self._attn_rows(q, gate, out, p, row_slot, r, r + 1, z, window, G, kind, pk, pks, pv, pvs, tbl,
                                     glayer, ring, layer, None, None, part_o, row_ws, scale, int(tm[r]))
@@ -424,7 +428,7 @@ class Emu:
         kpos = torch.arange(first, last + 1)
         spos = kpos.clone()  # storage positions
         if tm:
-            bits = [i for i in range(32) if (tm >> i) & 1]
+            bits = [i for i in range(64) if (tm >> i) & 1]
             anchor = int(p[x0]) - (len(bits) - 1)
             own = kpos >= anchor
             spos[own] = anchor + torch.tensor(bits)[kpos[own] - anchor]
@@ -684,3 +688,9 @@ def _slide8_fits(kvs, T, window, nkv):
 
 def kref_page():
     return 256
+
+
+from tests import kemu_mega  # noqa: E402  (the decode megakernel's ops)
+kemu_mega.install(Emu)
+from tests import kemu_scale4  # noqa: E402  (scale4's ops)
+kemu_scale4.install(Emu)

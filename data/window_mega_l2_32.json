@@ -1,0 +1,68 @@
+{
+ "load": {
+  "ok": true,
+  "seconds": 10.1,
+  "result": {
+   "seconds": 10.1,
+   "failed": {},
+   "graphs": 12
+  }
+ },
+ "mega": {
+  "ok": true,
+  "seconds": 0.1,
+  "result": {
+   "instructions": 526,
+   "ctas": 170,
+   "chunks_min": 17342,
+   "chunks_max": 21151,
+   "mb_per_cta": 97.46,
+   "deps_max": 2,
+   "plan_s": 0.0,
+   "trace": true,
+   "graph": true
+  }
+ },
+ "bench": {
+  "ok": true,
+  "seconds": 36.8,
+  "result": {
+   "ctx 512": {
+    "graph": 10.836,
+    "mega": 25.786,
+    "graph_replay": 10.696,
+    "mega_replay": 25.584,
+    "speedup": 0.42,
+    "tok_s_graph": 92.3,
+    "tok_s_mega": 38.8
+   },
+   "ctx 4096": {
+    "graph": 10.866,
+    "mega": 26.232,
+    "graph_replay": 10.756,
+    "mega_replay": 26.103,
+    "speedup": 0.414,
+    "tok_s_graph": 92.0,
+    "tok_s_mega": 38.1
+   },
+   "ctx 32768": {
+    "graph": 10.921,
+    "mega": 26.575,
+    "graph_replay": 10.821,
+    "mega_replay": 26.446,
+    "speedup": 0.411,
+    "tok_s_graph": 91.6,
+    "tok_s_mega": 37.6
+   },
+   "ctx 131072": {
+    "graph": 11.23,
+    "mega": 27.649,
+    "graph_replay": 11.127,
+    "mega_replay": 27.514,
+    "speedup": 0.406,
+    "tok_s_graph": 89.0,
+    "tok_s_mega": 36.2
+   }
+  }
+ }
+}

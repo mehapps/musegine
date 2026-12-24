@@ -19,6 +19,10 @@
     python spec_eval.py adapt              spec r5: fits spec.CAL_W (calibrated node values), then tokens per round and
                                            B=1 tok/s of tree 15 / 31 / calibrated / per-round 15-31 cut (leave-one-
                                            prompt-out), full-accept rates, skip and copy-vs-tree checks
+    python spec_eval.py live [r8]          spec r7 / r8: live-round replay of the greedy recordings (Spec.prep / take
+                                           round by round, the next anchor at p + 1 + kept: only visited anchors count)
+                                           -> tokens per round and B=1 tok/s per category for tree 15 / 31 / 63 and the
+                                           per-round cut, under data/verify_cost.json and (r8) spec r8's modeled costs
 
 Target is ref.py's layer math with a KV cache (run_layer_cached mirrors ref.run_layer; tests check it equals
 ref.forward), so verify rows and their taps come out of the same fp32 reference. Files go to $MG_SPEC_DIR
@@ -853,6 +857,103 @@ def adapt_cmd():
     print(f"{lo} / {len(greedy)}")
 
 
+# spec r8 [e]: modeled verify cost ratios (W rows / W = 1 step) with the skinny GEMMs (ARCHITECTURE §8 "spec r8": W = 16
+# unchanged, W = 32 -1.1 ms of GEMMs, W = 64 ~13.5 ms; long contexts: the r7 table's attention growth, linear in rows)
+R8_MODEL = {'512:16': 1.059, '512:32': 1.125, '512:64': 1.25, '32768:16': 1.146, '32768:32': 1.423, '32768:64': 1.98,
+            '131072:16': 1.295, '131072:32': 1.729, '131072:64': 2.6, '1048512:16': 2.603, '1048512:32': 4.238,
+            '1048512:64': 7.5}
+
+
+def live_cmd(model_costs=False):
+    """Live-round replay (spec r7's /tmp sim, now here): every greedy recording walked round by round through
+    Spec.prep / take with the lattice's own walk as the drafter, the next anchor at p + 1 + kept. Round ms = 10.5 x
+    spec.round_cost(nodes) (verify table + DRAFT + ROUND_REST + the 32 / 64-row extras), copies 10.5 x verify_cost +
+    0.9, plain 10.9."""
+    import collections
+
+    lat = torch.load(os.path.join(OUT, "lattice.pt"), weights_only=False)
+    jobs = {(j["name"], j["T"]): j for j in torch.load(os.path.join(OUT, "gen.pt"), weights_only=False)}
+    PLAIN = 10.5
+    if model_costs:
+        tab = {}
+        w64 = os.environ.get("MG_R8_W64")  # (sensitivity: the short-context 64-row ratio)
+        for k, v in dict(R8_MODEL, **({"512:64": float(w64)} if w64 else {})).items():
+            c, w = (int(x) for x in k.split(":"))
+            tab.setdefault(w, []).append((c, v))
+        spec.VERIFY = {w: sorted(p) for w, p in tab.items()}
+
+    class Rec:
+        def __init__(self, L):
+            self.at = {p: i for i, p in enumerate(L["anchors"])}
+            self.L = L
+
+        def state(self):
+            return None
+
+        def extend(self, st, taps, c):
+            pass
+
+        def draft(self, p):
+            i = self.at[p]
+            d = dflash2.Drafter.walk(self.L["cand"][i], self.L["S"][i].float())
+            d.z = self.L["S"][i].float()
+            return d
+
+    def sim(key, tree_n, adapt):
+        j, L = jobs[key], lat[key]
+        ids = _turn(j)
+        rec = Rec(L)
+        sp = spec.Spec(rec, ids[:j["P"]])
+        sp.st = object()
+        p, tok, ms, rounds = j["P"], 0, 0.0, 0
+        while p in rec.at:
+            sp.tree_n, sp.adapt = tree_n, adapt
+            go, plan = sp.prep(ids[p], left=len(ids) - p)
+            d = rec.draft(p) if go else None
+            dr, _ = sp.take(d, plan)
+            truth = ids[p + 1:]
+            if sp.tree is not None:
+                par, dep = sp.tree
+                k = len(spec.tree_accept(par, dr, lambda nd: truth[0] if nd < 0 else
+                                         (truth[dep[nd] + 1] if dep[nd] + 1 < len(truth) else -1)))
+            else:
+                k = kept_list(truth, dr)
+            kind = sp.last[0] if sp.last else "plain"
+            if kind == "draft" and sp.last[2] == 0 and not dr:
+                ms += PLAIN * (1 + spec.DRAFT) + 0.6
+            elif kind == "plain":
+                ms += PLAIN + 0.4
+            elif kind == "copy":
+                ms += PLAIN * spec.verify_cost(max(len(dr), 1)) + 0.9
+            else:
+                ms += PLAIN * spec.round_cost(len(dr))
+            out = ids[p + 1:p + k + 2]
+            sp.commit(None, dr, out)
+            tok += len(out)
+            rounds += 1
+            p += len(out)
+        return tok, rounds, ms
+
+    print(f"verify costs: {'spec r8 model' if model_costs else spec.COST_FILE}: "
+          + ", ".join(f"W{w} {spec.verify_cost(w - 1):.3f}" for w in (16, 32, 64)))
+    cut0 = spec.adapt_cut
+    for name, tn, ad, fixed in (("tree 15 raw", 15, False, 0), ("tree 31 raw", 31, False, 0),
+                                ("tree 63 raw", 63, False, 0), ("calibrated 31 + 15/31 cut (r5)", 31, True, 0),
+                                ("calibrated 63, always 63", 63, True, 63), ("calibrated 63 + 15/31/63 cut (r8)", 63, True, 0)):
+        spec.adapt_cut = (lambda v, ctx=0, f=fixed: min(f, len(v))) if fixed else cut0
+        agg = collections.defaultdict(lambda: [0, 0, 0.0])
+        for key in lat:
+            if key[1] != 0.0:
+                continue
+            t, r, m = sim(key, tn, ad)
+            a = agg[jobs[key]["cat"]]
+            a[0] += t
+            a[1] += r
+            a[2] += m
+        print(f"{name:36s} " + "  ".join(f"{c} {a[0] / a[1]:.2f} / {1000 * a[0] / a[2]:4.0f}" for c, a in agg.items()),
+              flush=True)
+
+
 def kept_list(truth, d):
     n = 0
     while n < len(d) and n < len(truth) and d[n] == truth[n]:
@@ -883,3 +984,5 @@ if __name__ == "__main__":
         gtrees_cmd()
     elif cmd == "adapt":
         adapt_cmd()
+    elif cmd == "live":
+        live_cmd(model_costs=sys.argv[2:3] == ["r8"])

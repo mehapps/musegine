@@ -144,11 +144,15 @@ def test_emu_equals_torch_path(ck, fp8):
     assert a.out == b.out and torch.equal(la[0], lb[0])
 
 
-@pytest.mark.parametrize('x', ['13', '16'])
+@pytest.mark.parametrize('x', ['13', '16', '18'])
 def test_emu_equals_torch_path_fp8x(ck, fp8, monkeypatch, x):
-    """MG_ATTN_FP8X 13 (cold prefill r9, kref fast_pv) / 16 (r12, poly + cr): the emulated CUDA path == the torch
+    """MG_ATTN_FP8X 13 (cold prefill r9, kref fast_pv) / 16 (r12, poly + cr) / 18 (r13: the global layers on
+    model.py's 12-row CTA table, G12_MIN lowered so the 900-row prompt uses it): the emulated CUDA path == the torch
     path, as above."""
+    import model
+
     monkeypatch.setenv('MG_ATTN_FP8X', x)
+    monkeypatch.setattr(model, 'G12_MIN', 64)
     eng, cpu = mk(ck, device='emu'), mk(ck)
     p = ids(900, 11)
     a, b = req(eng, p, max_tokens=4), req(cpu, p, max_tokens=4)
@@ -157,16 +161,16 @@ def test_emu_equals_torch_path_fp8x(ck, fp8, monkeypatch, x):
 
 
 def test_fp8x_numerics_follow_the_kernels(ck, fp8, monkeypatch):
-    """The torch path takes each MG_ATTN_FP8X's numerics: 10 / 12 / 14 / 15 (r8 / r10, exact twins of 7) == 7,
+    """The torch path takes each MG_ATTN_FP8X's numerics: 10 / 12 / 14 / 15 / 18 (r8 / r10 / r13, exact twins of 7) == 7,
     9 / 11 == 3, 13 (fast P V) != 7, 7 != 3, 16 / 17 (r12 poly / cr) != 7 and each other (the last-row logits, fresh
     engines)."""
     p, got = ids(700, 12), {}
-    for x in ('3', '7', '9', '10', '11', '12', '13', '14', '15', '16', '17'):
+    for x in ('3', '7', '9', '10', '11', '12', '13', '14', '15', '16', '17', '18'):
         monkeypatch.setenv('MG_ATTN_FP8X', x)
         eng = mk(ck)
         r = req(eng, p, max_tokens=1, temperature=0.0)
         got[x] = run(eng, [r])[r][0]
-    assert all(torch.equal(got[x], got['7']) for x in ('10', '12', '14', '15'))
+    assert all(torch.equal(got[x], got['7']) for x in ('10', '12', '14', '15', '18'))
     assert torch.equal(got['9'], got['3']) and torch.equal(got['11'], got['3'])
     assert not torch.equal(got['7'], got['3']) and not torch.equal(got['13'], got['7'])
     assert not torch.equal(got['16'], got['7']) and not torch.equal(got['17'], got['7'])
@@ -199,12 +203,14 @@ def test_chunked_and_warm_prompt_prefix(ck, fp8, tmp_path):
     assert w.cached == 300 and w.out == c.out and same(lw, lc)
 
 
+@pytest.mark.parametrize('ng', [2, 3])
 @pytest.mark.parametrize('n', [1, 2, 3, 8, 9])
-def test_pingpong_schedule(n):
-    """attn_prefill8pp_kernel's turn schedule (MG_ATTN_FP8X=3) for n sub-chunks, replayed in the order its named
-    barriers force (group 0's turn i, group 1's turn i, ...): barrier arrivals balance syncs (no hang, nothing left
-    pending), every turn reads K i / V i - 1 from stages that hold them and have landed (a copy is in flight from its
-    issue to group 0's next cp.async wait), and a warp's ops come out in v2's order."""
+def test_pingpong_schedule(n, ng):
+    """attn_prefill8pp_kernel's turn schedule (MG_ATTN_FP8X=3; ng 3: the r13 ring of FP8X=18, group g waits on
+    barrier 1 + g, arrives on 2 + g, the last group on 1 for group 0's next turn) for n sub-chunks, replayed in the
+    order its named barriers force (group 0's turn i, group 1's turn i, ...): barrier arrivals balance syncs (no hang,
+    nothing left pending), every turn reads K i / V i - 1 from stages that hold them and have landed (a copy is in
+    flight from its issue to group 0's next cp.async wait), and a warp's ops come out in v2's order."""
     K, V = [None, None], [None, None]
     pend = []
 
@@ -212,13 +218,13 @@ def test_pingpong_schedule(n):
         arr[slot] = 'in flight'
         pend.append((arr, slot, val))
 
-    arrive = {1: 1, 2: 0}  # group 1 pre-arrives on barrier 1
-    syncs = {1: 0, 2: 0}
+    arrive = {b: int(b == 1) for b in range(1, ng + 1)}  # the last group pre-arrives on barrier 1
+    syncs = {b: 0 for b in range(1, ng + 1)}
     issue(K, 0, 0)  # prologue: K 0
-    ops = {0: [], 1: []}
+    ops = {g: [] for g in range(ng)}
     for i in range(n + 1):
-        for g in (0, 1):
-            bar = 1 if g == 0 else 2
+        for g in range(ng):
+            bar = 1 + g
             if g == 0:  # cp.async.wait_group 0, then the barrier
                 for arr, slot, val in pend:
                     arr[slot] = val
@@ -235,29 +241,32 @@ def test_pingpong_schedule(n):
             if i > 0:
                 assert V[(i - 1) & 1] == i - 1, (i, g, V)
                 ops[g].append(('pv', i - 1))
-            if g == 0:
-                arrive[2] += 1
+            if g + 1 < ng:
+                arrive[2 + g] += 1
             elif i < n:
                 arrive[1] += 1
             if i < n:
                 ops[g].append(('softmax', i))
     assert arrive == syncs
     v2 = [o for i in range(n) for o in (('qk', i), ('softmax', i), ('pv', i))]
-    for g in (0, 1):  # QK^T i moves before P V i - 1: it touches no state, so the state ops keep v2's order
+    for g in range(ng):  # QK^T i moves before P V i - 1: it touches no state, so the state ops keep v2's order
         assert [o for o in ops[g] if o[0] != 'qk'] == [o for o in v2 if o[0] != 'qk']
         assert all(ops[g].index(('qk', i)) < ops[g].index(('softmax', i)) for i in range(n))
 
 
+@pytest.mark.parametrize('ng', [2, 3])
 @pytest.mark.parametrize('ns', [(1,), (2, 1), (3, 9, 2), (8,)])
-def test_pingpong_bulk_mbarriers(ns):
+def test_pingpong_bulk_mbarriers(ns, ng):
     """MG_ATTN_FP8X 6 / 7 (cold prefill r7): batch b (the block's prologue K 0, then K i + 1 / V i at group 0's turn
     i) completes on mbar[b & 1]; both groups wait batch nw with parity (nw >> 1) & 1 before turn i. try_wait.parity
     passes once that phase completed, so a wait goes wrong (hangs, or passes on a newer phase) if its barrier was
     armed again before it ran. Replayed with every copy landing the moment it is issued (phases advance as early as
     possible) and group 1 waiting as late as the named barriers allow (group 1 arrives on barrier 1 after its wait,
-    and group 0's next issue follows that barrier), over several token blocks (ns: sub-chunks per block)."""
+    and group 0's next issue follows that barrier), over several token blocks (ns: sub-chunks per block). ng 3 (r13,
+    FP8X=18): groups 1 and 2 both wait as late as the ring allows (each before its own turn i, which precedes group
+    0's turn i + 1 and its issue)."""
     done = [0, 0]  # completed phases per mbarrier
-    cnt = {'b': 0, 0: 0, 1: 0}  # batches issued; batches waited per group
+    cnt = {'b': 0, **{g: 0 for g in range(ng)}}  # batches issued; batches waited per group
 
     def issue():
         b = cnt['b']
@@ -276,12 +285,14 @@ def test_pingpong_bulk_mbarriers(ns):
         for i in range(n + 1):
             wait(0)
             if pending:
-                wait(1)  # group 1's wait of turn i - 1, as late as possible: right before group 0 issues again
+                for g in range(1, ng):  # the later groups' waits of turn i - 1, as late as possible
+                    wait(g)
             if i < n:
                 issue()
             pending = True
-        wait(1)  # (before the next block's prologue issue: the __syncthreads)
-        assert cnt['b'] == cnt[0] == cnt[1]
+        for g in range(1, ng):
+            wait(g)  # (before the next block's prologue issue: the __syncthreads)
+        assert all(cnt[g] == cnt['b'] for g in range(ng))
 
 
 def test_lean_softmax_selects_are_identities():

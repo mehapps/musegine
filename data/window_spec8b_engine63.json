@@ -1,0 +1,109 @@
+{
+ "load": {
+  "ok": true,
+  "seconds": 39.9,
+  "result": {
+   "seconds": 39.9,
+   "weights_s": 32.5,
+   "pool_tokens": 2097152,
+   "graphs": 13,
+   "failed": {},
+   "capture_s": 0.4,
+   "bytes": {
+    "weights": 15675865344,
+    "drafter": 1870902272,
+    "workspace": 669398080,
+    "tables": 375236
+   },
+   "drafter": "CudaDrafter",
+   "drafter_graphs": 4,
+   "extend_graphs": 13,
+   "free_gib": 3.56,
+   "allocated_gib": 26.87,
+   "reserve": {
+    "rings": 421724160,
+    "workspace": 669398080,
+    "logits": 103448576,
+    "graphs": 268435456,
+    "drafter": 414257920
+   }
+  },
+  "free_gib": 3.56,
+  "peak_gib": null
+ },
+ "tokens": {
+  "ok": true,
+  "seconds": 0.2,
+  "result": [
+   {
+    "got": [
+     328,
+     19669,
+     200023,
+     10064,
+     2818,
+     17001,
+     1509,
+     10894
+    ],
+    "want": [
+     328,
+     19669,
+     200023,
+     10064,
+     2818,
+     17001,
+     1509,
+     10894
+    ],
+    "first_diff": null,
+    "gap": null,
+    "ok": true
+   },
+   {
+    "got": [
+     328,
+     19669,
+     200023,
+     3668,
+     373,
+     220,
+     1087,
+     492
+    ],
+    "want": [
+     328,
+     19669,
+     200023,
+     3668,
+     373,
+     220,
+     1087,
+     492
+    ],
+    "first_diff": null,
+    "gap": null,
+    "ok": true
+   }
+  ],
+  "free_gib": 3.55,
+  "peak_gib": 0.0
+ },
+ "batched": {
+  "ok": true,
+  "seconds": 2.2,
+  "result": {
+   "alone_eq_batched": [
+    true,
+    true,
+    true,
+    true
+   ],
+   "spec_eq_plain": true,
+   "replays": 46,
+   "host_sampled": 0
+  },
+  "free_gib": 3.55,
+  "peak_gib": 0.0
+ }
+}

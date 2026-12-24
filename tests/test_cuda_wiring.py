@@ -42,10 +42,13 @@ need_ck = pytest.mark.skipif(not os.path.isdir(tiny.REAL), reason='checkpoint (t
 def test_constants_match_extension():
     import musegine_ext as me
     for n in ('EPI_PLAIN', 'EPI_SWIGLU', 'EPI_SOFTCAP', 'GEMM_AUTO', 'GEMM_DECODE', 'GEMM_CUDA_CORE', 'GEMM_PREFILL',
-              'GEMM_PF_DEEP', 'GEMM_WS', 'GEMM_WS_ON', 'ROWS_PLAIN', 'ROWS_SWIGLU', 'ATTN_GLOBAL', 'ATTN_SLIDING', 'G_GLOBAL', 'G_SLIDING'):
+              'GEMM_PF_DEEP', 'GEMM_WS', 'GEMM_WS_ON', 'GEMM_SKINNY', 'ROWS_PLAIN', 'ROWS_SWIGLU', 'ATTN_GLOBAL', 'ATTN_SLIDING', 'G_GLOBAL', 'G_SLIDING'):
         assert getattr(model, n) == getattr(me, n), n
     assert (model.REPACK_W4A4, model.REPACK_W4A16) == (me.REPACK_W4A4, me.REPACK_W4A16)
-    assert model.R - kvpool.W >= 2 * max(model.BUCKETS_W)  # verify rows never clobber a live ring slot
+    # verify rows never clobber a live ring slot: a step writes storage rows [P, P + W) and its rows read sliding keys
+    # back to P - 2047, so W + 2047 <= R (spec r8: the 64-row bucket fills the 64-row margin exactly; garbage rows of a
+    # rejected round alias positions below every later window)
+    assert model.R - kvpool.W >= max(model.BUCKETS_W)
 
 
 def test_dispatch_table_emulated():
@@ -808,3 +811,40 @@ def test_emu_tree_spec_adapt_equals_plain(dengines, monkeypatch, adapt_t):
         if i == 1:  # (the seeded request cuts only under ADAPT_T)
             assert (len(sizes) > n0) == adapt_t, sizes[n0:]
     assert any(m > 15 for m in sizes) and any(m == 15 for m in sizes), sizes
+
+
+@need_ck
+def test_emu_tree63_wide_bucket_equals_plain(dengines, monkeypatch):
+    """spec r8 (MG_TREE=63): a lone greedy request builds calibrated 63-node trees, cut per round to 63 / 31 / 15 nodes
+    (forced to cycle here), so the B = 1, 64-row bucket (64-bit ancestor masks, the skinny GEMM widths) runs next to the
+    32 / 16-row ones: tokens and logits rows == spec off; then two requests batched (15-node trees, no 64-row bucket)."""
+    specs = [(ids(150, 1), dict(temperature=0.0, max_tokens=48))]
+    ref = _plain(dengines, specs)
+    sizes, calls = [], [0]
+
+    def cut(val, ctx=0):
+        calls[0] += 1
+        m = min((63, 31, 15)[calls[0] % 3], len(val))
+        sizes.append(m)
+        return m
+    monkeypatch.setattr(spec, 'ADAPT', True)
+    monkeypatch.setattr(spec, 'adapt_cut', cut)
+    monkeypatch.setattr(spec.Gate, 'want', lambda self: True)
+    monkeypatch.setattr(spec.Gate, 'pick', lambda self, conf, cap: (setattr(self, 'here', 1e9), min(cap, len(conf)))[1])
+    widths = []
+    e = dengines('emu', tree=63)
+    c = e.m.cuda
+    assert c.wide == 64 and (1, 64) in c.jb and (2, 64) not in c.jb
+    fwd = c.forward
+    monkeypatch.setattr(c, 'forward', lambda groups, taps=False: (fwd(groups, taps), widths.append(c.last[1]))[0])
+    rs = [rq(e, p, **sp) for p, sp in specs]
+    seen, _, _ = drun(e, rs, chunk=96)
+    _same(ref, ([r.out for r in rs], [seen[r] for r in rs]))
+    assert any(m > 31 for m in sizes) and 64 in widths and 32 in widths, (sizes, widths)
+    bat = [(ids(150, 1), dict(temperature=0.0, max_tokens=12)), (ids(90, 2), dict(temperature=0.0, max_tokens=12))]
+    refb = _plain(dengines, bat)
+    widths.clear()
+    rs = [rq(e, p, **sp) for p, sp in bat]
+    seen, _, _ = drun(e, rs, chunk=96)
+    _same(refb, ([r.out for r in rs], [seen[r] for r in rs]))
+    assert 64 not in widths or widths.count(64) <= 2, widths  # (only rounds where one request was left decoding)

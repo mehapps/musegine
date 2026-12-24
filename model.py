@@ -30,6 +30,7 @@ import numpy as np
 import torch
 
 import kvpool
+import mega
 import ref
 import spec
 from tests import kref
@@ -454,15 +455,26 @@ GEMM_AUTO, GEMM_DECODE, GEMM_CUDA_CORE, GEMM_PREFILL = 0, 1, 2, 3
 GEMM_PF_DEEP = 128                         # variant bit: deep L2 prefetch (perf round 2)
 GEMM_WS = 256                              # variant bit: warp-specialized W4A16 decode kernel, T <= 16 (decode r4)
 GEMM_WS_ON = 512                           # variant bit (with GEMM_WS): that kernel whatever MG_GEMM_WS (drafter r2)
+GEMM_SKINNY = 4                            # variant kind: skinny-M decode kernels at any T <= 64 (spec r8)
 REPACK_W4A4, REPACK_W4A16 = 0, 2           # (+ 1: their scales)
 ROWS_PLAIN, ROWS_SWIGLU = 0, 1
 ATTN_GLOBAL, ATTN_SLIDING, ATTN_VIT, ATTN_DRAFTER = 0, 1, 2, 3
 G_GLOBAL, G_SLIDING, G_VIT = 8, 1, 1      # splits per attention group: global 4,096 keys (window A perf: 16,384 left
 #                                           most decode CTAs idle below 1M), = csrc/index.h
+# cold prefill r13 (MG_ATTN_FP8X=18): eager rows a step needs for the 12-row global CTA table (smaller steps keep the
+# 8-row table: csrc runs 10's key-split kernel for the short calls that would split)
+G12_MIN = int(os.environ.get('MG_G12_MIN', 1024))
 VE_F32, VE_RESID, VE_GELU_BF16, VE_F32_DEC = 0, 1, 2, 3  # (DEC: few-row kernel, spec perf)
 VIT_PATCHES = 16384                         # ViT rows per pass (a max image; videos run in chunks of frame pairs, §4)
 BUCKETS_B = (1, 2, 3, 4, 6, 8)              # decode graph buckets (§3.1): requests x verify width
-BUCKETS_W = (1, 16, 32)
+BUCKETS_W = (1, 16, 32, 64)
+# spec r8: the 64-row verify bucket exists for B = 1 only (63-node trees of a lone request; model.Cuda.wide), when
+# MG_TREE >= 63 or MG_WIDE=1 (benches); every other bucket keeps W <= the engine's DecodeBuf.W (32)
+WIDE_W = 64
+
+
+def wide_on():
+    return os.environ.get('MG_WIDE', '1' if spec.TREE >= WIDE_W - 1 else '0') != '0'
 # spec perf: rows per decode-attention CTA in W > 1 (verify) buckets. 1 (default): one CTA per row, i.e. a verify
 # row runs exactly as a W = 1 row (the coop / coop2 kernels, same key range: verify == single by construction), W
 # rows' CTAs run in parallel and share K / V through L2 (consecutive CTAs); 4: attn_kernel, one pass of 4 rows; 0:
@@ -599,7 +611,7 @@ def part_slots(tdec, W, jg):
     return max(tdec * min(jg, J_DENSE), W * jg, tdec * J_SLIDING)
 
 
-def workspace_bytes(d, tmax, tdec, jg, W=max(BUCKETS_W)):
+def workspace_bytes(d, tmax, tdec, jg, W=32):
     """Bytes of Cuda's step workspaces (ARCHITECTURE §4 'prefill workspace' + the decode attention partials): per row
     the fp32 residual / GEMM outputs, bf16 activations, NVFP4 activation codes, the SwiGLU bf16 m; the decode
     attention group partials [nh, hd] fp32 + (m, l) per part_slots slot."""
@@ -646,8 +658,9 @@ class Cuda:
     step with no taps / media replays the bucket's graph; everything it reads comes from the fixed meta buffer, filled
     on the host (pinned) and copied in one H2D before the replay."""
 
-    META = ('ids', 'pos', 'rsr', 'rst', 'flg', 'rcta', 'tmk')  # int32 rows: token, position, ring slot, table row,
-    E = 4                                    # flags, (decode rows) CTA, tree ancestor mask; eager page-table rows
+    META = ('ids', 'pos', 'rsr', 'rst', 'flg', 'rcta', 'tmk', 'tmh')  # int32 rows: token, position, ring slot, table
+    E = 4                    # row, flags, (decode rows) CTA, tree ancestor mask (spec r8: int64 over tmk + tmh); eager
+    #                          page-table rows
 
     def __init__(self, m, dev, ops):
         self.m, self.d, self.dev, self.ops = m, m.d, dev, ops
@@ -665,11 +678,17 @@ class Cuda:
         # perf round 2: eager (direct-mode) attention CTAs of 8 rows on the 8-warp kernel, row states in the dead
         # q|k|v|gate GEMM output; MG_ATTN_PREFILL_V2=0: 4-row CTAs on attn_kernel (round 1)
         self.prow = 8 if os.environ.get('MG_ATTN_PREFILL_V2', '1') != '0' else 4
+        # cold prefill r13 (MG_ATTN_FP8X=18, fp8 mode 1): the global layers' eager attention takes 12-row CTAs (the
+        # 3-warpgroup kernel, one warp a row) when the step has >= G12_MIN eager rows; sliding layers keep prow
+        self.g12 = self.prow == 8 and os.environ.get('MG_ATTN_FP8', '0') == '1' and \
+            os.environ.get('MG_ATTN_FP8X') == '18'
+        self.n12 = 0
         self.graphs, self.failed, self.ws = {}, {}, None
         self.replays = self.eager = 0  # (counters: graph replays / eager steps)
         self.dr = self.dtaps = None    # (the DFlash-2 drafter, when attached: load_drafter / attach_drafter)
         self.dgraphs, self.egraphs = {}, {}
         self.dreplays = self.deager = self.ereplays = 0
+        self.mega, self.mreplays = None, 0  # decode megakernel (mega.py, MG_MEGA=1): bucket (1, 1) below MG_MEGA_CTX
         self.prof = None  # spec perf: [(tag, CUDA event | perf_counter)] of a step (engine MG_SPEC_STATS), else None
         self.attached = False
         t0 = time.time()
@@ -702,11 +721,48 @@ class Cuda:
         mp, half = (ROWS_SWIGLU, w.shape[0] // 2) if swiglu else (ROWS_PLAIN, 0)
         self.ops.repack(wd, pw, kind, K, mp, half)
         self.ops.repack(sd, ps, kind + 1, K, mp, half)
+        if src is None and os.environ.get('MG_SCALE4', '0') != '0':
+            self._scale4(names, pw, ps, a4, K)
         return pw, ps, float(ws2)
+
+    def _scale4(self, names, pw, ps, a4, K):
+        """scale4 (MG_SCALE4=1, ARCHITECTURE §7 "scale4"): link this decode matrix's compact scales from the sidecar
+        (scale4.py) once the device has checked every record against the repacked scales ps; a missing, stale or
+        foreign sidecar links nothing (the full scales stay in use). The decode GEMMs then read 36 B per tile step
+        instead of 64, same bits; ps stays for prefill and the overflow records."""
+        import scale4
+        if not hasattr(self, 's4'):
+            path = scale4.default_path(os.path.dirname(next(iter(self.m.w.loc.values()))[0]))
+            self.s4, self.s4_keep, self.s4_bad = (scale4.Sidecar(path) if os.path.exists(path) else None), [], []
+            if self.s4 is None:
+                import warnings
+                warnings.warn(f'MG_SCALE4=1 but no scale4 sidecar at {path} (scale4.py): full scales', stacklevel=2)
+        got = self.s4.get('+'.join(names)) if self.s4 is not None else None
+        if got is None:
+            return
+        rec, base = (self._put(torch.from_numpy(x)) for x in got)
+        if rec.numel() != ps.numel() // 64 * 36 or base.numel() * K // 16 != ps.numel():
+            self.s4_bad.append('+'.join(names))
+            return
+        bad = torch.zeros(1, dtype=torch.int32, device=self.dev)
+        if self.gpu:
+            torch.cuda.synchronize(self.dev)  # (the repack of ps finished: the check reads it)
+        self.ops.scale4_check(rec, base, ps, int(a4), K, bad)
+        if int(bad.item()) != 0:
+            import warnings
+            warnings.warn(f'scale4: sidecar records of {names[0]} do not match the checkpoint: not linked', stacklevel=2)
+            self.s4_bad.append('+'.join(names))
+            return
+        self.ops.scale4_link(pw, ps, rec, base, int(a4), K)
+        self.s4_keep.append((rec, base))  # (the extension keeps raw pointers)
 
     def _load(self):
         m, d = self.m, self.d
         self.L = []
+        try:
+            self.ops.scale4_clear()  # (scale4: a previous model's links in this process point at freed weights)
+        except (AttributeError, RuntimeError):  # (an extension built before scale4)
+            pass
         for i in range(d.layers):
             p = f'{LM}layers.{i}.'
             self.L.append(dict(
@@ -757,13 +813,14 @@ class Cuda:
         self.trash = slots
         self.bmax = next((b for b in BUCKETS_B if b >= slots), slots)
         self.buckets = [b for b in BUCKETS_B if b < self.bmax] + [self.bmax]
-        self.tdec = self.bmax * W
+        self.wide = WIDE_W if wide_on() and self.tree and W < WIDE_W else 0  # spec r8: (1, 64) bucket
+        self.tdec = max(self.bmax * W, self.wide)
         self.tmax = max(tmax, self.tdec)
         self.jg = (max_ctx + W) // (kref.SPLIT * G_GLOBAL) + 1
         # decode partials: J key groups per row for bucket (B, W) (graphs capture it); a row needing more attends
         # alone (_fill / _run), so a step never writes past the slots
-        self.pcap = part_slots(self.tdec, W, self.jg)
-        self.jb = {(b, w): min(self.jg, self.pcap // (b * w)) for b in self.buckets for w in BUCKETS_W if w <= W}
+        self.pcap = part_slots(self.tdec, max(W, self.wide), self.jg)
+        self.jb = {(b, w): min(self.jg, self.pcap // (b * w)) for b, w in self.bucket_list()}
         assert rings.shape[0] == slots + 1 and logits.shape[0] >= self.tdec
         self.logits_buf = logits
         T, H, F, nq = self.tmax, d.H, d.ffn, d.nh * d.hd
@@ -776,7 +833,7 @@ class Cuda:
                        po=z(self.pcap * d.nh * d.hd), pm=z(self.pcap * d.nh * 2))
         self.cta1 = {w: torch.tensor([[r, r + verify_rows(w), 0, w] for r in range(0, w, verify_rows(w))],
                                      dtype=torch.int32, device=dev)
-                     for w in BUCKETS_W if w <= W}  # one request's decode CTAs (the per-request path)
+                     for w in BUCKETS_W if w <= W or w == self.wide}  # one request's decode CTAs (the per-request path)
         self.rc0 = {w: torch.arange(w, dtype=torch.int32, device=dev) // verify_rows(w) for w in self.cta1}
         # page tables: [0, slots) decode buffer rows, slots = trash (zeros: page 0), then E eager rows
         self.tbl32 = z(slots + 1 + self.E, pool.n, dt=torch.int32)
@@ -785,7 +842,9 @@ class Cuda:
                            kvpool._u8(pool.t[n]).view(-1, kvpool.G, kvpool.NKV, pool.t[n].shape[-1])
                            for n in ('k', 'ks', 'v', 'vs'))
         self.ncp = T // 4 + 8 + self.E                     # eager CTAs (4 or 8 rows each: self.prow)
-        self.ndec = self.bmax * max(w for w in BUCKETS_W if w <= W)  # decode CTAs (<= one per row)
+        if self.g12:
+            self.ncp += T // 12 + 1 + self.E               # (+ the 12-row global table behind them, r13)
+        self.ndec = max(self.bmax * max(w for w in BUCKETS_W if w <= W), self.wide)  # decode CTAs (<= one per row)
         n = len(self.META) * T + 4 * (self.ncp + self.ndec)
         self.h_meta = torch.zeros(n, dtype=torch.int32, pin_memory=self.gpu)
         self.d_meta = torch.zeros(n, dtype=torch.int32, device=dev)
@@ -797,6 +856,11 @@ class Cuda:
     def _views(self, a):
         T, k = self.tmax, len(self.META)
         v = {n: a[i * T:(i + 1) * T] for i, n in enumerate(self.META)}
+        i = self.META.index('tmk')  # spec r8: 64-bit ancestor masks (64-row trees) over the tmk + tmh rows
+        assert self.META[i + 1] == 'tmh' and (i * T) % 2 == 0
+        tm = a[i * T:(i + 2) * T]
+        v['tmk'] = tm.view(np.int64) if isinstance(tm, np.ndarray) else tm.view(torch.int64)
+        del v['tmh']
         o = k * T
         v['cta_pre'] = a[o:o + 4 * self.ncp].reshape(self.ncp, 4)
         v['cta_dec'] = a[o + 4 * self.ncp:o + 4 * (self.ncp + self.ndec)].reshape(self.ndec, 4)
@@ -825,10 +889,17 @@ class Cuda:
         if not dg:
             return 0, 0
         n = max(len(g.hids) for g in dg)
-        W = next((w for w in BUCKETS_W if w >= n), None)
-        if W is None or W > self.W or len(dg) > self.bmax:
-            raise RuntimeError(f'decode block: {len(dg)} requests x {n} rows exceeds {self.bmax} x {self.W}')
-        return next(b for b in self.buckets if b >= len(dg)), W
+        B = next((b for b in self.buckets if b >= len(dg)), None)
+        W = next((w for w in BUCKETS_W if w >= n and (B, w) in self.jb), None)
+        if W is None or B is None:
+            raise RuntimeError(f'decode block: {len(dg)} requests x {n} rows exceeds {self.bmax} x {self.W}'
+                               f'{" (64 rows: one request)" if self.wide else ""}')
+        return B, W
+
+    def bucket_list(self):
+        """Every decode bucket (B, W): W <= self.W for each B, plus (1, 64) when the wide bucket is on (spec r8)."""
+        out = [(b, w) for w in BUCKETS_W if w <= self.W for b in self.buckets]
+        return out + ([(1, self.wide)] if self.wide else [])
 
     def _fill(self, eg, dg, B, W):
         """Host meta of the step (numpy views of the pinned staging): eager rows, then the decode block. -> (off,
@@ -853,10 +924,15 @@ class Cuda:
             ctas += [(t, min(t + self.prow, o + n), o, o + n) for t in range(o, o + n, self.prow)]
             spans.append((o, n))
             o += n
-        if len(ctas) > self.ncp:
+        c12 = [(t, min(t + 12, a + n), a, a + n) for a, n in spans for t in range(a, a + n, 12)] \
+            if self.g12 and o >= G12_MIN else []
+        self.n12 = len(c12)
+        if len(ctas) + len(c12) > self.ncp:
             raise RuntimeError('CUDA path: eager CTA table full')
         if ctas:
             hm['cta_pre'][:len(ctas)] = ctas
+        if c12:
+            hm['cta_pre'][len(ctas):len(ctas) + len(c12)] = c12
         # cold prefill: (first row, keys) of every eager group, the fp8 v2 kernel's K / V scratch table (host side)
         self.kvs = torch.tensor([(o_, g.pos0 + n_) for g, (o_, n_) in zip(eg, spans)], dtype=torch.int32) \
             if eg else None
@@ -886,7 +962,7 @@ class Cuda:
                     r = np.arange(n)
                     hm['pos'][off + j * W:off + j * W + n] = p0 + np.asarray(dep)
                     hm['flg'][off + j * W:off + j * W + n] = 1 | ((r - np.asarray(dep)) << 8)
-                    hm['tmk'][off + j * W:off + j * W + n] = np.asarray(msk, dtype=np.uint32).view(np.int32)
+                    hm['tmk'][off + j * W:off + j * W + n] = np.asarray(msk, dtype=np.uint64).view(np.int64)
             else:
                 hm['ids'][s], hm['pos'][s], hm['rsr'][s], hm['rst'][s], hm['flg'][s] = 0, 0, self.trash, self.trash, 0
                 hm['tmk'][s] = 0
@@ -946,8 +1022,12 @@ class Cuda:
                        media=[(rows[id(g)][0], g.media) for g in eg if g.media is not None])
         self.last, self.last_T = (B, W, off), T
         g_ = self.graphs.get((B, W)) if not eg and ext is None and not split else None
+        mg = self.mega if g_ is not None and (B, W) == (1, 1) and mega.fits(dg) else None
         self.mark('v0')
-        if g_ is not None:
+        if mg is not None:  # (the megakernel step: the same ops, bit for bit, as one persistent kernel)
+            mg.graph.replay() if mg.graph is not None else mg.step()
+            self.mreplays += 1
+        elif g_ is not None:
             g_.replay()
             self.replays += 1
         else:
@@ -994,6 +1074,7 @@ class Cuda:
         s = slice(off, T)
         cta_p, cta_d, rc = self.dm['cta_pre'][:nctap], self.dm['cta_dec'][:B * (W // verify_rows(W))], \
             self.dm['rcta'][off:T]
+        cta_g = self.dm['cta_pre'][nctap:nctap + self.n12] if self.n12 else cta_p  # (r13: 12-row global CTAs)
         J = self.jg if split else self.jb.get((B, W), self.jg)
         R_ = W if split else BW  # rows per global decode attention call
         po_g = ws['po'][:R_ * d.nh * J * d.hd].view(R_, d.nh, J, d.hd)
@@ -1027,7 +1108,7 @@ class Cuda:
                 qpost(acc, d.nh, d.nkv, d.qk_scale, d.eps, None, pos, rst, flg, q, gate, None, 0, pk, pks, pv,
                       pvs, tbl, gi, None, None, None, None, None, None, None, None)
                 if off:
-                    o.attention(q[:off], gate[:off], att[:off], pos[:off], rst[:off], cta_p, d.nkv, self.scale, 0,
+                    o.attention(q[:off], gate[:off], att[:off], pos[:off], rst[:off], cta_g, d.nkv, self.scale, 0,
                                 G_GLOBAL, ATTN_GLOBAL, pk, pks, pv, pvs, tbl, gi, None, 0, None, None, None, None,
                                 None, None, None, None, rws, 0, None, self.kvs if rws is not None else None)
                 if B and not split:
@@ -1117,23 +1198,34 @@ class Cuda:
         out = {}
         if not self.use_graphs:
             return out
-        for W in BUCKETS_W:
-            if W > self.W:
-                continue
-            for B in self.buckets:
-                t0 = time.time()
-                self.pad_meta(B, W)
-                fn = lambda B=B, W=W: self._run(B * W, 0, B, W, 0, None)  # noqa: E731
-                try:
-                    fn()  # warm (eager): first-use attributes (smem opt-in) are set outside the capture
-                    self.graphs[B, W] = self._capture(fn)
-                    out[B, W] = time.time() - t0
-                except Exception as e:  # (stream capture invalidated, OOM, ...): this bucket runs eager
-                    self.graphs.pop((B, W), None)
-                    self.failed[B, W] = f'{type(e).__name__}: {e}'
-                    log(f'graph capture failed for bucket B={B} W={W}, running it eager: {e}'[:300])
-                    if self.gpu:
-                        torch.cuda.synchronize(self.dev)
+        for B, W in self.bucket_list():
+            t0 = time.time()
+            self.pad_meta(B, W)
+            fn = lambda B=B, W=W: self._run(B * W, 0, B, W, 0, None)  # noqa: E731
+            try:
+                fn()  # warm (eager): first-use attributes (smem opt-in) are set outside the capture
+                self.graphs[B, W] = self._capture(fn)
+                out[B, W] = time.time() - t0
+            except Exception as e:  # (stream capture invalidated, OOM, ...): this bucket runs eager
+                self.graphs.pop((B, W), None)
+                self.failed[B, W] = f'{type(e).__name__}: {e}'
+                log(f'graph capture failed for bucket B={B} W={W}, running it eager: {e}'[:300])
+                if self.gpu:
+                    torch.cuda.synchronize(self.dev)
+        if mega.on() and (1, 1) in self.graphs:  # decode megakernel (MG_MEGA=1): bucket (1, 1), its own graph
+            t0 = time.time()
+            try:
+                self.mega = mega.Mega(self)
+                self.pad_meta(1, 1)
+                self.mega.step()  # (warm: first-use attributes outside the capture)
+                self.mega.graph = self._capture(self.mega.step)
+                out['mega'] = time.time() - t0
+            except (mega.Unsupported, RuntimeError) as e:  # (the graph path keeps the bucket)
+                self.mega = None
+                self.failed['mega'] = f'{type(e).__name__}: {e}'
+                log(f'megakernel unavailable, bucket (1, 1) stays on its graph: {e}'[:300])
+                if self.gpu:
+                    torch.cuda.synchronize(self.dev)
         if self.dr is not None:  # cuda drafter: one graph per drafter-round bucket A, one extend graph per (B, W)
             jobs = [(('draft', A), self.dgraphs, A, lambda A=A: self._dfill([], A),
                      lambda A=A: (self._draft_run(A), self.gpu and self._walk_run(A))) for A in self.buckets]

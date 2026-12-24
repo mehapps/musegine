@@ -1,0 +1,44 @@
+{
+ "check": {
+  "ok": true,
+  "matrices": 209,
+  "bad": [],
+  "seconds": 7.7
+ },
+ "matrix": {
+  "ok": true,
+  "cases": 2812,
+  "fails": [],
+  "overflow": {
+   "guage_model.layers.0.self_attn.gate_proj": 0.0044,
+   "language_model.layers.0.self_attn.o_proj": 0.0163,
+   "odel.language_model.layers.0.mlp.up_proj": 0.0015,
+   "el.language_model.layers.0.mlp.down_proj": 0.0014,
+   "uage_model.layers.25.self_attn.gate_proj": 0.0151,
+   "anguage_model.layers.25.self_attn.o_proj": 0.0635,
+   "del.language_model.layers.25.mlp.up_proj": 0.0021,
+   "l.language_model.layers.25.mlp.down_proj": 0.0059,
+   "uage_model.layers.51.self_attn.gate_proj": 0.156,
+   "anguage_model.layers.51.self_attn.o_proj": 0.0282,
+   "del.language_model.layers.51.mlp.up_proj": 0.0008,
+   "l.language_model.layers.51.mlp.down_proj": 0.0089,
+   "lm_head": 0.0063,
+   "synth.mlp.gate_proj+up wide": 1.0,
+   "synth.mlp.down_proj wide": 1.0,
+   "synth.self_attn.o_proj wide": 1.0,
+   "synth.mlp.gate_proj+up edge": 1.0,
+   "synth.mlp.down_proj edge": 1.0,
+   "synth.self_attn.o_proj edge": 1.0
+  },
+  "seconds": 4.0
+ },
+ "bench": {
+  "ok": true,
+  "rows": 25,
+  "projected_ms": {
+   "1": -4.05,
+   "16": -6.815
+  },
+  "seconds": 1.7
+ }
+}

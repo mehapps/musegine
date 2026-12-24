@@ -2,6 +2,8 @@
 // the epilogue (never on T beyond the n-tile count), so every row's arithmetic is the same at any batch size; the
 // one T-dependent pick (w4a4_pre: v1 vs the v2 forms) is between kernels with equal bits.
 #include "gemm.cuh"
+#include "skinny.cuh"
+#include "scale4_ops.cuh"  // scale4 (MG_SCALE4): compact-scale decode kernels, same bits
 #include "qkvg.cuh"
 #include "ops.h"
 #include "smem.h"
@@ -308,6 +310,90 @@ void xpf_apply(GemmArgs& p, int pf) {
     p.pre = std::min(KS - pf, p.pre + in->second.n);  // (the first steps are L2 hits by then)
 }
 
+// ---------------------------------------------------------------- spec r8: skinny-M decode GEMMs (skinny.cuh)
+// MG_SKINNY (default 1): decode-kind launches of MG_SKINNY_FROM (17) .. 64 rows run w4a4_skinny / w4a16_skinny, same
+// bits as w4a4_decode / w4a16_decode / prefill; variant kind GEMM_SKINNY (4) forces them (benches), MG_SKINNY=0 the
+// old kernels. Read at every launch (graphs keep what they captured).
+constexpr int GEMM_SKINNY = 4;
+bool sk_on(int T, int kind) {
+  return T <= 64 && (kind == GEMM_SKINNY || (kind == 1 && env_int("MG_SKINNY", 1) && T >= env_int("MG_SKINNY_FROM", 17)));
+}
+int sk_sms() {
+  static const int n = [] {
+    int d = 0, v = 0;
+    if (cudaGetDevice(&d) != cudaSuccess || cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, d) != cudaSuccess)
+      v = 0;
+    return v > 0 ? v : 170;
+  }();
+  return n;
+}
+// W4A16 token groups G (nt / G n-tiles each) for a weight of `tiles` 16-row tiles: the fewest k-step cycles on the
+// busiest sub-partition: u = its warps; u >= 2 overlap one warp's dequant (~200 issue slots) with the others' bf16 HMMAs
+// (~26 cycles each, 4 per n-tile); a lone warp runs both in series (~344 + 104 per n-tile). MG_SKINNY_G overrides.
+int sk_groups(int tiles, int nt) {
+  if (const int e = env_int("MG_SKINNY_G", 0); e > 0) {
+    int G = 1;
+    while (G * 2 <= std::min(e, nt)) G *= 2;
+    return G;
+  }
+  const double sp = 4.0 * sk_sms();
+  int best = 1;
+  double bc = 1e30;
+  for (int G = 1; G <= nt; G *= 2) {
+    const int ng = nt / G, u = int(std::ceil(double(tiles) * G / sp));
+    const double c = u >= 2 ? u * std::max(104.0 * ng, 200.0 + 6.0 * ng) : 344.0 + 104.0 * ng;
+    if (c < bc - 1e-9) bc = c, best = G;
+  }
+  return best;
+}
+template <int NT, int W, int EPI, int PF>
+void sk16_run(const GemmArgs& p, int G) {
+  launch(w4a16_skinny<NT, W, EPI, PF>, dim3(unsigned(p.N / (16 * W) * G)), dim3(W * 32), 0, p, G);
+}
+template <int W, int EPI, int PF>
+void sk16_nt(const GemmArgs& p, int ng, int G) {
+  switch (ng) {
+    case 1: sk16_run<1, W, EPI, PF>(p, G); break;
+    case 2: sk16_run<2, W, EPI, PF>(p, G); break;
+    case 4: sk16_run<4, W, EPI, PF>(p, G); break;
+    default: sk16_run<8, W, EPI, PF>(p, G); break;
+  }
+}
+template <int EPI>
+void w4a16_skinny_run(const GemmArgs& p, int warps, int pf) {
+  const int nt = nt_of(p.T), ng = nt / sk_groups(p.N / 16, nt), G = (p.T + 8 * ng - 1) / (8 * ng);  // (no empty group)
+  if (warps == 2 && pf == 8) sk16_nt<2, EPI, 8>(p, ng, G);
+  else if (warps == 2) sk16_nt<2, EPI, 4>(p, ng, G);
+  else if (pf == 8) sk16_nt<4, EPI, 8>(p, ng, G);
+  else sk16_nt<4, EPI, 4>(p, ng, G);
+}
+template <int NT, int W, int EPI, int PF>
+void sk4_run(const GemmArgs& p) {
+  constexpr int SM = w4a4_skinny_smem(NT);
+  static_assert(SM <= SMEM_LIMIT && SM <= 48 * 1024, "skinny smem (no opt-in)");
+  MG_PREFER_SMEM((w4a4_skinny<1, NT, W, EPI, PF>));  // (several CTAs per SM for the 2 / 4-warp configs)
+  launch(w4a4_skinny<1, NT, W, EPI, PF>, dim3(unsigned(p.N / (16 * W))), dim3(W * 32), SM, p);
+}
+// gate|up (SWIGLU): 16 warps = 256 rows a CTA (one amax partial); down (PLAIN): the decode config's 2 / 4 warps
+template <int EPI>
+void w4a4_skinny_run(const GemmArgs& p, int warps, int pf) {
+  const bool n8 = nt_of(p.T) > 4;  // (T <= 32: 4 n-tiles)
+  if constexpr (EPI == EPI_SWIGLU) {
+    (void)warps;
+    if (n8) sk4_run<8, 16, EPI, 4>(p);  // (the launcher passes pf 4 here)
+    else if (pf == 8) sk4_run<4, 16, EPI, 8>(p);
+    else sk4_run<4, 16, EPI, 4>(p);
+  } else {
+    if (warps == 2 && pf == 8) n8 ? sk4_run<8, 2, EPI, 8>(p) : sk4_run<4, 2, EPI, 8>(p);
+    else if (warps == 2) n8 ? sk4_run<8, 2, EPI, 4>(p) : sk4_run<4, 2, EPI, 4>(p);
+    else if (pf == 8) n8 ? sk4_run<8, 4, EPI, 8>(p) : sk4_run<4, 4, EPI, 8>(p);
+    else n8 ? sk4_run<8, 4, EPI, 4>(p) : sk4_run<4, 4, EPI, 4>(p);
+  }
+}
+bool sk4_ok(const GemmArgs& p, int warps, int pf) {
+  return p.K % 256 == 0 && (p.K / 64) % SK_KC == 0 && SK_KC % pf == 0 && p.N % (16 * warps) == 0;
+}
+
 }  // namespace
 
 // decode r6: w's decode GEMM prefetches k-steps [0, n) of every row tile of nw / nws (K = the next GEMM's K, a4 its
@@ -405,10 +491,22 @@ void gemm_w4a4(const Tensor& w, const Tensor& ws, const Tensor& a, const Tensor&
   if (cfg) warps = cfg == 1 ? 2 : 4;
   if (variant & 64) pf = 4;
   TORCH_CHECK((K / 64) % pf == 0, "gemm_w4a4: prefetch must divide K / 64");
+  // (gate|up at 8 n-tiles: 16 warps x 128 registers spill with an 8-deep register prefetch, so 4)
+  const int spf = epi == EPI_SWIGLU && nt_of(T) > 4 ? 4 : pf;
+  if (sk_on(T, kind) && sk4_ok(p, epi == EPI_SWIGLU ? 16 : warps, spf)) {  // spec r8 (skinny.cuh): decode's bits
+    p.pre = l2_pre(N, K / 64, spf, variant & 128);
+    xpf_apply(p, spf);
+    if (scale4_w4a4(p, int(epi), warps, spf, true)) return;
+    if (epi == EPI_SWIGLU) w4a4_skinny_run<EPI_SWIGLU>(p, warps, spf);
+    else w4a4_skinny_run<EPI_PLAIN>(p, warps, spf);
+    return;
+  }
+  if (kind == GEMM_SKINNY) kind = T <= 64 ? 1 : 3;
   if (kind == 1 && (epi != EPI_SWIGLU || nt_of(T) <= 4)) p.pre = l2_pre(N, K / 64, pf, variant & 128);
   if (kind == 1 && (epi != EPI_SWIGLU || nt_of(T) <= 4)) xpf_apply(p, pf);
   if (kind == 1) {
     TORCH_CHECK(T <= 64, "gemm_w4a4 decode: T <= 64");
+    if (scale4_w4a4(p, int(epi), warps, pf, false)) return;
     if (epi == EPI_SWIGLU) w4a4_dec_cfg<EPI_SWIGLU>(p, 16, pf);
     else w4a4_dec_cfg<EPI_PLAIN>(p, warps, pf);
   } else if (kind == 2) {
@@ -497,11 +595,23 @@ void gemm_w4a16(const Tensor& w, const Tensor& ws, const Tensor& x, double ws2, 
   // drafter matrix by measurement; same bits either way)
   const bool wsk = kind == 1 && (variant & 256) && nt_of(T) <= 2 && (K / 64) % WS_P == 0 &&
                    (env_int("MG_GEMM_WS", 0) || (variant & 512));
+  if (!wsk && epi != EPI_BIAS && sk_on(T, kind)) {  // spec r8 (skinny.cuh): decode's bits, tokens split over CTAs
+    p.pre = l2_pre(N, K / 64, pf, variant & 128);
+    xpf_apply(p, pf);
+    if (const int nt = nt_of(T), ng = nt / sk_groups(N / 16, nt);
+        scale4_w4a16(p, int(epi), warps, pf, ng, (T + 8 * ng - 1) / (8 * ng)))
+      return;
+    if (epi == EPI_SOFTCAP) w4a16_skinny_run<EPI_SOFTCAP>(p, warps, pf);
+    else w4a16_skinny_run<EPI_PLAIN>(p, warps, pf);
+    return;
+  }
+  if (kind == GEMM_SKINNY) kind = T <= 64 ? 1 : 3;
   if (kind == 1) p.pre = l2_pre(N, K / 64, wsk ? WS_PP * WS_P : pf, variant & 128);
   if (kind == 1) xpf_apply(p, wsk ? WS_PP * WS_P : pf);
   if (kind == 1) {
     TORCH_CHECK(T <= 64, "gemm_w4a16 decode: T <= 64");
     TORCH_CHECK(epi != EPI_BIAS, "gemm_w4a16 decode: no BIAS variant (ViT runs prefill)");
+    if (!wsk && scale4_w4a16(p, int(epi), warps, pf, nt_of(T), 1)) return;
     if (wsk && epi == EPI_SOFTCAP) w4a16_ws<EPI_SOFTCAP>(p);
     else if (wsk) w4a16_ws<EPI_PLAIN>(p);
     else if (epi == EPI_SOFTCAP) w4a16_dec_cfg<EPI_SOFTCAP>(p, warps, pf);

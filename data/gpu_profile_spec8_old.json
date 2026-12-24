@@ -1,0 +1,12 @@
+{
+ "load": {
+  "ok": false,
+  "seconds": 27.2,
+  "result": {
+   "seconds": 27.2,
+   "pool_tokens": 2097152,
+   "graphs": 13,
+   "free_gib": 3.56
+  }
+ }
+}

@@ -95,6 +95,10 @@ void repack(const Tensor& src, const Tensor& dst, int64_t kind, int64_t K, int64
 void xpf_link(const Tensor& w, const OptT& nw, const OptT& nws, int64_t K, int64_t a4, int64_t mb, int64_t tail,
               int64_t own_mb);  // decode r6 (MG_XPF)
 void xpf_clear();
+// scale4 (ops_gemm.cu via scale4_ops.cuh): compact block scales for the decode GEMMs (MG_SCALE4)
+void scale4_link(const Tensor& w, const Tensor& ws, const OptT& rec, const OptT& base, int64_t a4, int64_t K);
+void scale4_clear();
+void scale4_check(const Tensor& rec, const Tensor& base, const Tensor& ws, int64_t a4, int64_t K, const Tensor& bad);
 void gemm_w4a4(const Tensor& w, const Tensor& ws, const Tensor& a, const Tensor& as, const Tensor& gs, double ws2,
                int64_t epi, const Tensor& out, const OptT& amax, int64_t variant);
 void gemm_w4a16(const Tensor& w, const Tensor& ws, const Tensor& x, double ws2, double softcap, int64_t epi,
@@ -171,5 +175,36 @@ void drafter_resnorm(const Tensor& x, const Tensor& res, const Tensor& gain, dou
                      const OptT& hf);
 void drafter_qkv_post(const Tensor& qkv, const Tensor& qn, const Tensor& kn, double eps, const Tensor& inv,
                       const Tensor& pos, int64_t nq, int64_t nkv, const Tensor& qa, const Tensor& ka, const Tensor& va);
+
+// decode megakernel (ops_mega.cu, MG_MEGA): per-instruction records with each op's own arguments, then the step
+void mega_rec_gemm_w4a16(const Tensor& rec, int64_t idx, const Tensor& w, const Tensor& ws, const Tensor& x, double ws2,
+                         double softcap, int64_t epi, const OptT& bias, const Tensor& out, int64_t variant);
+void mega_rec_gemm_w4a4(const Tensor& rec, int64_t idx, const Tensor& w, const Tensor& ws, const Tensor& a,
+                        const Tensor& as, const Tensor& gs, double ws2, int64_t epi, const Tensor& out,
+                        const OptT& amax, int64_t variant);
+void mega_rec_qkvg_post(const Tensor& rec, int64_t idx, const Tensor& acc, int64_t nh, int64_t nkv, double qk_scale,
+                        double eps, const OptT& inv, const Tensor& pos, const OptT& row_slot, const OptT& row_flags,
+                        const Tensor& q, const Tensor& gate, const OptT& ring, int64_t layer, const OptT& pk,
+                        const OptT& pks, const OptT& pv, const OptT& pvs, const OptT& tbl, int64_t glayer,
+                        const OptT& k_out, const OptT& v_out, const OptT& k_scr, const OptT& v_scr, const OptT& kq,
+                        const OptT& kqs, const OptT& vq, const OptT& vqs);
+void mega_rec_attention(const Tensor& rec, int64_t idx, int64_t part, const Tensor& q, const OptT& gate,
+                        const Tensor& out, const OptT& pos, const OptT& row_slot, const Tensor& cta, int64_t nkv,
+                        double scale, int64_t window, int64_t G, int64_t kind, const OptT& pk, const OptT& pks,
+                        const OptT& pv, const OptT& pvs, const OptT& tbl, int64_t glayer, const OptT& ring,
+                        int64_t layer, const OptT& k_scr, const OptT& v_scr, const OptT& kg, const OptT& vg,
+                        const OptT& idx_, const OptT& part_o, const OptT& part_ml, const OptT& row_cta,
+                        const OptT& row_ws, int64_t coop2_from, const OptT& tmask, const OptT& kvs);
+void mega_rec_post_edit_residual(const Tensor& rec, int64_t idx, const Tensor& x, const Tensor& y, const OptT& v,
+                                 const OptT& cparts, double s, const Tensor& gain, double eps, const OptT& z,
+                                 int64_t next, const OptT& gain2, double eps2, const OptT& h, const OptT& codes,
+                                 const OptT& scales, const OptT& gs);
+void mega_rec_down_act_quant(const Tensor& rec, int64_t idx, const Tensor& m, const Tensor& amax, const Tensor& codes,
+                             const Tensor& scales, const Tensor& gs);
+void mega_rec_head_norm_rope(const Tensor& rec, int64_t idx, const Tensor& x, const OptT& w, double eps, const OptT& inv,
+                             const Tensor& pos, const OptT& out, const OptT& out_f, const OptT& ring, int64_t layer,
+                             int64_t kv, const OptT& row_slot);
+void mega_step(const Tensor& tab, const Tensor& rec, const Tensor& rec_host, const Tensor& ws, int64_t n, int64_t nctas,
+               int64_t zero_bytes, int64_t l2ahead, const OptT& trace, const OptT& prof, const OptT& tasks);
 
 }  // namespace mg

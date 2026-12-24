@@ -1,0 +1,34 @@
+{
+ "load": {
+  "ok": false,
+  "seconds": 26.4,
+  "result": {
+   "seconds": 26.4,
+   "weights_s": 22.0,
+   "pool_tokens": 2097152,
+   "graphs": 13,
+   "failed": {},
+   "capture_s": 0.4,
+   "bytes": {
+    "weights": 15675865344,
+    "drafter": 1870902272,
+    "workspace": 669398080,
+    "tables": 375236
+   },
+   "drafter": "CudaDrafter",
+   "drafter_graphs": 4,
+   "extend_graphs": 13,
+   "free_gib": 3.56,
+   "allocated_gib": 26.87,
+   "reserve": {
+    "rings": 421724160,
+    "workspace": 669398080,
+    "logits": 103448576,
+    "graphs": 268435456,
+    "drafter": 414257920
+   }
+  },
+  "free_gib": 3.56,
+  "peak_gib": null
+ }
+}

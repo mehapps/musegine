@@ -191,7 +191,8 @@ class NoGraph:
 def step_load(c):
     ok, r = wa.step_load(c)
     wa._synthetic(c, 1, 64)  # (fills the pool with random bytes once; drops the tree and parks)
-    return ok, dict(seconds=r['seconds'], pool_tokens=r['pool_tokens'], graphs=r['graphs'], free_gib=r.get('free_gib'))
+    return ok, dict(seconds=r['seconds'], pool_tokens=r['pool_tokens'], graphs=r['graphs'], free_gib=r.get('free_gib'),
+                    **({'why': r['why']} if 'why' in r else {}))
 
 
 def _decode_case(c, gs, label, reps):
@@ -271,7 +272,7 @@ def step_verify(c):
         if ctx >= e.max_ctx:
             continue
         for W in model.BUCKETS_W:
-            if W > cu.W:
+            if W > cu.W and W != cu.wide:  # (spec r8: the B = 1, 64-row bucket when MG_WIDE / MG_TREE=63 built it)
                 continue
             gs = wa._synthetic(c, 1, ctx)
             g = gs[0]
@@ -281,20 +282,30 @@ def step_verify(c):
             if W == 1:
                 eag[ctx, 1] = eager(gs)[0]
                 continue
-            for lab, kw in (('old (one CTA of W rows)', dict(VERIFY_CTA=0)), ('4-row CTAs', dict(VERIFY_CTA=4)),
-                            ('per-row, coop', dict(VERIFY_CTA=1, vmma=model.COOP2_NEVER)),
-                            ('per-row, verify kernel', dict(VERIFY_CTA=1, vmma=1))):
+            labs = (('old (one CTA of W rows)', dict(VERIFY_CTA=0)), ('4-row CTAs', dict(VERIFY_CTA=4)),
+                    ('per-row, coop', dict(VERIFY_CTA=1, vmma=model.COOP2_NEVER)),
+                    ('per-row, verify kernel', dict(VERIFY_CTA=1, vmma=1)))
+            for lab, kw in labs if W <= 32 else labs[2:3]:
                 t, att = eager(gs, **kw)
                 eag[ctx, W, lab] = t
                 out[f'{name} W={W} {lab}'] = dict(eager_ms=round(t, 3), attention_ms=round(att, 3))
                 print(f'  verify {name} W={W} {lab}: eager {t:.3f} ms, attention {att:.3f} ms', flush=True)
+            if W >= 16 and ctx <= 32768:  # spec r8: the skinny GEMMs vs the old decode kernels (same bits)
+                os.environ['MG_SKINNY'] = '0'
+                try:
+                    t, att = eager(gs, VERIFY_CTA=1, vmma=model.COOP2_NEVER)
+                finally:
+                    os.environ.pop('MG_SKINNY')
+                eag[ctx, W, 'old gemms'] = t
+                out[f'{name} W={W} per-row, coop, old GEMMs (MG_SKINNY=0)'] = dict(eager_ms=round(t, 3))
+                print(f'  verify {name} W={W} per-row coop, old GEMMs: eager {t:.3f} ms', flush=True)
     ms = sorted(ctx for ctx, *r in eag if r == [1])
     mma_from = next((ctx for ctx in ms if (ctx, 16, 'per-row, verify kernel') in eag and
                      eag[ctx, 16, 'per-row, verify kernel'] < eag[ctx, 16, 'per-row, coop']), None)
     ratio = {}
     for ctx in ms:
-        for W in (16, 32):
-            lab = 'per-row, verify kernel' if mma_from is not None and ctx >= mma_from else 'per-row, coop'
+        for W in (16, 32, 64):
+            lab = 'per-row, verify kernel' if mma_from is not None and ctx >= mma_from and W <= 32 else 'per-row, coop'
             if (ctx, W, lab) in eag:
                 ratio[f'{ctx}:{W}'] = round(eag[ctx, W, lab] / eag[ctx, 1], 3)
     print(f'  verify: 8-warp kernel from {mma_from} keys; step W / W=1 = {ratio}', flush=True)
@@ -533,7 +544,8 @@ def main():
                 import traceback
                 ok, r = False, dict(exception=f'{type(e).__name__}: {e}', trace=traceback.format_exc()[-2000:])
             res[n] = dict(ok=ok, seconds=round(time.time() - t0, 1), result=r)
-            print(f'[{"PASS" if ok else "FAIL"}] {n} ({time.time() - t0:.1f} s)', flush=True)
+            print(f'[{"PASS" if ok else "FAIL"}] {n} ({time.time() - t0:.1f} s)'
+                  + ('' if ok else f': {json.dumps(r, default=str)[:1500]}'), flush=True)
             bad += not ok
             if not ok and n == 'load':
                 break

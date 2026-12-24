@@ -140,17 +140,31 @@ def step_load(c):
     cu = e.m.cuda
     r = dict(seconds=round(time.time() - t0, 1), weights_s=round(cu.load_s, 1), pool_tokens=e.pool.n * 256 - 256,
              graphs=len(cu.graphs), failed=cu.failed, capture_s=round(sum(e.graph_s.values()), 1), bytes=cu.bytes())
-    want = len([w for w in (1, 16, 32) if w <= cu.W]) * len(cu.buckets)
+    want = len(cu.bucket_list())  # (spec r8: + the B = 1, 64-row bucket under MG_TREE=63 / MG_WIDE=1)
     r.update(drafter=type(e.dr).__name__, drafter_graphs=len(cu.dgraphs), extend_graphs=len(cu.egraphs))
-    ok = not cu.failed and len(cu.graphs) == want and r['drafter'] == 'CudaDrafter' and \
-        len(cu.dgraphs) == len(cu.buckets) and len(cu.egraphs) == want
+    why = []  # (every failed condition, printed with the step)
+    if cu.failed:
+        why.append(f'graph captures failed: {cu.failed}')
+    if len(cu.graphs) != want:
+        why.append(f'{len(cu.graphs)} decode graphs, want {want} ({cu.bucket_list()})')
+    if r['drafter'] != 'CudaDrafter':
+        why.append(f'drafter {r["drafter"]}')
+    if len(cu.dgraphs) != len(cu.buckets):
+        why.append(f'{len(cu.dgraphs)} drafter graphs, want {len(cu.buckets)}')
+    if len(cu.egraphs) != want:
+        why.append(f'{len(cu.egraphs)} extend graphs, want {want}')
     e.spec = False  # (the other steps decode plain, as before the drafter; step_drafter turns it on)
     if c.gpu:
         f = c.free()
         r.update(free_gib=round(f / 2 ** 30, 2), allocated_gib=round(torch.cuda.memory_allocated() / 2 ** 30, 2),
                  reserve=getattr(e, 'reserve', None))
-        ok &= f >= FREE_MIN and r['pool_tokens'] >= (1 << 21) - 256
-    return ok, r
+        if f < FREE_MIN:
+            why.append(f'free {f / 2 ** 30:.2f} GiB < {FREE_MIN / 2 ** 30:.2f}')
+        if r['pool_tokens'] < (1 << 21) - 256:
+            why.append(f'pool {r["pool_tokens"]} tokens < 2M')
+    if why:
+        r['why'] = why
+    return not why, r
 
 
 def _bench(c, fn, reps):

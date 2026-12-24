@@ -77,6 +77,10 @@ def dynamic_smem(name):
         m = re.search(kname + r'<([^>]*)>', name)
         return [int(re.sub(r'[^0-9-]', '', a) or 0) for a in m.group(1).split(',')] if m else None
 
+    if a := args('w4a4_skinny_s4'):  # scale4 (w4a4_skinny's stages; a[0] = NT)
+        return 2 * 8 * a[0] * (32 * 8 + 16 + 4 * (8 + 4))
+    if a := args('w4a4_skinny'):  # spec r8 (skinny.cuh w4a4_skinny_smem: 2 stages x 8 NT rows x (272 + 48) B)
+        return 2 * 8 * a[1] * (32 * 8 + 16 + 4 * (8 + 4))
     if a := args('w4a16_decode_ws'):  # decode r4 (smem.h w4a16_ws_smem)
         return 2 * 4 * (2048 + 1024 * a[0])
     if a := args('w4a4_prefill2'):  # prefill perf r2 / r3 (smem.h w4a4_prefill2_smem; a[5] = KSUB)
@@ -109,6 +113,8 @@ def dynamic_smem(name):
         return 3 * (2 * 64 * 64 + 2 * 64 * 8) + 64 * 256 + 16 * 72 * 4 + 4 * 16 * 4 + 64 * 4
     if 'attn_coop3_kernel' in name:  # decode attn r6 (smem.h attn_coop3_smem)
         return 3 * (2 * 64 * 64 + 2 * 64 * 8) + 64 * 256 + 4 * 16 * 4 + (256 + 2) * 4 + 16 * 64 * 4  # (r13: + SC)
+    if 'mega_kernel' in name:  # decode megakernel (mega.cuh MEGA_DYN: ring / attention smem + glue region)
+        return 3 * 2 * 64 * 256 + 4 * 16 * 4  # (= attn_coop_smem(false) > 15 chunks + glue)
     if 'vit_gemm_kernel' in name:
         return 3 * 128 * 80 * 2
     return 0

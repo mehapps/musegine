@@ -1,0 +1,19 @@
+{
+ "ratio": {
+  "512:16": 1.094,
+  "512:32": 1.289,
+  "512:64": 1.51,
+  "32768:16": 1.222,
+  "32768:32": 1.644,
+  "32768:64": 2.285,
+  "131072:16": 1.346,
+  "131072:32": 1.941,
+  "131072:64": 3.793,
+  "1048512:16": 2.539,
+  "1048512:32": 4.212,
+  "1048512:64": 15.577
+ },
+ "draft": 0.225,
+ "mma_from": 131072,
+ "note": "spec.py: verify step ms (W rows, B = 1) / W = 1 step ms per context; drafter round (A = 1) / plain step; mma_from: context from which verify groups use the 8-warp global attention kernel; tests/gpu_profile.py -k verify drafter"
+}
