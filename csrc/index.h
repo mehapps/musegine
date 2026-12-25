@@ -252,6 +252,12 @@ MG_HD void e2m1x8_to_bf16x8(uint32_t w, uint32_t out[4]) {
   out[3] = byte_perm(l1, h1, 0x7362) | ((sg >> 12) & 0x8000u) | (sg & 0x80000000u);
 }
 
+// decode attn r14 (attn.cuh attn_coop3_kernel R14): raw K 16 B chunk ch of key `key` sits at chunk position
+// c3k_chunk(key, ch) of its 64 B row (the 8 keys of one LDS.128 land on 8 bank groups); lane (g, t)'s mma B register r
+// of k-step kk for key `key` is the e2m1 pair byte_perm(word 2 kk, word 2 kk + 1, c3k_sel(t)) byte r (byte t of each)
+MG_HD int c3k_chunk(int key, int ch) { return ch ^ ((key >> 1) & 3); }
+MG_HD uint32_t c3k_sel(int t) { return uint32_t(t) | (uint32_t(t + 4) << 4); }
+
 // ------------------------------------------------------------------- fp8 prefill attention (#8, MG_ATTN_FP8)
 // mma.m16n8k32 e4m3 fragments (A: lane (g, t) reg r byte j = row g + 8 (r & 1), k 4t + j + 16 (r >> 1); B: reg r byte
 // j = k 4t + j + 16 r, column g; C as m16n8k16). K / V sub-chunks sit in smem as e4m3 [64 keys][128 B], 16-byte

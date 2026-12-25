@@ -5,165 +5,165 @@
    "B": 1,
    "ctx": 131072,
    "gl": 1,
-   "old_us": 97.54,
-   "r6_us": 45.74,
-   "new_us": 50.33,
-   "old_tbs": 0.387,
-   "new_tbs": 0.75
+   "old_us": 97.97,
+   "r6_us": 45.89,
+   "new_us": 44.93,
+   "old_tbs": 0.385,
+   "new_tbs": 0.84
   },
   {
    "name": "global decode attn ctx 131072 B=2",
    "B": 2,
    "ctx": 131072,
    "gl": 1,
-   "old_us": 93.23,
-   "r6_us": 87.04,
-   "new_us": 94.04,
-   "old_tbs": 0.81,
-   "new_tbs": 0.803
+   "old_us": 92.58,
+   "r6_us": 86.6,
+   "new_us": 82.66,
+   "old_tbs": 0.815,
+   "new_tbs": 0.913
   },
   {
    "name": "global decode attn ctx 131072 B=4",
    "B": 4,
    "ctx": 131072,
    "gl": 1,
-   "old_us": 162.44,
-   "r6_us": 143.29,
-   "new_us": 158.95,
-   "old_tbs": 0.93,
-   "new_tbs": 0.95
+   "old_us": 161.29,
+   "r6_us": 144.2,
+   "new_us": 141.38,
+   "old_tbs": 0.936,
+   "new_tbs": 1.068
   },
   {
    "name": "global decode attn ctx 524288 B=1",
    "B": 1,
    "ctx": 524288,
    "gl": 1,
-   "old_us": 169.52,
-   "r6_us": 144.88,
-   "new_us": 163.55,
+   "old_us": 169.47,
+   "r6_us": 141.95,
+   "new_us": 141.78,
    "old_tbs": 0.891,
-   "new_tbs": 0.923
+   "new_tbs": 1.065
   },
   {
    "name": "global decode attn ctx 524288 B=2",
    "B": 2,
    "ctx": 524288,
    "gl": 1,
-   "old_us": 318.43,
-   "r6_us": 256.98,
-   "new_us": 308.01,
-   "old_tbs": 0.948,
-   "new_tbs": 0.98
+   "old_us": 317.6,
+   "r6_us": 258.08,
+   "new_us": 257.51,
+   "old_tbs": 0.951,
+   "new_tbs": 1.173
   },
   {
    "name": "global decode attn ctx 524288 B=4",
    "B": 4,
    "ctx": 524288,
    "gl": 1,
-   "old_us": 568.76,
-   "r6_us": 499.63,
-   "new_us": 584.39,
-   "old_tbs": 1.062,
-   "new_tbs": 1.034
+   "old_us": 575.79,
+   "r6_us": 500.29,
+   "new_us": 498.82,
+   "old_tbs": 1.049,
+   "new_tbs": 1.211
   },
   {
    "name": "global decode attn ctx 1048512 B=1",
    "B": 1,
    "ctx": 1048512,
    "gl": 1,
-   "old_us": 331.93,
-   "r6_us": 267.16,
-   "new_us": 314.3,
-   "old_tbs": 0.91,
-   "new_tbs": 0.961
+   "old_us": 331.19,
+   "r6_us": 267.89,
+   "new_us": 269.39,
+   "old_tbs": 0.912,
+   "new_tbs": 1.121
   },
   {
    "name": "global decode attn ctx 1048512 B=2",
    "B": 2,
    "ctx": 1048512,
    "gl": 1,
-   "old_us": 588.92,
-   "r6_us": 495.88,
-   "new_us": 591.9,
-   "old_tbs": 1.026,
-   "new_tbs": 1.02
+   "old_us": 597.69,
+   "r6_us": 494.94,
+   "new_us": 476.15,
+   "old_tbs": 1.01,
+   "new_tbs": 1.268
   },
   {
    "name": "global decode attn ctx 1048512 B=4",
    "B": 4,
    "ctx": 1048512,
    "gl": 1,
-   "old_us": 1022.35,
-   "r6_us": 953.55,
-   "new_us": 1156.25,
-   "old_tbs": 1.181,
-   "new_tbs": 1.045
+   "old_us": 1034.45,
+   "r6_us": 954.33,
+   "new_us": 936.01,
+   "old_tbs": 1.168,
+   "new_tbs": 1.29
   },
   {
    "name": "global decode attn ctx 8192 B=1",
    "B": 1,
    "ctx": 8192,
    "gl": 1,
-   "old_us": 102.72,
-   "r6_us": 25.79,
-   "new_us": 30.5,
+   "old_us": 104.06,
+   "r6_us": 25.74,
+   "new_us": 19.88,
    "old_tbs": 0.023,
-   "new_tbs": 0.077
+   "new_tbs": 0.119
   },
   {
    "name": "global decode attn ctx 32768 B=1",
    "B": 1,
    "ctx": 32768,
    "gl": 1,
-   "old_us": 97.57,
-   "r6_us": 20.76,
-   "new_us": 24.96,
-   "old_tbs": 0.097,
-   "new_tbs": 0.378
+   "old_us": 96.24,
+   "r6_us": 20.55,
+   "new_us": 15.09,
+   "old_tbs": 0.098,
+   "new_tbs": 0.625
   },
   {
    "name": "global decode attn ctx 131072 B=1 (Gl 13)",
    "B": 1,
    "ctx": 131072,
    "gl": 13,
-   "old_us": 93.7,
-   "r6_us": 59.79,
-   "new_us": 63.26,
-   "old_tbs": 0.403,
-   "new_tbs": 0.597
+   "old_us": 93.42,
+   "r6_us": 59.67,
+   "new_us": 56.7,
+   "old_tbs": 0.404,
+   "new_tbs": 0.666
   },
   {
    "name": "global decode attn ctx 1048512 B=1 (Gl 13)",
    "B": 1,
    "ctx": 1048512,
    "gl": 13,
-   "old_us": 400.1,
-   "r6_us": 389.6,
-   "new_us": 386.02,
-   "old_tbs": 0.755,
-   "new_tbs": 0.782
+   "old_us": 396.86,
+   "r6_us": 389.13,
+   "new_us": 388.51,
+   "old_tbs": 0.761,
+   "new_tbs": 0.777
   },
   {
    "name": "global decode attn ctx 131072 B=1 (Gl 13 layer-major)",
    "B": 1,
    "ctx": 131072,
    "gl": -13,
-   "old_us": 100.29,
-   "r6_us": 45.55,
-   "new_us": 50.09,
-   "old_tbs": 0.376,
-   "new_tbs": 0.754
+   "old_us": 100.07,
+   "r6_us": 44.7,
+   "new_us": 45.14,
+   "old_tbs": 0.377,
+   "new_tbs": 0.836
   },
   {
    "name": "global decode attn ctx 1048512 B=1 (Gl 13 layer-major)",
    "B": 1,
    "ctx": 1048512,
    "gl": -13,
-   "old_us": 339.03,
-   "r6_us": 268.88,
-   "new_us": 315.48,
-   "old_tbs": 0.891,
-   "new_tbs": 0.957
+   "old_us": 342.09,
+   "r6_us": 269.24,
+   "new_us": 274.19,
+   "old_tbs": 0.883,
+   "new_tbs": 1.101
   }
  ],
  "checks": [

@@ -1108,6 +1108,14 @@ def _attn_global_case(name, seqs, seed, small=False):
                 res.append(exact(f'r6: coop3 (P {ncp or "auto"}) == coop', run(ones, True), coop1))
             with env(MG_ATTN_COOP=4, MG_ATTN_COOP3_P=ncp, MG_ATTN_COOP3_B2=0):  # r13: the r6 body (B2 is the default)
                 res.append(exact(f'r13: coop3 r6 body (P {ncp or "auto"}) == coop', run(ones, True), coop1))
+            with env(MG_ATTN_COOP=4, MG_ATTN_COOP3_P=ncp, MG_ATTN_COOP3_R14=1):  # decode attn r14 body
+                res.append(exact(f'r14: coop3 r14 body (P {ncp or "auto"}) == coop', run(ones, True), coop1))
+        with env(MG_ATTN_COOP=4, MG_ATTN_COOP3_R14=1):
+            res.append(exact('r14: coop3 r14 body, second call == coop', run(ones, True), coop1))
+        with env(MG_ATTN_COOP=4, MG_ATTN_COOP3_FROM=c2, MG_ATTN_COOP3_R14=1):
+            res.append(exact(f'r14: coop/coop3 r14 split at {c2} == coop', run(ones, True), coop1))
+        with env(MG_ATTN_COOP=4, MG_ATTN_COOP3_P=3, MG_ATTN_COOP3_R14=1):
+            res.append(exact('r14: coop3 r14 (P 3) + attn_verify (per-row table) == verify rows', run(ones, True, c2=1 << 32), dec))
         with env(MG_ATTN_COOP=4):
             res.append(exact('r6: coop3, second call == coop', run(ones, True), coop1))
         with env(MG_ATTN_COOP=4, MG_ATTN_COOP3_FROM=c2):
@@ -1122,6 +1130,8 @@ def _attn_global_case(name, seqs, seed, small=False):
         for cv in (1, 2, 4):
             with env(MG_ATTN_COOP=cv, MG_ATTN_COOP3_P=3 if cv == 4 else 0):
                 res.append(exact(f'r7: layer-major pool: coop mode {cv} == coop (token-major)', run(ones, True, pg=PL), coop1))
+        with env(MG_ATTN_COOP=4, MG_ATTN_COOP3_P=3, MG_ATTN_COOP3_R14=1):
+            res.append(exact('r14: layer-major pool: coop3 r14 == coop (token-major)', run(ones, True, pg=PL), coop1))
         # spec perf: verify CTAs of 4 rows (MG_VERIFY_CTA=4) == one CTA per sequence (1-row CTAs: the checks above)
         res.append(exact('4-row verify CTAs == verify rows', run(_rows_ctas(starts, 4), True), dec))
         # spec perf: the 8-warp verify kernel (coop2_from bits 32+ = context from which it takes 8-row groups of one
@@ -1225,10 +1235,10 @@ def _c17l():
             with env(MG_ATTN_COOP=3):
                 res.append(exact(f'{nm}: coop/coop2 split at 512k == coop', run(rows), want))
             for ncp in (0, 5):
-                for b2 in (1, 0):  # r13: the 2-barrier body (default) and the r6 one
-                    with env(MG_ATTN_COOP=4, MG_ATTN_COOP3_P=ncp, MG_ATTN_COOP3_B2=b2):
-                        res.append(exact(f'{nm}: coop3{"" if b2 else " r6 body"} (P {ncp or "auto"}) == coop',
-                                         run(rows), want))
+                for b2, nb in ((1, ' r13 body'), (0, ' r6 body'), (2, ' r14 body')):  # (2: decode attn r14)
+                    with env(MG_ATTN_COOP=4, MG_ATTN_COOP3_P=ncp, MG_ATTN_COOP3_B2=int(b2 == 1),
+                             MG_ATTN_COOP3_R14=int(b2 == 2)):
+                        res.append(exact(f'{nm}: coop3{nb} (P {ncp or "auto"}) == coop', run(rows), want))
         with env(MG_ATTN_COOP=1):
             want = run([0, 1, 2, 3])
         with env(MG_ATTN_COOP=4):
@@ -1247,6 +1257,22 @@ def _c17l():
                 gr.replay()
             torch.cuda.synchronize()
             res.append(exact('ragged B=4: coop3 graph replay x3 == coop', got, want))
+        with env(MG_ATTN_COOP=4, MG_ATTN_COOP3_R14=1):  # decode attn r14: the r14 body captured in a graph
+            a = args([0, 1, 2, 3])
+            got = a[2]
+            st = torch.cuda.Stream()
+            st.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(st):
+                call(a)
+            torch.cuda.current_stream().wait_stream(st)
+            gr = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(gr, capture_error_mode='thread_local'):
+                call(a)
+            for _ in range(3):
+                got.zero_()
+                gr.replay()
+            torch.cuda.synchronize()
+            res.append(exact('ragged B=4: coop3 r14 graph replay x3 == coop', got, want))
         del pages, gr
         torch.cuda.empty_cache()
         return res
@@ -1563,6 +1589,9 @@ def _attn_tree_case(glob, ctx, seed, tpar=None):
             with env(MG_ATTN_COOP=4, MG_ATTN_COOP3_P=ncp, MG_ATTN_COOP3_B2=0):
                 tr = run(tree_st, rows, pos, msk)
             res.append(exact(f'r13: tree rows, coop3 r6 body (P {ncp or "auto"}) == path decode', tr, paths))
+            with env(MG_ATTN_COOP=4, MG_ATTN_COOP3_P=ncp, MG_ATTN_COOP3_R14=1):
+                tr = run(tree_st, rows, pos, msk)
+            res.append(exact(f'r14: tree rows, coop3 r14 body (P {ncp or "auto"}) == path decode', tr, paths))
         # a linear request through tmask (masks 1, 11, 111, ...) == no tmask
         lin = [(1 << (r + 1)) - 1 for r in range(n)]
         lin = [m - (1 << 64) if m >= 1 << 63 else m for m in lin]
@@ -4266,7 +4295,8 @@ BENCH_DATTN_OUT = os.path.join(ROOT, 'data', 'gpu_bench_dattn.json')
 
 def bench_dattn(dev, out_path=BENCH_DATTN_OUT):
     """--bench-dattn (decode attn r6): global decode attention (+ combine) per layer, old (MG_ATTN_COOP=3: coop /
-    coop2 by data/attn_variants.json) vs new (4: the persistent split-unit kernel), L2 cold, at 128k / 512k / 1M x
+    coop2 by data/attn_variants.json), r6 (4: the persistent split-unit kernel, default body) and new (its decode attn
+    r14 body, MG_ATTN_COOP3_R14=1), L2 cold, at 128k / 512k / 1M x
     B = 1 / 2 / 4 (+ short B = 1 points and the engine's 13-layer page layout at 128k / 1M B = 1), each with new ==
     old (and == coop) bit for bit. -> data/gpu_bench_dattn.json"""
     import json
@@ -4274,7 +4304,7 @@ def bench_dattn(dev, out_path=BENCH_DATTN_OUT):
     import musegine_ext as me
 
     ops, bn, rows, checks = me.ops, Bench(dev), [], []
-    old, new = dict(R3), dict(R3, MG_ATTN_COOP=4)
+    old, new = dict(R3), dict(R3, MG_ATTN_COOP=4, MG_ATTN_COOP3_R14=1)
     pts = [(B, c, 1) for c in (131072, 524288, (1 << 20) - 64) for B in (1, 2, 4)]
     pts += [(1, 8192, 1), (1, 32768, 1), (1, 131072, 13), (1, (1 << 20) - 64, 13)]
     pts += [(1, 131072, -13), (1, (1 << 20) - 64, -13)]  # (-13: the same pool layer-major, decode attn r7)
@@ -4284,7 +4314,7 @@ def bench_dattn(dev, out_path=BENCH_DATTN_OUT):
             L = Layer(dev, ops, B, True, ctx, gl=abs(gl), lm=gl < 0)
             L.b['q'].copy_((torch.randn_like(L.b['q'], dtype=torch.float32) * 2).to(BF))
             outs = {}
-            r6 = dict(R3, MG_ATTN_COOP=4, MG_ATTN_COOP3_B2=0)  # (r13: coop3's r6 body; new = the 2-barrier one)
+            r6 = dict(R3, MG_ATTN_COOP=4, MG_ATTN_COOP3_B2=0)  # (coop3's default r6 body; new = decode attn r14's)
             for nm, kv in (('coop', dict(R3, MG_ATTN_COOP=1)), ('old', old), ('r6', r6), ('new', new)):
                 with env(**kv):
                     L.b['att'].zero_()
@@ -4301,7 +4331,7 @@ def bench_dattn(dev, out_path=BENCH_DATTN_OUT):
             with env(**new):
                 t1 = bn.us(L.attention)
             gb = B * ctx * NKV * 144 / 1e9  # NVFP4 K + V codes and scales a layer reads
-            print(f'  {name:48s} r13 vs r6 body: {t6:8.2f} -> {t1:8.2f} us x{t6 / max(t1, 1e-9):.2f} '
+            print(f'  {name:48s} r14 vs r6 body: {t6:8.2f} -> {t1:8.2f} us x{t6 / max(t1, 1e-9):.2f} '
                   f'({gb / (t6 * 1e-6) / 1e3:.2f} -> {gb / (t1 * 1e-6) / 1e3:.2f} TB/s)', flush=True)
             rows.append(dict(name=name, B=B, ctx=ctx, gl=gl, old_us=round(t0, 2), r6_us=round(t6, 2), new_us=round(t1, 2),
                              old_tbs=round(gb / (t0 * 1e-6) / 1e3, 3), new_tbs=round(gb / (t1 * 1e-6) / 1e3, 3)))
@@ -4770,7 +4800,9 @@ def bench_cold(dev, out_path=BENCH_COLD_OUT):
     return 1 if bad else 0
 
 
-NCU_TARGETS = ('pp128k', 'slide32k', 'gu', 'qkvg')  # cold prefill r4 (window_ncu.sh)
+NCU_TARGETS = ('pp128k', 'slide32k', 'gu', 'qkvg', 'dattn1m', 'dattn512k4')  # cold prefill r4 (window_ncu.sh); decode
+# attn r14: coop3 at 1M B = 1 and 512k B = 4 (the 2M pool) on the engine's 13-layer layer-major pool
+# (MG_ATTN_COOP3_R14 from the caller's env)
 
 
 def _ncu_fn(dev, name):
@@ -4780,6 +4812,10 @@ def _ncu_fn(dev, name):
     import musegine_ext as me
 
     ops = me.ops
+    if name in ('dattn1m', 'dattn512k4'):
+        b4 = name == 'dattn512k4'
+        L = Layer(dev, ops, 4 if b4 else 1, True, 524288 if b4 else (1 << 20) - 64, gl=13, lm=True)
+        return L.attention, L
     if name in ('pp128k', 'slide32k'):
         P = Prefill(dev, ops, 131072 if name == 'pp128k' else 32768, 2040, name == 'pp128k')
         return P.run, P
@@ -4805,7 +4841,8 @@ def ncu_target(dev, name):
     """--ncu-target NAME: run the target twice (warm-up, then the launch ncu profiles: --launch-skip 1). MG_NCU_FP8X
     picks the fp8 attention variant (default 3; cold prefill r13 profiles 10 and 18)."""
     x = int(os.environ.get('MG_NCU_FP8X', 3))
-    with torch.no_grad(), env(**R3, MG_ATTN_FP8=1, MG_ATTN_FP8X=x, MG_KV8_MB=128):  # (128k: one key piece)
+    dec = dict(MG_ATTN_COOP=4) if name.startswith('dattn') else {}  # (decode attn r14: coop3; R14 from the env)
+    with torch.no_grad(), env(**{**R3, **dec}, MG_ATTN_FP8=1, MG_ATTN_FP8X=x, MG_KV8_MB=128):  # (128k: one key piece)
         fn, keep = _ncu_fn(dev, name)
         for _ in range(2):
             fn()
@@ -4825,6 +4862,9 @@ PROF_NAMES = (('wait for turn', 'load issue', 'turn (QK^T i + P V i-1)', 'arrive
 # r13: the 2-barrier coop3 body (MG_ATTN_COOP3_B2=1)
 PROF_NAMES_B2 = ('wait stage + barrier', 'issue + cursor', 'K dequant (own rows)', 'QK^T + scores', 'V dequant + barrier',
                  'max + p + psum + P V', 'unit end / prologue')
+# decode attn r14: the r14 coop3 body (MG_ATTN_COOP3_R14=1)
+PROF_NAMES_R14 = ('wait stage (own warp)', 'issue (after barrier 1)', 'K to regs + QK^T', 'max + barrier 1',
+                  'V dequant + p + barrier 2', 'psum + P V', 'unit end / prologue')
 
 
 def attn_prof(dev, out_path=ATTN_PROF_OUT, decode_only=False):
@@ -4847,13 +4887,13 @@ def attn_prof(dev, out_path=ATTN_PROF_OUT, decode_only=False):
     with torch.no_grad():
         # decode attn r6: the persistent decode kernel's phases (2 CTAs = 8 warps per SM over the whole launch)
         # (r12b: + the engine's pool, 13 layers layer-major, the one prod decodes from)
-        # (r13: each point with the r6 body (b2 0) and the 2-barrier one (b2 1); their phase names differ)
+        # (r14: each point with the r6 body (b2 0) and the decode attn r14 one (b2 1); their phase names differ)
         for B, ctx, gl, b2 in [(B, c, g, b) for B, c, g in ((1, 131072, 1), (1, (1 << 20) - 64, 1), (4, (1 << 20) - 64, 1),
                                                             (1, 131072, 13), (1, (1 << 20) - 64, 13), (4, 524288, 13))
                                for b in (0, 1)]:  # (B = 4 x 512k = the 2M pool)
-            name = f'decode_{ctx // 1024}k_B{B}' + ('_lm13' if gl > 1 else '') + ('_b2' if b2 else '_r6')
+            name = f'decode_{ctx // 1024}k_B{B}' + ('_lm13' if gl > 1 else '') + ('_r14' if b2 else '_r6')
             L = Layer(dev, ops, B, True, ctx, gl=gl, lm=gl > 1)
-            with env(**dict(R3, MG_ATTN_COOP=4, MG_ATTN_PROF=1, MG_ATTN_COOP3_B2=b2)):  # (R3 holds MG_ATTN_COOP)
+            with env(**dict(R3, MG_ATTN_COOP=4, MG_ATTN_PROF=1, MG_ATTN_COOP3_R14=b2)):  # (R3 holds MG_ATTN_COOP)
                 L.attention()
                 torch.cuda.synchronize()
                 ops.attn_prof(buf, True)
@@ -4868,7 +4908,7 @@ def attn_prof(dev, out_path=ATTN_PROF_OUT, decode_only=False):
             nsub, tot = max(v[7], 1), sum(v[:7])
             ghz = tot / (8 * nsm * us * 1e-6) / 1e9  # (upper bound on occupancy: a lower estimate of the clock)
             gb = B * ctx * NKV * 144 / 1e9
-            ph = {(PROF_NAMES_B2 if b2 else PROF_NAMES[2])[i]: dict(cycles_per_subchunk=round(v[i] / nsub),
+            ph = {(PROF_NAMES_R14 if b2 else PROF_NAMES[2])[i]: dict(cycles_per_subchunk=round(v[i] / nsub),
                                                                     share=round(v[i] / max(tot, 1), 3))
                   for i in range(7)}
             res[name] = dict(us=round(us, 1), tbs=round(gb / (us * 1e-6) / 1e3, 3), est_clock_ghz=round(ghz, 3),

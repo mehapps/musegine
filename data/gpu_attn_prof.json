@@ -1,870 +1,458 @@
 {
  "decode_128k_B1_r6": {
-  "us": 93.0,
-  "tbs": 0.406,
-  "est_clock_ghz": 0.98,
+  "us": 86.6,
+  "tbs": 0.436,
+  "est_clock_ghz": 1.053,
   "subchunks": 16392,
-  "cycles_per_subchunk": 7562,
+  "cycles_per_subchunk": 7569,
   "phases": {
    "wait stage + barrier": {
-    "cycles_per_subchunk": 223,
-    "share": 0.03
+    "cycles_per_subchunk": 222,
+    "share": 0.029
    },
    "issue + cursor": {
-    "cycles_per_subchunk": 856,
-    "share": 0.113
+    "cycles_per_subchunk": 863,
+    "share": 0.114
    },
    "K dequant + barrier": {
-    "cycles_per_subchunk": 929,
+    "cycles_per_subchunk": 934,
     "share": 0.123
    },
    "QK^T + max + barrier": {
-    "cycles_per_subchunk": 1496,
-    "share": 0.198
+    "cycles_per_subchunk": 1478,
+    "share": 0.195
    },
    "V dequant + p + barrier": {
-    "cycles_per_subchunk": 1963,
-    "share": 0.26
+    "cycles_per_subchunk": 1972,
+    "share": 0.261
    },
    "psum + P V": {
-    "cycles_per_subchunk": 822,
-    "share": 0.109
+    "cycles_per_subchunk": 833,
+    "share": 0.11
    },
    "unit end / prologue": {
-    "cycles_per_subchunk": 1273,
-    "share": 0.168
+    "cycles_per_subchunk": 1267,
+    "share": 0.167
    }
   },
   "note": "per warp, summed over the 4 warps of a CTA; 2 CTAs share an SM"
  },
- "decode_128k_B1_b2": {
-  "us": 78.6,
-  "tbs": 0.48,
-  "est_clock_ghz": 1.425,
+ "decode_128k_B1_r14": {
+  "us": 64.4,
+  "tbs": 0.586,
+  "est_clock_ghz": 1.226,
   "subchunks": 16392,
-  "cycles_per_subchunk": 9293,
+  "cycles_per_subchunk": 6552,
   "phases": {
-   "wait stage + barrier": {
-    "cycles_per_subchunk": 258,
-    "share": 0.028
+   "wait stage (own warp)": {
+    "cycles_per_subchunk": 216,
+    "share": 0.033
    },
-   "issue + cursor": {
-    "cycles_per_subchunk": 809,
-    "share": 0.087
+   "issue (after barrier 1)": {
+    "cycles_per_subchunk": 500,
+    "share": 0.076
    },
-   "K dequant (own rows)": {
-    "cycles_per_subchunk": 932,
-    "share": 0.1
+   "K to regs + QK^T": {
+    "cycles_per_subchunk": 1234,
+    "share": 0.188
    },
-   "QK^T + scores": {
-    "cycles_per_subchunk": 1348,
-    "share": 0.145
+   "max + barrier 1": {
+    "cycles_per_subchunk": 725,
+    "share": 0.111
    },
-   "V dequant + barrier": {
-    "cycles_per_subchunk": 806,
-    "share": 0.087
+   "V dequant + p + barrier 2": {
+    "cycles_per_subchunk": 1607,
+    "share": 0.245
    },
-   "max + p + psum + P V": {
-    "cycles_per_subchunk": 3901,
-    "share": 0.42
+   "psum + P V": {
+    "cycles_per_subchunk": 889,
+    "share": 0.136
    },
    "unit end / prologue": {
-    "cycles_per_subchunk": 1238,
-    "share": 0.133
+    "cycles_per_subchunk": 1381,
+    "share": 0.211
    }
   },
   "note": "per warp, summed over the 4 warps of a CTA; 2 CTAs share an SM"
  },
  "decode_1023k_B1_r6": {
-  "us": 316.7,
-  "tbs": 0.953,
-  "est_clock_ghz": 2.006,
+  "us": 314.1,
+  "tbs": 0.961,
+  "est_clock_ghz": 2.02,
   "subchunks": 131072,
-  "cycles_per_subchunk": 6593,
+  "cycles_per_subchunk": 6585,
   "phases": {
    "wait stage + barrier": {
-    "cycles_per_subchunk": 218,
-    "share": 0.033
+    "cycles_per_subchunk": 255,
+    "share": 0.039
    },
    "issue + cursor": {
-    "cycles_per_subchunk": 643,
-    "share": 0.097
+    "cycles_per_subchunk": 647,
+    "share": 0.098
    },
    "K dequant + barrier": {
-    "cycles_per_subchunk": 925,
-    "share": 0.14
+    "cycles_per_subchunk": 927,
+    "share": 0.141
    },
    "QK^T + max + barrier": {
-    "cycles_per_subchunk": 1528,
-    "share": 0.232
+    "cycles_per_subchunk": 1504,
+    "share": 0.228
    },
    "V dequant + p + barrier": {
-    "cycles_per_subchunk": 1984,
-    "share": 0.301
+    "cycles_per_subchunk": 1989,
+    "share": 0.302
    },
    "psum + P V": {
-    "cycles_per_subchunk": 818,
-    "share": 0.124
+    "cycles_per_subchunk": 832,
+    "share": 0.126
    },
    "unit end / prologue": {
-    "cycles_per_subchunk": 477,
-    "share": 0.072
+    "cycles_per_subchunk": 431,
+    "share": 0.065
    }
   },
   "note": "per warp, summed over the 4 warps of a CTA; 2 CTAs share an SM"
  },
- "decode_1023k_B1_b2": {
-  "us": 373.6,
-  "tbs": 0.808,
-  "est_clock_ghz": 2.134,
+ "decode_1023k_B1_r14": {
+  "us": 276.4,
+  "tbs": 1.092,
+  "est_clock_ghz": 2.013,
   "subchunks": 131072,
-  "cycles_per_subchunk": 8270,
+  "cycles_per_subchunk": 5775,
   "phases": {
-   "wait stage + barrier": {
-    "cycles_per_subchunk": 259,
-    "share": 0.031
+   "wait stage (own warp)": {
+    "cycles_per_subchunk": 237,
+    "share": 0.041
    },
-   "issue + cursor": {
-    "cycles_per_subchunk": 604,
-    "share": 0.073
+   "issue (after barrier 1)": {
+    "cycles_per_subchunk": 636,
+    "share": 0.11
    },
-   "K dequant (own rows)": {
-    "cycles_per_subchunk": 891,
-    "share": 0.108
+   "K to regs + QK^T": {
+    "cycles_per_subchunk": 1108,
+    "share": 0.192
    },
-   "QK^T + scores": {
-    "cycles_per_subchunk": 1325,
-    "share": 0.16
+   "max + barrier 1": {
+    "cycles_per_subchunk": 729,
+    "share": 0.126
    },
-   "V dequant + barrier": {
-    "cycles_per_subchunk": 824,
-    "share": 0.1
+   "V dequant + p + barrier 2": {
+    "cycles_per_subchunk": 1588,
+    "share": 0.275
    },
-   "max + p + psum + P V": {
-    "cycles_per_subchunk": 3942,
-    "share": 0.477
+   "psum + P V": {
+    "cycles_per_subchunk": 941,
+    "share": 0.163
    },
    "unit end / prologue": {
-    "cycles_per_subchunk": 426,
-    "share": 0.052
+    "cycles_per_subchunk": 535,
+    "share": 0.093
    }
   },
   "note": "per warp, summed over the 4 warps of a CTA; 2 CTAs share an SM"
  },
  "decode_1023k_B4_r6": {
-  "us": 1008.4,
-  "tbs": 1.198,
-  "est_clock_ghz": 2.423,
+  "us": 991.2,
+  "tbs": 1.219,
+  "est_clock_ghz": 2.467,
   "subchunks": 524288,
-  "cycles_per_subchunk": 6338,
+  "cycles_per_subchunk": 6344,
   "phases": {
    "wait stage + barrier": {
-    "cycles_per_subchunk": 225,
-    "share": 0.036
+    "cycles_per_subchunk": 218,
+    "share": 0.034
    },
    "issue + cursor": {
     "cycles_per_subchunk": 603,
     "share": 0.095
    },
    "K dequant + barrier": {
-    "cycles_per_subchunk": 925,
+    "cycles_per_subchunk": 927,
     "share": 0.146
    },
    "QK^T + max + barrier": {
-    "cycles_per_subchunk": 1539,
-    "share": 0.243
+    "cycles_per_subchunk": 1529,
+    "share": 0.241
    },
    "V dequant + p + barrier": {
-    "cycles_per_subchunk": 1989,
-    "share": 0.314
+    "cycles_per_subchunk": 1998,
+    "share": 0.315
    },
    "psum + P V": {
-    "cycles_per_subchunk": 814,
-    "share": 0.128
+    "cycles_per_subchunk": 829,
+    "share": 0.131
    },
    "unit end / prologue": {
-    "cycles_per_subchunk": 242,
+    "cycles_per_subchunk": 240,
     "share": 0.038
    }
   },
   "note": "per warp, summed over the 4 warps of a CTA; 2 CTAs share an SM"
  },
- "decode_1023k_B4_b2": {
-  "us": 1194.6,
-  "tbs": 1.011,
-  "est_clock_ghz": 2.593,
+ "decode_1023k_B4_r14": {
+  "us": 933.2,
+  "tbs": 1.294,
+  "est_clock_ghz": 2.503,
   "subchunks": 524288,
-  "cycles_per_subchunk": 8035,
+  "cycles_per_subchunk": 6058,
   "phases": {
-   "wait stage + barrier": {
-    "cycles_per_subchunk": 228,
-    "share": 0.028
+   "wait stage (own warp)": {
+    "cycles_per_subchunk": 364,
+    "share": 0.06
    },
-   "issue + cursor": {
-    "cycles_per_subchunk": 561,
-    "share": 0.07
+   "issue (after barrier 1)": {
+    "cycles_per_subchunk": 972,
+    "share": 0.16
    },
-   "K dequant (own rows)": {
-    "cycles_per_subchunk": 899,
-    "share": 0.112
+   "K to regs + QK^T": {
+    "cycles_per_subchunk": 1217,
+    "share": 0.201
    },
-   "QK^T + scores": {
-    "cycles_per_subchunk": 1346,
-    "share": 0.167
+   "max + barrier 1": {
+    "cycles_per_subchunk": 718,
+    "share": 0.119
    },
-   "V dequant + barrier": {
-    "cycles_per_subchunk": 825,
-    "share": 0.103
+   "V dequant + p + barrier 2": {
+    "cycles_per_subchunk": 1601,
+    "share": 0.264
    },
-   "max + p + psum + P V": {
-    "cycles_per_subchunk": 3943,
-    "share": 0.491
+   "psum + P V": {
+    "cycles_per_subchunk": 911,
+    "share": 0.15
    },
    "unit end / prologue": {
-    "cycles_per_subchunk": 232,
-    "share": 0.029
+    "cycles_per_subchunk": 275,
+    "share": 0.045
    }
   },
   "note": "per warp, summed over the 4 warps of a CTA; 2 CTAs share an SM"
  },
  "decode_128k_B1_lm13_r6": {
-  "us": 73.3,
-  "tbs": 0.515,
-  "est_clock_ghz": 1.241,
+  "us": 67.6,
+  "tbs": 0.558,
+  "est_clock_ghz": 1.351,
   "subchunks": 16392,
-  "cycles_per_subchunk": 7544,
+  "cycles_per_subchunk": 7580,
   "phases": {
    "wait stage + barrier": {
-    "cycles_per_subchunk": 220,
-    "share": 0.029
+    "cycles_per_subchunk": 211,
+    "share": 0.028
    },
    "issue + cursor": {
-    "cycles_per_subchunk": 844,
-    "share": 0.112
+    "cycles_per_subchunk": 828,
+    "share": 0.109
    },
    "K dequant + barrier": {
-    "cycles_per_subchunk": 926,
+    "cycles_per_subchunk": 929,
     "share": 0.123
    },
    "QK^T + max + barrier": {
-    "cycles_per_subchunk": 1500,
-    "share": 0.199
+    "cycles_per_subchunk": 1499,
+    "share": 0.198
    },
    "V dequant + p + barrier": {
-    "cycles_per_subchunk": 1966,
+    "cycles_per_subchunk": 1976,
     "share": 0.261
    },
    "psum + P V": {
-    "cycles_per_subchunk": 829,
-    "share": 0.11
+    "cycles_per_subchunk": 843,
+    "share": 0.111
    },
    "unit end / prologue": {
-    "cycles_per_subchunk": 1259,
-    "share": 0.167
+    "cycles_per_subchunk": 1294,
+    "share": 0.171
    }
   },
   "note": "per warp, summed over the 4 warps of a CTA; 2 CTAs share an SM"
  },
- "decode_128k_B1_lm13_b2": {
-  "us": 98.3,
-  "tbs": 0.384,
-  "est_clock_ghz": 1.139,
+ "decode_128k_B1_lm13_r14": {
+  "us": 61.5,
+  "tbs": 0.614,
+  "est_clock_ghz": 1.288,
   "subchunks": 16392,
-  "cycles_per_subchunk": 9291,
+  "cycles_per_subchunk": 6571,
   "phases": {
-   "wait stage + barrier": {
-    "cycles_per_subchunk": 226,
-    "share": 0.024
+   "wait stage (own warp)": {
+    "cycles_per_subchunk": 225,
+    "share": 0.034
    },
-   "issue + cursor": {
-    "cycles_per_subchunk": 851,
-    "share": 0.092
+   "issue (after barrier 1)": {
+    "cycles_per_subchunk": 506,
+    "share": 0.077
    },
-   "K dequant (own rows)": {
-    "cycles_per_subchunk": 923,
-    "share": 0.099
+   "K to regs + QK^T": {
+    "cycles_per_subchunk": 1207,
+    "share": 0.184
    },
-   "QK^T + scores": {
-    "cycles_per_subchunk": 1334,
-    "share": 0.144
+   "max + barrier 1": {
+    "cycles_per_subchunk": 723,
+    "share": 0.11
    },
-   "V dequant + barrier": {
-    "cycles_per_subchunk": 805,
-    "share": 0.087
+   "V dequant + p + barrier 2": {
+    "cycles_per_subchunk": 1615,
+    "share": 0.246
    },
-   "max + p + psum + P V": {
-    "cycles_per_subchunk": 3914,
-    "share": 0.421
+   "psum + P V": {
+    "cycles_per_subchunk": 898,
+    "share": 0.137
    },
    "unit end / prologue": {
-    "cycles_per_subchunk": 1238,
-    "share": 0.133
+    "cycles_per_subchunk": 1396,
+    "share": 0.212
    }
   },
   "note": "per warp, summed over the 4 warps of a CTA; 2 CTAs share an SM"
  },
  "decode_1023k_B1_lm13_r6": {
-  "us": 333.6,
-  "tbs": 0.905,
-  "est_clock_ghz": 1.907,
+  "us": 318.4,
+  "tbs": 0.948,
+  "est_clock_ghz": 2.003,
   "subchunks": 131072,
-  "cycles_per_subchunk": 6601,
+  "cycles_per_subchunk": 6618,
   "phases": {
    "wait stage + barrier": {
-    "cycles_per_subchunk": 251,
+    "cycles_per_subchunk": 248,
     "share": 0.038
    },
    "issue + cursor": {
-    "cycles_per_subchunk": 659,
-    "share": 0.1
+    "cycles_per_subchunk": 674,
+    "share": 0.102
    },
    "K dequant + barrier": {
-    "cycles_per_subchunk": 923,
+    "cycles_per_subchunk": 926,
     "share": 0.14
    },
    "QK^T + max + barrier": {
-    "cycles_per_subchunk": 1529,
-    "share": 0.232
+    "cycles_per_subchunk": 1510,
+    "share": 0.228
    },
    "V dequant + p + barrier": {
-    "cycles_per_subchunk": 1987,
+    "cycles_per_subchunk": 1992,
     "share": 0.301
    },
    "psum + P V": {
-    "cycles_per_subchunk": 819,
-    "share": 0.124
+    "cycles_per_subchunk": 839,
+    "share": 0.127
    },
    "unit end / prologue": {
-    "cycles_per_subchunk": 432,
+    "cycles_per_subchunk": 428,
     "share": 0.065
    }
   },
   "note": "per warp, summed over the 4 warps of a CTA; 2 CTAs share an SM"
  },
- "decode_1023k_B1_lm13_b2": {
-  "us": 397.5,
-  "tbs": 0.76,
-  "est_clock_ghz": 2.009,
+ "decode_1023k_B1_lm13_r14": {
+  "us": 283.3,
+  "tbs": 1.066,
+  "est_clock_ghz": 1.962,
   "subchunks": 131072,
-  "cycles_per_subchunk": 8284,
+  "cycles_per_subchunk": 5767,
   "phases": {
-   "wait stage + barrier": {
-    "cycles_per_subchunk": 262,
-    "share": 0.032
+   "wait stage (own warp)": {
+    "cycles_per_subchunk": 243,
+    "share": 0.042
    },
-   "issue + cursor": {
-    "cycles_per_subchunk": 613,
-    "share": 0.074
+   "issue (after barrier 1)": {
+    "cycles_per_subchunk": 627,
+    "share": 0.109
    },
-   "K dequant (own rows)": {
-    "cycles_per_subchunk": 886,
-    "share": 0.107
+   "K to regs + QK^T": {
+    "cycles_per_subchunk": 1114,
+    "share": 0.193
    },
-   "QK^T + scores": {
-    "cycles_per_subchunk": 1329,
-    "share": 0.16
+   "max + barrier 1": {
+    "cycles_per_subchunk": 730,
+    "share": 0.127
    },
-   "V dequant + barrier": {
-    "cycles_per_subchunk": 823,
-    "share": 0.099
+   "V dequant + p + barrier 2": {
+    "cycles_per_subchunk": 1577,
+    "share": 0.273
    },
-   "max + p + psum + P V": {
-    "cycles_per_subchunk": 3951,
-    "share": 0.477
+   "psum + P V": {
+    "cycles_per_subchunk": 942,
+    "share": 0.163
    },
    "unit end / prologue": {
-    "cycles_per_subchunk": 420,
-    "share": 0.051
+    "cycles_per_subchunk": 534,
+    "share": 0.093
    }
   },
   "note": "per warp, summed over the 4 warps of a CTA; 2 CTAs share an SM"
  },
  "decode_512k_B4_lm13_r6": {
-  "us": 566.4,
-  "tbs": 1.066,
-  "est_clock_ghz": 2.203,
+  "us": 540.6,
+  "tbs": 1.117,
+  "est_clock_ghz": 2.317,
   "subchunks": 262176,
-  "cycles_per_subchunk": 6474,
+  "cycles_per_subchunk": 6497,
   "phases": {
    "wait stage + barrier": {
-    "cycles_per_subchunk": 232,
-    "share": 0.036
+    "cycles_per_subchunk": 230,
+    "share": 0.035
    },
    "issue + cursor": {
-    "cycles_per_subchunk": 623,
-    "share": 0.096
+    "cycles_per_subchunk": 633,
+    "share": 0.097
    },
    "K dequant + barrier": {
-    "cycles_per_subchunk": 921,
+    "cycles_per_subchunk": 924,
     "share": 0.142
    },
    "QK^T + max + barrier": {
-    "cycles_per_subchunk": 1572,
-    "share": 0.243
+    "cycles_per_subchunk": 1562,
+    "share": 0.24
    },
    "V dequant + p + barrier": {
-    "cycles_per_subchunk": 2007,
+    "cycles_per_subchunk": 2014,
     "share": 0.31
    },
    "psum + P V": {
-    "cycles_per_subchunk": 818,
-    "share": 0.126
-   },
-   "unit end / prologue": {
-    "cycles_per_subchunk": 301,
-    "share": 0.047
-   }
-  },
-  "note": "per warp, summed over the 4 warps of a CTA; 2 CTAs share an SM"
- },
- "decode_512k_B4_lm13_b2": {
-  "us": 658.7,
-  "tbs": 0.917,
-  "est_clock_ghz": 2.388,
-  "subchunks": 262176,
-  "cycles_per_subchunk": 8159,
-  "phases": {
-   "wait stage + barrier": {
-    "cycles_per_subchunk": 237,
-    "share": 0.029
-   },
-   "issue + cursor": {
-    "cycles_per_subchunk": 592,
-    "share": 0.073
-   },
-   "K dequant (own rows)": {
-    "cycles_per_subchunk": 896,
-    "share": 0.11
-   },
-   "QK^T + scores": {
-    "cycles_per_subchunk": 1371,
-    "share": 0.168
-   },
-   "V dequant + barrier": {
-    "cycles_per_subchunk": 822,
-    "share": 0.101
-   },
-   "max + p + psum + P V": {
-    "cycles_per_subchunk": 3952,
-    "share": 0.484
-   },
-   "unit end / prologue": {
-    "cycles_per_subchunk": 289,
-    "share": 0.035
-   }
-  },
-  "note": "per warp, summed over the 4 warps of a CTA; 2 CTAs share an SM"
- },
- "pp128k": {
-  "us": 13341.2,
-  "est_clock_ghz": 2.849,
-  "subchunks": 8422912,
-  "cycles_per_subchunk": 6137,
-  "mma_only_cycles_per_subchunk_per_warp_at_peak": 1988,
-  "phases": {
-   "wait for turn": {
-    "cycles_per_subchunk": 135,
-    "share": 0.022
-   },
-   "load issue": {
     "cycles_per_subchunk": 836,
-    "share": 0.136
-   },
-   "turn (QK^T i + P V i-1)": {
-    "cycles_per_subchunk": 3410,
-    "share": 0.556
-   },
-   "arrive + folds": {
-    "cycles_per_subchunk": 458,
-    "share": 0.075
-   },
-   "softmax": {
-    "cycles_per_subchunk": 1279,
-    "share": 0.208
-   },
-   "prologue / epilogue": {
-    "cycles_per_subchunk": 19,
-    "share": 0.003
-   }
-  },
-  "note": "per warp; 2 warps share a sub-partition, so 2 x the MMA-only figure is the sub-partition tensor time a sub-chunk needs"
- },
- "pp128k_x9": {
-  "us": 13002.5,
-  "est_clock_ghz": 2.864,
-  "subchunks": 8422912,
-  "cycles_per_subchunk": 6013,
-  "mma_only_cycles_per_subchunk_per_warp_at_peak": 1998,
-  "phases": {
-   "wait for turn": {
-    "cycles_per_subchunk": 1134,
-    "share": 0.189
-   },
-   "load issue": {
-    "cycles_per_subchunk": 792,
-    "share": 0.132
-   },
-   "turn (QK^T i + P V i-1)": {
-    "cycles_per_subchunk": 2559,
-    "share": 0.426
-   },
-   "arrive + folds": {
-    "cycles_per_subchunk": 431,
-    "share": 0.072
-   },
-   "softmax": {
-    "cycles_per_subchunk": 1078,
-    "share": 0.179
-   },
-   "prologue / epilogue": {
-    "cycles_per_subchunk": 19,
-    "share": 0.003
-   }
-  },
-  "note": "per warp; 2 warps share a sub-partition, so 2 x the MMA-only figure is the sub-partition tensor time a sub-chunk needs"
- },
- "pp128k_x11": {
-  "us": 13070.6,
-  "est_clock_ghz": 2.832,
-  "subchunks": 8422912,
-  "cycles_per_subchunk": 5976,
-  "mma_only_cycles_per_subchunk_per_warp_at_peak": 1976,
-  "phases": {
-   "wait for turn": {
-    "cycles_per_subchunk": 1037,
-    "share": 0.174
-   },
-   "load issue": {
-    "cycles_per_subchunk": 688,
-    "share": 0.115
-   },
-   "turn (QK^T i + P V i-1)": {
-    "cycles_per_subchunk": 2585,
-    "share": 0.433
-   },
-   "arrive + folds": {
-    "cycles_per_subchunk": 188,
-    "share": 0.032
-   },
-   "softmax": {
-    "cycles_per_subchunk": 1458,
-    "share": 0.244
-   },
-   "prologue / epilogue": {
-    "cycles_per_subchunk": 19,
-    "share": 0.003
-   }
-  },
-  "note": "per warp; 2 warps share a sub-partition, so 2 x the MMA-only figure is the sub-partition tensor time a sub-chunk needs"
- },
- "pp128k_x7": {
-  "us": 10482.5,
-  "est_clock_ghz": 2.777,
-  "subchunks": 8422912,
-  "cycles_per_subchunk": 4700,
-  "mma_only_cycles_per_subchunk_per_warp_at_peak": 1453,
-  "phases": {
-   "wait for turn": {
-    "cycles_per_subchunk": 843,
-    "share": 0.179
-   },
-   "load issue": {
-    "cycles_per_subchunk": 470,
-    "share": 0.1
-   },
-   "turn (QK^T i + P V i-1)": {
-    "cycles_per_subchunk": 1967,
-    "share": 0.418
-   },
-   "arrive + folds": {
-    "cycles_per_subchunk": 425,
-    "share": 0.09
-   },
-   "softmax": {
-    "cycles_per_subchunk": 976,
-    "share": 0.208
-   },
-   "prologue / epilogue": {
-    "cycles_per_subchunk": 20,
-    "share": 0.004
-   }
-  },
-  "note": "per warp; 2 warps share a sub-partition, so 2 x the MMA-only figure is the sub-partition tensor time a sub-chunk needs"
- },
- "pp128k_x10": {
-  "us": 10686.3,
-  "est_clock_ghz": 2.705,
-  "subchunks": 8422912,
-  "cycles_per_subchunk": 4668,
-  "mma_only_cycles_per_subchunk_per_warp_at_peak": 1416,
-  "phases": {
-   "wait for turn": {
-    "cycles_per_subchunk": 824,
-    "share": 0.177
-   },
-   "load issue": {
-    "cycles_per_subchunk": 459,
-    "share": 0.098
-   },
-   "turn (QK^T i + P V i-1)": {
-    "cycles_per_subchunk": 1951,
-    "share": 0.418
-   },
-   "arrive + folds": {
-    "cycles_per_subchunk": 426,
-    "share": 0.091
-   },
-   "softmax": {
-    "cycles_per_subchunk": 987,
-    "share": 0.212
-   },
-   "prologue / epilogue": {
-    "cycles_per_subchunk": 20,
-    "share": 0.004
-   }
-  },
-  "note": "per warp; 2 warps share a sub-partition, so 2 x the MMA-only figure is the sub-partition tensor time a sub-chunk needs"
- },
- "pp128k_x12": {
-  "us": 10747.2,
-  "est_clock_ghz": 2.703,
-  "subchunks": 8422912,
-  "cycles_per_subchunk": 4690,
-  "mma_only_cycles_per_subchunk_per_warp_at_peak": 1414,
-  "phases": {
-   "wait for turn": {
-    "cycles_per_subchunk": 734,
-    "share": 0.156
-   },
-   "load issue": {
-    "cycles_per_subchunk": 402,
-    "share": 0.086
-   },
-   "turn (QK^T i + P V i-1)": {
-    "cycles_per_subchunk": 1941,
-    "share": 0.414
-   },
-   "arrive + folds": {
-    "cycles_per_subchunk": 194,
-    "share": 0.041
-   },
-   "softmax": {
-    "cycles_per_subchunk": 1399,
-    "share": 0.298
-   },
-   "prologue / epilogue": {
-    "cycles_per_subchunk": 21,
-    "share": 0.004
-   }
-  },
-  "note": "per warp; 2 warps share a sub-partition, so 2 x the MMA-only figure is the sub-partition tensor time a sub-chunk needs"
- },
- "pp128k_x13": {
-  "us": 9781.6,
-  "est_clock_ghz": 2.65,
-  "subchunks": 8422912,
-  "cycles_per_subchunk": 4186,
-  "mma_only_cycles_per_subchunk_per_warp_at_peak": 925,
-  "phases": {
-   "wait for turn": {
-    "cycles_per_subchunk": 513,
-    "share": 0.123
-   },
-   "load issue": {
-    "cycles_per_subchunk": 145,
-    "share": 0.035
-   },
-   "turn (QK^T i + P V i-1)": {
-    "cycles_per_subchunk": 1519,
-    "share": 0.363
-   },
-   "arrive + folds": {
-    "cycles_per_subchunk": 453,
-    "share": 0.108
-   },
-   "softmax": {
-    "cycles_per_subchunk": 1535,
-    "share": 0.367
-   },
-   "prologue / epilogue": {
-    "cycles_per_subchunk": 20,
-    "share": 0.005
-   }
-  },
-  "note": "per warp; 2 warps share a sub-partition, so 2 x the MMA-only figure is the sub-partition tensor time a sub-chunk needs"
- },
- "pp128k_x8": {
-  "us": 10600.1,
-  "est_clock_ghz": 2.792,
-  "subchunks": 8422912,
-  "cycles_per_subchunk": 4779,
-  "mma_only_cycles_per_subchunk_per_warp_at_peak": 1461,
-  "phases": {
-   "wait for turn": {
-    "cycles_per_subchunk": 857,
-    "share": 0.179
-   },
-   "load issue": {
-    "cycles_per_subchunk": 480,
-    "share": 0.101
-   },
-   "turn (QK^T i + P V i-1)": {
-    "cycles_per_subchunk": 2001,
-    "share": 0.419
-   },
-   "arrive + folds": {
-    "cycles_per_subchunk": 429,
-    "share": 0.09
-   },
-   "softmax": {
-    "cycles_per_subchunk": 991,
-    "share": 0.207
-   },
-   "prologue / epilogue": {
-    "cycles_per_subchunk": 20,
-    "share": 0.004
-   }
-  },
-  "note": "per warp; 2 warps share a sub-partition, so 2 x the MMA-only figure is the sub-partition tensor time a sub-chunk needs"
- },
- "pp128k_x14": {
-  "us": 10476.4,
-  "est_clock_ghz": 2.806,
-  "subchunks": 8422912,
-  "cycles_per_subchunk": 4747,
-  "mma_only_cycles_per_subchunk_per_warp_at_peak": 1468,
-  "phases": {
-   "wait for turn": {
-    "cycles_per_subchunk": 826,
-    "share": 0.174
-   },
-   "load issue": {
-    "cycles_per_subchunk": 597,
-    "share": 0.126
-   },
-   "turn (QK^T i + P V i-1)": {
-    "cycles_per_subchunk": 1987,
-    "share": 0.419
-   },
-   "arrive + folds": {
-    "cycles_per_subchunk": 431,
-    "share": 0.091
-   },
-   "softmax": {
-    "cycles_per_subchunk": 886,
-    "share": 0.187
-   },
-   "prologue / epilogue": {
-    "cycles_per_subchunk": 20,
-    "share": 0.004
-   }
-  },
-  "note": "per warp; 2 warps share a sub-partition, so 2 x the MMA-only figure is the sub-partition tensor time a sub-chunk needs"
- },
- "pp128k_x15": {
-  "us": 10954.1,
-  "est_clock_ghz": 2.804,
-  "subchunks": 8422912,
-  "cycles_per_subchunk": 4959,
-  "mma_only_cycles_per_subchunk_per_warp_at_peak": 1467,
-  "phases": {
-   "wait for turn": {
-    "cycles_per_subchunk": 861,
-    "share": 0.174
-   },
-   "load issue": {
-    "cycles_per_subchunk": 639,
     "share": 0.129
    },
-   "turn (QK^T i + P V i-1)": {
-    "cycles_per_subchunk": 2128,
-    "share": 0.429
-   },
-   "arrive + folds": {
-    "cycles_per_subchunk": 393,
-    "share": 0.079
-   },
-   "softmax": {
-    "cycles_per_subchunk": 919,
-    "share": 0.185
-   },
-   "prologue / epilogue": {
-    "cycles_per_subchunk": 20,
-    "share": 0.004
+   "unit end / prologue": {
+    "cycles_per_subchunk": 298,
+    "share": 0.046
    }
   },
-  "note": "per warp; 2 warps share a sub-partition, so 2 x the MMA-only figure is the sub-partition tensor time a sub-chunk needs"
+  "note": "per warp, summed over the 4 warps of a CTA; 2 CTAs share an SM"
  },
- "pp128k_x16": {
-  "us": 11081.4,
-  "est_clock_ghz": 2.754,
-  "subchunks": 8422912,
-  "cycles_per_subchunk": 4928,
-  "mma_only_cycles_per_subchunk_per_warp_at_peak": 1441,
+ "decode_512k_B4_lm13_r14": {
+  "us": 502.9,
+  "tbs": 1.201,
+  "est_clock_ghz": 2.338,
+  "subchunks": 262176,
+  "cycles_per_subchunk": 6100,
   "phases": {
-   "wait for turn": {
-    "cycles_per_subchunk": 905,
-    "share": 0.184
+   "wait stage (own warp)": {
+    "cycles_per_subchunk": 325,
+    "share": 0.053
    },
-   "load issue": {
-    "cycles_per_subchunk": 538,
-    "share": 0.109
+   "issue (after barrier 1)": {
+    "cycles_per_subchunk": 903,
+    "share": 0.148
    },
-   "turn (QK^T i + P V i-1)": {
-    "cycles_per_subchunk": 2071,
-    "share": 0.42
+   "K to regs + QK^T": {
+    "cycles_per_subchunk": 1286,
+    "share": 0.211
    },
-   "arrive + folds": {
-    "cycles_per_subchunk": 427,
-    "share": 0.087
+   "max + barrier 1": {
+    "cycles_per_subchunk": 717,
+    "share": 0.118
    },
-   "softmax": {
-    "cycles_per_subchunk": 967,
-    "share": 0.196
+   "V dequant + p + barrier 2": {
+    "cycles_per_subchunk": 1593,
+    "share": 0.261
    },
-   "prologue / epilogue": {
-    "cycles_per_subchunk": 21,
-    "share": 0.004
+   "psum + P V": {
+    "cycles_per_subchunk": 910,
+    "share": 0.149
+   },
+   "unit end / prologue": {
+    "cycles_per_subchunk": 366,
+    "share": 0.06
    }
   },
-  "note": "per warp; 2 warps share a sub-partition, so 2 x the MMA-only figure is the sub-partition tensor time a sub-chunk needs"
- },
- "slide32k": {
-  "us": 513.0,
-  "est_clock_ghz": 2.546,
-  "subchunks": 134640,
-  "cycles_per_subchunk": 13191,
-  "mma_only_cycles_per_subchunk_per_warp_at_peak": 3545,
-  "phases": {
-   "wait K + barrier": {
-    "cycles_per_subchunk": 21,
-    "share": 0.002
-   },
-   "V issue": {
-    "cycles_per_subchunk": 1708,
-    "share": 0.129
-   },
-   "QK^T": {
-    "cycles_per_subchunk": 4096,
-    "share": 0.31
-   },
-   "wait V + barrier": {
-    "cycles_per_subchunk": 12,
-    "share": 0.001
-   },
-   "K issue": {
-    "cycles_per_subchunk": 951,
-    "share": 0.072
-   },
-   "softmax + P V": {
-    "cycles_per_subchunk": 4648,
-    "share": 0.352
-   },
-   "folds / prologue / epilogue": {
-    "cycles_per_subchunk": 1755,
-    "share": 0.133
-   }
-  },
-  "note": "per warp; 2 warps share a sub-partition, so 2 x the MMA-only figure is the sub-partition tensor time a sub-chunk needs"
+  "note": "per warp, summed over the 4 warps of a CTA; 2 CTAs share an SM"
  }
 }

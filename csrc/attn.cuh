@@ -168,6 +168,26 @@ __device__ __forceinline__ void store_blocks(const uint32_t* w, uint32_t sc, boo
   }
 }
 
+// decode attn r14: store_blocks with the hardware e2m1 / e4m3 -> bf16 cvts (same values, same stores)
+template <int NB>
+__device__ __forceinline__ void store_blocks_hw(const uint32_t* w, uint32_t sc, bool ok, uint8_t* dst, int key, int chunk0) {
+#pragma unroll
+  for (int b = 0; b < NB; ++b) {
+    uint4 o0 = make_uint4(0, 0, 0, 0), o1 = o0;
+    if (ok) {
+      const uint32_t s2 = e4m3_bcast_bf16x2_hw(sc, b);
+      uint32_t e0[4], e1[4];
+      e2m1x8_to_bf16x8_hw(w[2 * b], e0);
+      e2m1x8_to_bf16x8_hw(w[2 * b + 1], e1);
+      o0 = make_uint4(bf16x2_mul(e0[0], s2), bf16x2_mul(e0[1], s2), bf16x2_mul(e0[2], s2), bf16x2_mul(e0[3], s2));
+      o1 = make_uint4(bf16x2_mul(e1[0], s2), bf16x2_mul(e1[1], s2), bf16x2_mul(e1[2], s2), bf16x2_mul(e1[3], s2));
+    }
+    const int chunk = chunk0 + 2 * b;
+    *reinterpret_cast<uint4*>(dst + swz(key, chunk)) = o0;
+    *reinterpret_cast<uint4*>(dst + swz(key, chunk + 1)) = o1;
+  }
+}
+
 __device__ __forceinline__ void store_pages(const PageFrag& f, uint8_t* sk, uint8_t* sv) {
   const int tid = threadIdx.x, key = tid >> 1, hf = tid & 1;
   store_blocks<4>(&f.kc[0].x, f.ksc, f.ok, sk, key, hf * 8);
@@ -3292,8 +3312,23 @@ __device__ __forceinline__ void c3_fold(float (&go)[4][4], float (&gm)[2], float
 // pf's read order, so psum / the bf16 P fragments / P V get the same values in the same order: partials == r6 ==
 // coop2 bit for bit. Costs 4x the expf (32 a lane a sub-chunk, MUFU) for 2 barriers. PROF phases: 0 wait + barrier,
 // 1 issue, 2 K dequant (+ syncwarp), 3 QK^T + scores, 4 V dequant + barrier, 5 max + p + psum + P V, 6 unit end.
-template <bool TREE, bool PROF, bool B2 = false>
+// decode attn r14 (R14, MG_ATTN_COOP3_R14=1; wins over B2): the r6 body's softmax and P V (red, pf, 1 expf a score),
+// with 2 CTA barriers a sub-chunk instead of 4 and about half the dequant instructions:
+//  - each warp copies exactly the bytes its own lanes read (keys 16 w .. 16 w + 15: K / V codes 2 x 16 B a lane, the
+//    16 K and 16 V scale words one a lane), so a stage is ready after the thread's cp.async wait + __syncwarp: no
+//    "stage landed" CTA barrier. The next issue moves behind barrier 1, where every warp is past the stage it reuses.
+//  - K never goes through smem as bf16: lane (g, t) builds its mma B fragments straight from the raw codes (key
+//    16 w + 8 n + g, k-step kk: byte t of words 2 kk, 2 kk + 1 = elements 16 kk + 2 t, + 1 and + 8, + 9, one prmt +
+//    2 hardware cvts, times scale kk: the values ldmatrix read from the bf16 tile). K's 16 B chunks are xor-swizzled
+//    by (key >> 1) & 3 so the 8 keys of an LDS.128 hit 8 bank groups. No "K in" barrier, no K tile.
+//  - the e2m1 / e4m3 -> bf16 conversions are the sm_120a cvts (F2FP.BF16.E2M1 / .E4M3), not the prmt LUT; exact.
+//  - barrier 1 (row max in red; every warp done with the V tile and pf of the previous sub-chunk), then issue, V
+//    dequant into the bf16 tile, p into pf, barrier 2 (p and V in), psum + P V: r6's code, so partials == r6 bit
+//    for bit. PROF phases: 0 wait (own warp), 1 issue, 2 K to registers + QK^T, 3 max + barrier 1, 4 V dequant + p +
+//    barrier 2, 5 psum + P V, 6 unit end.
+template <bool TREE, bool PROF, bool B2 = false, bool R14 = false>
 __global__ void __launch_bounds__(ATT_WARPS * 32, 2) attn_coop3_kernel(AttnArgs p) {
+  static_assert(!(B2 && R14), "coop3: one body");
   constexpr int D = 128, HPG = 16, NST = COOP2_ST;
   extern __shared__ __align__(16) uint8_t smem[];
   uint8_t* kb = smem + Coop3Smem::KB;
@@ -3348,6 +3383,32 @@ __global__ void __launch_bounds__(ATT_WARPS * 32, 2) attn_coop3_kernel(AttnArgs 
       // r12b: a 64-aligned sub-chunk stays in its page, so kv_row(slot0 + key) = kv_row(slot0) + key x (layer-major
       // 1, token-major Gl): one kv_row per sub-chunk instead of one per copy, the same addresses (tree keys as before)
       const int64_t row0 = kv_row(slot0, p.Gl, p.glayer, p.lmaj), rstep = p.lmaj ? 1 : p.Gl;
+      auto rowof = [&](int key, bool ok) {
+        const int kp = kp0 + key;
+        return TREE && ok && kp >= I.r.tanchor
+                   ? kv_row(page_slot(I.r.trow + I.h * I.r.hs, tree_key(kp, I.r.qpos, I.r.tm)), p.Gl, p.glayer, p.lmaj)
+                   : row0 + key * rstep;
+      };
+      if constexpr (R14) {  // r14: warp w copies keys 16 w .. 16 w + 15 (the bytes its lanes read), K chunks swizzled
+        {
+          const int key = 16 * warp + (lane >> 1), kp = kp0 + key;
+          const bool ok = kp >= I.r.first && kp <= I.r.last;
+          const int64_t b = rowof(key, ok) * p.nkv + I.h;
+#pragma unroll
+          for (int cc = 0; cc < 2; ++cc) {
+            const int ch = 2 * (lane & 1) + cc;
+            cp_async16_z(raw + key * 64 + 16 * c3k_chunk(key, ch), p.pk + (ok ? b * 64 + ch * 16 : 0), ok);
+            cp_async16_z(raw + 4096 + key * 64 + 16 * ch, p.pv + (ok ? b * 64 + ch * 16 : 0), ok);
+          }
+        }
+        {
+          const int kv = lane >> 4, key = 16 * warp + (lane & 15), kp = kp0 + key;
+          const bool ok = kp >= I.r.first && kp <= I.r.last;
+          const int64_t b = rowof(key, ok) * p.nkv + I.h;
+          cp_async8_z(raw + 8192 + kv * 512 + key * 8, (kv ? p.pvs : p.pks) + (ok ? b * 8 : 0), ok);
+        }
+      } else {
+      (void)rowof;
 #pragma unroll
       for (int u = 0; u < 4; ++u) {
         const int i = tid + u * ATT_WARPS * 32, kv = i >> 8, key = (i >> 2) & 63, ch = i & 3;
@@ -3367,6 +3428,7 @@ __global__ void __launch_bounds__(ATT_WARPS * 32, 2) attn_coop3_kernel(AttnArgs 
                                 : row0 + key * rstep;
         const int64_t b = row * p.nkv + I.h;
         cp_async8_z(raw + 8192 + kv * 512 + key * 8, (kv ? p.pvs : p.pks) + (ok ? b * 8 : 0), ok);
+      }
       }
       sti = sti + 1 == NST ? 0 : sti + 1;
       iv = c3_next<TREE>(I, p, base, hi);
@@ -3404,23 +3466,50 @@ __global__ void __launch_bounds__(ATT_WARPS * 32, 2) attn_coop3_kernel(AttnArgs 
   while (true) {
     const int kp0 = C.kp0, first = C.r.first, last = C.r.last, qpos = C.r.qpos;
     cp_async_wait<NST - 2>();
-    __syncthreads();  // sub-chunk landed; every warp is past the previous one (its stage, V buffer, red free)
-    pr.lap(0);
-    step_issue();
-    pr.lap(1);
+    if constexpr (R14) {
+      __syncwarp();  // (r14: this warp's lanes copied every byte it reads of the stage)
+      pr.lap(0);
+    } else {
+      __syncthreads();  // sub-chunk landed; every warp is past the previous one (its stage, V buffer, red free)
+      pr.lap(0);
+      step_issue();
+      pr.lap(1);
+    }
     const uint8_t* raw = smem + stc * COOP_RAWB;
     float* pf = reinterpret_cast<float*>(smem + stc * COOP_RAWB);  // (K codes: dead once K is in; reissued only
                                                                    // after the next top barrier)
     const bool dok = kp0 + dkey >= first && kp0 + dkey <= last;
-    {
+    uint32_t kf[2][D / 16][2];  // r14: the QK^T B fragments (ntile, k-step)
+    if constexpr (R14) {
+      const uint32_t sel = c3k_sel(t);
+#pragma unroll
+      for (int n = 0; n < 2; ++n) {
+        const int key = 16 * warp + 8 * n + g;
+        const uint2 s8 = *reinterpret_cast<const uint2*>(raw + 8192 + key * 8);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          const uint4 w = *reinterpret_cast<const uint4*>(raw + key * 64 + 16 * c3k_chunk(key, c));
+#pragma unroll
+          for (int hk = 0; hk < 2; ++hk) {  // k-step kk = 2 c + hk: words 4 c + 2 hk, + 1
+            const int kk = 2 * c + hk;
+            const uint32_t s2 = e4m3_bcast_bf16x2_hw(kk < 4 ? s8.x : s8.y, kk & 3);
+            uint32_t e0, e1;
+            e2m1x4_to_bf16x4_hw(__byte_perm(hk ? w.z : w.x, hk ? w.w : w.y, sel), e0, e1);
+            kf[n][kk][0] = bf16x2_mul(e0, s2);
+            kf[n][kk][1] = bf16x2_mul(e1, s2);
+          }
+        }
+      }
+      pr.lap(2);
+    } else {
       const uint4 cc[2] = {*reinterpret_cast<const uint4*>(raw + dkey * 64 + dhf * 32),
                            *reinterpret_cast<const uint4*>(raw + dkey * 64 + dhf * 32 + 16)};
       store_blocks<4>(&cc[0].x, *reinterpret_cast<const uint32_t*>(raw + 8192 + dkey * 8 + dhf * 4), dok, kb, dkey,
                       dhf * 8);
+      if constexpr (B2) __syncwarp();  // (r13: this warp's own key rows)
+      else __syncthreads();            // K in
+      pr.lap(2);
     }
-    if constexpr (B2) __syncwarp();  // (r13: this warp's own key rows)
-    else __syncthreads();            // K in
-    pr.lap(2);
     if (fresh) {
       fresh = false;
       sm_[0] = sm_[1] = -INFINITY;
@@ -3432,10 +3521,12 @@ __global__ void __launch_bounds__(ATT_WARPS * 32, 2) attn_coop3_kernel(AttnArgs 
 #pragma unroll
     for (int kk = 0; kk < D / 16; ++kk) {
       uint32_t r[4];
-      ldmatrix_x4(r, kb + swz(16 * warp + (mi >> 1) * 8 + mr, 2 * kk + (mi & 1)));
+      if constexpr (R14) r[0] = kf[0][kk][0], r[1] = kf[0][kk][1], r[2] = kf[1][kk][0], r[3] = kf[1][kk][1];
+      else ldmatrix_x4(r, kb + swz(16 * warp + (mi >> 1) * 8 + mr, 2 * kk + (mi & 1)));
       mma_bf16(sc[0], qa[kk][0], qa[kk][1], qa[kk][2], qa[kk][3], r[0], r[1]);
       mma_bf16(sc[1], qa[kk][0], qa[kk][1], qa[kk][2], qa[kk][3], r[2], r[3]);
     }
+    if constexpr (R14) pr.lap(2);
     const int kl = kp0 + ATT_KC - 1;
     const bool full = kp0 >= first && kl <= last && visible(qpos, kl, p.window) && visible(qpos, kp0, p.window);
     if constexpr (B2) {  // r13: 2 barriers a sub-chunk (see above)
@@ -3539,13 +3630,18 @@ __global__ void __launch_bounds__(ATT_WARPS * 32, 2) attn_coop3_kernel(AttnArgs 
         red[warp * 16 + g] = cmax[0];
         red[warp * 16 + g + 8] = cmax[1];
       }
-      __syncthreads();  // every warp's max is in; every warp is done reading K
+      __syncthreads();  // every warp's max is in; every warp is done reading K (r14: and the V tile, pf, the stage)
       pr.lap(3);
+      if constexpr (R14) {
+        step_issue();  // (r14: into the stage every warp finished one sub-chunk ago)
+        pr.lap(1);
+      }
       {
         const uint4 cc[2] = {*reinterpret_cast<const uint4*>(raw + 4096 + dkey * 64 + dhf * 32),
                              *reinterpret_cast<const uint4*>(raw + 4096 + dkey * 64 + dhf * 32 + 16)};
-        store_blocks<4>(&cc[0].x, *reinterpret_cast<const uint32_t*>(raw + 8704 + dkey * 8 + dhf * 4), dok, kb, dkey,
-                        dhf * 8);
+        const uint32_t vs = *reinterpret_cast<const uint32_t*>(raw + 8704 + dkey * 8 + dhf * 4);
+        if constexpr (R14) store_blocks_hw<4>(&cc[0].x, vs, dok, kb, dkey, dhf * 8);
+        else store_blocks<4>(&cc[0].x, vs, dok, kb, dkey, dhf * 8);
       }
       float mnew[2], alpha[2];
       bool live[2];

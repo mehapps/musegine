@@ -1553,6 +1553,54 @@ in `__host__ __device__` functions so CPU tests cover it. Startup captures every
     13-layer layer-major pools; 2-barrier phases: wait + barrier, issue, K dequant, QK^T + scores, V dequant +
     barrier, max + p + psum + P V, unit end).
 
+- **Decode attn r14** (coop3 decode attention toward the bandwidth; CPU-built, gate clean, not yet timed; window:
+  `window_dattn14.sh`, ncu: `sudo bash window_dattn14.sh ncu`; exact: `MG_ATTN_COOP3_R14=1` selects it, default 0 =
+  the r6 body, same bits).
+  - *Starting point*: 1M B = 1 step 14.2 ms, global decode attention ~3.7 ms of it (13 layers, ~1.07 TB/s of K / V);
+    1M B = 4 ~12 of 22.5 ms (~1.27 TB/s). At ~1.6 TB/s: ~2.5 / ~9.5 ms.
+  - *Limiter* (SASS of the r6 body + the r12b clock() profile; ncu not yet run on it): issue and latency, not bytes,
+    smem or tensor. Per 64-key sub-chunk a CTA takes ~6,600 cycles for ~1,500 instructions a warp (2 warps a
+    sub-partition: ~45% of issue slots), the bandwidth needs <= ~4,700. Of the loop's 1,765 instructions 525 are
+    LOP3 / PRMT / SHF, almost all the e2m1 prmt LUT (16 words a thread a sub-chunk), on the half-rate ALU pipe, and
+    they sit between 4 CTA barriers that serialize each CTA's phases. smem traffic (~90 KB a CTA a sub-chunk, ~21% of
+    the SM's 128 B / clock) and bf16 MMA (32 m16n8k16 a warp, ~25% of the measured 254 TF peak) have headroom. Not
+    the limiter either: occupancy (smem caps it at 2 CTAs: 3 x 9 KB ring + 16 KB tile = 45 KB), DRAM latency (the
+    wait phase is < 10%).
+  - *Fix* (attn.cuh `attn_coop3_kernel<..., R14>`):
+    1. sm_120a has `cvt.rn.bf16x2.e2m1x2` and `cvt.rn.bf16x2.e4m3x2` (F2FP.BF16.E2M1 / .E4M3.UNPACK_B, one
+       instruction per 2 elements); the prmt LUT took ~20 for 8. Both conversions are exact (every e2m1 / e4m3 value
+       is a bf16, -0 included), so the dequantized values and their bf16 products with the scale are the same bits
+       (common.cuh `e2m1x8_to_bf16x8_hw`, `e4m3_bcast_bf16x2_hw`, attn.cuh `store_blocks_hw`). gemm.cuh / vit.cuh
+       still use the LUT (not touched here).
+    2. Own-warp stages: warp w copies exactly the bytes of keys 16 w .. 16 w + 15 (K / V codes 2 x 16 B a lane, the
+       K and V scale words one a lane), which are the only raw bytes its lanes read (QK^T rows; the V dequant's
+       store_pages mapping). A stage is ready after the thread's cp.async wait + __syncwarp: the top barrier goes.
+       The issue of sub-chunk n + 2 moves behind barrier 1 of sub-chunk n, where every warp is past sub-chunk n - 1
+       (its V tile, pf, stage).
+    3. K straight to mma B fragments: lane (g, t), key 16 w + 8 n + g, k-step kk needs elements 16 kk + 2 t, + 1 and
+       + 8, + 9 = byte t of words 2 kk and 2 kk + 1 of the key's 64 B row: one prmt (index.h `c3k_sel`), two cvts,
+       two bf16 multiplies by scale kk (= block kk). The values ldmatrix read from the bf16 tile, in the same
+       registers, so each mma gets the same operands. K's 16 B chunks are xor-swizzled by (key >> 1) & 3
+       (`c3k_chunk`) so the 8 keys of an LDS.128 hit 8 bank groups. No K tile, no "K in" barrier.
+    4. The rest is the r6 body: row max through red, barrier 1, V dequant into the bf16 tile, p into pf (one expf a
+       score; r13's 4x expf is what made it slower), barrier 2, psum + P V by ldmatrix.trans. So partials == r6 ==
+       coop2 bit for bit: decode == prefill, verify == single, batched == alone and spec == plain hold.
+    Not taken: K scale folded into q (q x s rounds to bf16, and scaling after the mma changes the accumulation
+    order: not exact); packed half2 P V (P and V are bf16 MMA operands already; any other accumulation order breaks
+    the bits); 3 CTAs / SM (smem, not registers, caps it); producer warps + mbarriers (the issue is ~5 cp.async a
+    thread, now behind a barrier that already exists; extra warps cost registers).
+  - *Static counts* (sm_120a SASS, loop body): 1,765 -> 1,256 instructions, LOP3 + PRMT + SHF 525 -> 157, CTA
+    barriers 4 -> 2, LDSM 16 -> 8, STS 22 -> 14; registers 208 -> 200 (tree 207 -> 197), no spills, smem unchanged.
+  - *Expected* [e]: ~6,600 -> ~4,600-5,000 cycles a sub-chunk, 1.07 -> ~1.4-1.5 TB/s (DRAM caps it near 1.55):
+    1M B = 1 attention ~3.7 -> ~2.7-2.9 ms (step ~-0.8-1.0 ms, 6-7%), 1M B = 4 ~12 -> ~10-10.5 (step ~-1.5-2 ms),
+    128k B = 1 ~-0.1 ms. Long-context verify rows on coop3 gain the same per key.
+  - *Checks*: host_test `test_c3k` (register fragments == ldmatrix of the r6 tile per warp / lane / k-step over random
+    codes incl. -0, and the bank-group spread); matrix `r14:` rows (P auto / 1 / 2 / 3 / 7 / 40, second call, split
+    with coop, + verify kernel, layer-major, 128k / 512k / 1M and ragged B = 3 / 4, graph replay x3, tree rows) and
+    sanitizer memcheck + racecheck with every coop3 call on r14; `--bench-dattn` old / r6 / r14 per point (new == r6
+    == coop); `--attn-prof-decode` r6 vs r14 phases; `--ncu-target dattn1m | dattn512k4`; decode profile r6 vs r14;
+    window A tokens / batched / decode on r14.
+
 - **Decode r6** (plain B = 1 decode step toward its bytes; CPU-built, gate clean, not yet timed; window:
   `window_decode6.sh`; exact: prefetches are hints, `MG_XPF=0` restores r5's launches, same bits).
   - *Bytes.* A text decode step reads **14.91 GB** (§2 card fact 2), not 15.68: the 0.76 GB embedding table is read

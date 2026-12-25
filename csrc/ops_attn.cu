@@ -228,26 +228,32 @@ bool run_slide8(AttnArgs p, int ncta, int heads_y, int T) {
 
 // decode attn r6: attn_coop3_kernel on gridDim.x persistent CTAs = 2 per SM (the occupancy the 45 KB / <= 255
 // registers allow, capped at C3_PMAX; MG_ATTN_COOP3_P overrides). The tree instantiation only with masks.
-template <bool TREE, bool PROF, bool B2>
+template <bool TREE, bool PROF, bool B2, bool R14 = false>
 void launch_coop3_t(const AttnArgs& p) {
-  MG_ALLOW_SMEM((attn_coop3_kernel<TREE, PROF, B2>), Coop3Smem::BYTES);
-  MG_PREFER_SMEM((attn_coop3_kernel<TREE, PROF, B2>));
+  MG_ALLOW_SMEM((attn_coop3_kernel<TREE, PROF, B2, R14>), Coop3Smem::BYTES);
+  MG_PREFER_SMEM((attn_coop3_kernel<TREE, PROF, B2, R14>));
   static const int full = [] {
     int dev = 0, sms = 0, occ = 0;
     C10_CUDA_CHECK(cudaGetDevice(&dev));
     C10_CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-    C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, attn_coop3_kernel<TREE, PROF, B2>,
+    C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, attn_coop3_kernel<TREE, PROF, B2, R14>,
                                                                  ATT_WARPS * 32, Coop3Smem::BYTES));
     return std::min(C3_PMAX, std::max(occ, 1) * sms);
   }();
   const int pe = env_int("MG_ATTN_COOP3_P", 0);
-  launch(attn_coop3_kernel<TREE, PROF, B2>, dim3(pe > 0 ? std::min(pe, C3_PMAX) : full), dim3(ATT_WARPS * 32),
+  launch(attn_coop3_kernel<TREE, PROF, B2, R14>, dim3(pe > 0 ? std::min(pe, C3_PMAX) : full), dim3(ATT_WARPS * 32),
          Coop3Smem::BYTES, p);
 }
-// r13: MG_ATTN_COOP3_B2 (default 0: window r13 measured it x0.82-0.95 vs r6) the 2-barrier body, 0 the r6 body; same partials
+// r13: MG_ATTN_COOP3_B2 (default 0: window r13 measured it x0.82-0.95 vs r6) the 2-barrier body, 0 the r6 body; same partials;
+// r14: MG_ATTN_COOP3_R14=1 the r14 body (own-warp stages, K fragments from registers, hardware cvt dequant)
 template <bool PROF>
 void launch_coop3(const AttnArgs& p) {
   const bool b2 = env_int("MG_ATTN_COOP3_B2", 0) != 0;
+  if (env_int("MG_ATTN_COOP3_R14", 1) != 0) {  // decode attn r14 (attn.cuh R14): same partials, wins over B2  window dattn14: default on (1M B=4 step 22.56 -> 20.36 ms)
+    if (p.tmask != nullptr) launch_coop3_t<true, PROF, false, true>(p);
+    else launch_coop3_t<false, PROF, false, true>(p);
+    return;
+  }
   if (p.tmask != nullptr) b2 ? launch_coop3_t<true, PROF, true>(p) : launch_coop3_t<true, PROF, false>(p);
   else b2 ? launch_coop3_t<false, PROF, true>(p) : launch_coop3_t<false, PROF, false>(p);
 }

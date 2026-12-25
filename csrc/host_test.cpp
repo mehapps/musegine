@@ -236,6 +236,68 @@ static void mma_f8_emu(const uint32_t a[32][4], const uint32_t b[32][2], double 
       for (int k = 0; k < 32; ++k) d[i][n] += A[i][k] * B[k][n];
 }
 
+// decode attn r14: coop3's register-built QK^T B fragments (raw K in c3k_chunk order, byte_perm with c3k_sel, the
+// e2m1 pair of byte r, times scale kk) == the r6 body's (bf16 tile, non-trans ldmatrix_x4 at its row addresses), per
+// warp / lane / k-step; and every LDS.128 of 8 keys hits 8 distinct 16 B bank groups. -0 codes keep their sign bit.
+static uint32_t bf16_of(double v) {  // (exact values only)
+  float f = float(v);
+  uint32_t b;
+  std::memcpy(&b, &f, 4);
+  return b >> 16;
+}
+static void test_c3k() {
+  uint8_t code[64][64], sc[64][8], raw[64 * 64];
+  static uint8_t tile[64 * 256];
+  for (int k = 0; k < 64; ++k) {
+    for (int j = 0; j < 64; ++j) code[k][j] = rnd8();
+    for (int j = 0; j < 8; ++j) sc[k][j] = rnd_scale();
+    for (int ch = 0; ch < 4; ++ch) std::memcpy(raw + k * 64 + 16 * c3k_chunk(k, ch), &code[k][16 * ch], 16);
+    for (int d = 0; d < 128; ++d) {
+      const uint8_t c = uint8_t((code[k][d / 2] >> (4 * (d & 1))) & 15);
+      uint32_t b = bf16_of(e2m1_value(c) * e4m3_value(sc[k][d / 16]));
+      if (c >> 3) b |= 0x8000u;  // (bf16 multiply of -0 by a positive scale)
+      tile[k * 256 + 2 * d] = uint8_t(b), tile[k * 256 + 2 * d + 1] = uint8_t(b >> 8);
+    }
+  }
+  for (int w = 0; w < 4; ++w)
+    for (int kk = 0; kk < 8; ++kk) {
+      int off[32];
+      for (int m = 0; m < 4; ++m)
+        for (int r = 0; r < 8; ++r) off[8 * m + r] = (16 * w + (m >> 1) * 8 + r) * 256 + 16 * (2 * kk + (m & 1));
+      uint32_t ref[32][4];
+      ldmatrix_emu(tile, off, false, ref);
+      for (int L = 0; L < 32; ++L) {
+        const int g = L >> 2, t = L & 3;
+        for (int n = 0; n < 2; ++n) {
+          const int key = 16 * w + 8 * n + g;
+          const int base = key * 64 + 16 * c3k_chunk(key, kk / 2) + 4 * ((2 * kk) % 4);
+          uint32_t w2[2];
+          std::memcpy(w2, raw + base, 8);
+          const uint32_t pr = byte_perm(w2[0], w2[1], c3k_sel(t));
+          for (int r = 0; r < 2; ++r) {
+            uint32_t e[4];
+            e2m1x8_to_bf16x8((pr >> (8 * r)) & 255u, e);
+            uint32_t got = 0;
+            for (int h = 0; h < 2; ++h) {
+              const uint32_t eb = (e[0] >> (16 * h)) & 0xFFFFu;
+              uint32_t b = bf16_of(bf16_bits(eb) * e4m3_value(sc[key][kk]));
+              if (eb >> 15) b |= 0x8000u;
+              got |= b << (16 * h);
+            }
+            CHECK(got == ref[L][2 * n + r], "c3k w %d kk %d lane %d n %d r %d: %08x vs %08x", w, kk, L, n, r, got,
+                  ref[L][2 * n + r]);
+          }
+        }
+      }
+    }
+  for (int k0 = 0; k0 < 64; k0 += 8)
+    for (int c = 0; c < 4; ++c) {
+      int seen = 0;
+      for (int g = 0; g < 8; ++g) seen |= 1 << (((k0 + g) * 64 + 16 * c3k_chunk(k0 + g, c)) / 16 % 8);
+      CHECK(seen == 255, "c3k bank groups keys %d.. chunk %d: %02x", k0, c, seen);
+    }
+}
+
 // the attn_prefill8 kernel's fragment flow on one 64-key sub-chunk: S = Q K^T (Q regs, swz8 K, non-trans ldmatrix)
 // and O = P V (P bytes packed from the S accumulator layout, swz8 V, trans ldmatrix + f8_vfrag, f8_o_col) == direct
 static void test_f8_attn() {
@@ -656,6 +718,7 @@ int main(int argc, char** argv) {
     test_f8_state_layout();
     test_slots();
     test_c3();
+    test_c3k();
     test_gp();
     test_xpf();
     std::printf(fails ? "%d failures\n" : "ok\n", fails);

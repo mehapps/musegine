@@ -59,6 +59,29 @@ __device__ __forceinline__ void e2m1x8_to_f16x8(uint32_t w, uint32_t h[4]) {
       : "=r"(h[0]), "=r"(h[1]), "=r"(h[2]), "=r"(h[3]) : "r"(w));
 }
 
+// decode attn r14: the same with the sm_120a bf16 cvt (one F2FP.BF16.E2M1.UNPACK_B per byte), exact: == index.h
+// e2m1x8_to_bf16x8's LUT bit for bit (every e2m1 value, -0 included, is a bf16)
+__device__ __forceinline__ void e2m1x8_to_bf16x8_hw(uint32_t w, uint32_t h[4]) {
+  asm("{\n .reg .b8 b0, b1, b2, b3;\n mov.b32 {b0, b1, b2, b3}, %4;\n"
+      " cvt.rn.bf16x2.e2m1x2 %0, b0;\n cvt.rn.bf16x2.e2m1x2 %1, b1;\n"
+      " cvt.rn.bf16x2.e2m1x2 %2, b2;\n cvt.rn.bf16x2.e2m1x2 %3, b3;\n}"
+      : "=r"(h[0]), "=r"(h[1]), "=r"(h[2]), "=r"(h[3]) : "r"(w));
+}
+// bytes 0 and 1 of w (e2m1 pairs) -> 2 bf16x2
+__device__ __forceinline__ void e2m1x4_to_bf16x4_hw(uint32_t w, uint32_t& lo, uint32_t& hi) {
+  asm("{\n .reg .b8 b0, b1, b2, b3;\n mov.b32 {b0, b1, b2, b3}, %2;\n"
+      " cvt.rn.bf16x2.e2m1x2 %0, b0;\n cvt.rn.bf16x2.e2m1x2 %1, b1;\n}"
+      : "=r"(lo), "=r"(hi) : "r"(w));
+}
+// e4m3 byte b of s -> bf16x2 (v, v), exact: == bf16x2_bcast(e4m3_to_f32(byte)) (e4m3 values are bf16 values); the
+// byte is doubled first, so the cvt's half order does not matter
+__device__ __forceinline__ uint32_t e4m3_bcast_bf16x2_hw(uint32_t s, int b) {
+  uint32_t r;
+  const uint32_t x = __byte_perm(s, 0u, uint32_t(b) * 0x11u);
+  asm("{\n .reg .b16 l, h;\n mov.b32 {l, h}, %1;\n cvt.rn.bf16x2.e4m3x2 %0, l;\n}" : "=r"(r) : "r"(x));
+  return r;
+}
+
 // e2m1 code (4 bits) -> fp32 value, exact
 __device__ __forceinline__ float e2m1_dev(uint32_t c) {
   uint32_t i = c & 7, bits = i == 0 ? 0u : (i == 1 ? 0x3F000000u : (((i >> 1) + 126u) << 23) | ((i & 1u) << 22));
