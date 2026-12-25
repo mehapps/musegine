@@ -41,6 +41,7 @@ services:
       MG_EDIT: ${MG_EDIT-/models/edit/abliteration_edit.safetensors}   # the uncensored edit; MG_EDIT= for stock
       MG_DRAFTER: /models/drafter
       MG_SPEC: ${MG_SPEC:-1}
+      MG_SPEC_MAXB: ${MG_SPEC_MAXB:-8}       # window spec9: at 8 decoding rows plain is ~714 tok/s vs spec ~614 (same outputs)
       MG_SLOTS: ${MG_SLOTS:-8}               # window B ran (and soaked) 8 slots: B8 487 tok/s, VRAM floor 1.75 GiB
       MG_CHUNK: ${MG_CHUNK:-2040}            # window P3: prefill attention 1.29-1.31x vs 2048
       MG_ATTN_FP8: ${MG_ATTN_FP8:-1}         # fp8 prefill attention: passes kl8 + kl8long 16k/64k/128k + needles + copy (12-20)

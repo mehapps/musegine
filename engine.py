@@ -549,6 +549,7 @@ def fmt_steps(s):
 
 
 EARLY_EXTEND = os.environ.get('MG_EARLY_EXTEND', '0') != '0'  # spec r6 (Engine._early_extend); 0 = extend after the feed  (window spec6b: no gain, off)
+SPEC_MAXB = int(os.environ.get('MG_SPEC_MAXB', '0'))  # 0 = always; N = plain decode when >= N rows decode (plain B8 693 vs spec ~600 tok/s)
 
 
 def _ext_key(items):
@@ -922,7 +923,7 @@ class Engine(ea.Engine):
         plans, want = [], []
         for r in dec:
             sp, plan = r._sp, None
-            if sp is not None and len(r.pending) == 1:
+            if sp is not None and len(r.pending) == 1 and not (SPEC_MAXB and len(dec) >= SPEC_MAXB):
                 left = min(r.max_tokens - len(r.out), len(r._s.tbl.pages) * kvpool.PAGE - r._n)
                 sp.ctx = r._n  # (verify costs grow with context: spec.verify_cost)
                 # decode r4: 31 nodes at B = 1 while the 32-row verify is cheap enough, else 15 (spec.tree_size)
@@ -939,7 +940,7 @@ class Engine(ea.Engine):
                 s = r._s
                 if go and s.dring is not None and s.dn == r._n:
                     want.append((len(plans), (s, r.pending[0], r.sp.temperature, r.sp.seed, len(r.out))))
-            elif sp is not None:  # (an injected tool-search output runs first: no drafts this step)
+            elif sp is not None:  # (an injected tool-search output runs first, or MG_SPEC_MAXB: no drafts this step)
                 sp.look.extend(r.pending)
                 sp.last = sp.tree = sp.gram = None
             plans.append(plan)
