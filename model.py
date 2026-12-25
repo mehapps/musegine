@@ -32,6 +32,7 @@ import torch
 import kvpool
 import mega
 import ref
+import sparse
 import spec
 from tests import kref
 
@@ -192,6 +193,30 @@ def _restore(ring, win, P):
     me.ops.ring_window_copy(ring, win.contiguous(), P, 1)
 
 
+def _tile_starts(d):
+    """First score tile of every unit row of a descriptor block, skipped rows (0 candidates) included: the kernel's
+    binary search needs them nondecreasing."""
+    t = -(-d[:, sparse.SD_NC] // sparse.PT)
+    d[:, sparse.SD_T0] = np.cumsum(t) - t
+
+
+def sparse_units(g, ps, cf, kmax=None):
+    """Sparse global attention units of a row group (ARCHITECTURE §6 "sparse global attention", sparse.py):
+    [((r0, r1), Plan or None)] over its rows, or None when no unit is sparse (the dense path, untouched). A decode
+    group (buffered) has a unit per row (positions ps; its rows read keys up to kmax, default the last position); a
+    prefill group QB-row units cut at absolute positions, its chunk starting at ps[0]."""
+    if not cf.on:
+        return None
+    p = [int(v) for v in ps]
+    km = p[-1] if kmax is None else kmax
+    if getattr(g, 'buffered', False):
+        out = [((r, r + 1), sparse.plan(v, v, v, km, cf)) for r, v in enumerate(p)]
+    else:
+        out = [((a, b), sparse.plan(p[a], p[b - 1], p[0], p[b - 1], cf))
+               for a, b in sparse.eager_units(p[0], len(p), cf.qb)]
+    return out if any(pl is not None for _, pl in out) else None
+
+
 def tree_move(seq, p0, moves):
     """Tree spec, after acceptance: the kept rows' K / V from their storage positions to their path positions, moves
     [(src offset, dst offset)] from p0 (src > dst, each dst below every later src, so one gather then one scatter per
@@ -209,6 +234,9 @@ def tree_move(seq, p0, moves):
     ds = t[dst // kvpool.PAGE] * kvpool.PAGE + dst % kvpool.PAGE
     for n in ('k', 'ks', 'v', 'vs'):
         pool.set_slot_rows(n, ds, pool.slot_rows(n, ss))
+    if getattr(pool, 'on_pages', None) and getattr(seq.tbl, 'pages', None) is not None:  # sparse: moved-into pages
+        lo, hi = p0 + min(b for _, b in moves), p0 + max(b for _, b in moves) + 1
+        pool.on_pages([(seq.tbl.pages[i], nv) for i, nv in sparse.touched(lo, hi - lo)])
 
 
 class Model:
@@ -325,6 +353,7 @@ class Model:
         acc = kref.gemm_w4a16(h, *self._nv(*qkvg))
         del h
         att = torch.empty(len(x), d.nh * d.hd, dtype=BF)
+        sp = sparse.cfg() if glob else None
         for g, s, ps, (cos, sin) in zip(groups, sl, pos, cs):
             q, k, v, gate = kref.qkvg_epilogue(acc[s], d.nh, d.nkv, d.hd, d.qk_scale, d.eps,
                                                None if glob else cos, None if glob else sin)
@@ -335,6 +364,36 @@ class Model:
                 kk, vv, kp = self._sliding_kv(g.seq, self.sliding[i], ps, k, v)
                 win = d.window
             f8 = kref.attn_fp8_mode() if glob and not getattr(g, 'buffered', False) else 0  # (the CUDA eager rows)
+            if glob and (units := sparse_units(g, ps, sp)) is not None:  # sparse global attention
+                km = kref.sparse_summary(kk[:max(pl.rs for _, pl in units if pl) * sparse.PAGE])
+                for (r0, r1), pl in units:
+                    qr, pr, gr = q[r0:r1], ps[r0:r1], gate[r0:r1]
+                    if pl is None:
+                        kx, vx, kq = kk, vv, kp
+                    else:
+                        qv = kref.sparse_pool(qr, sparse.sub_rows(r1 - r0, sp))
+                        ub = kref.sparse_scores(qv, km[pl.ns:pl.rs], sp.score)
+                        if sp.heads:  # (sparse r3: each kv head its own pages, the same key count)
+                            idx = kref.sparse_pick(ub, pl.k, d.nkv)
+                            ix = torch.stack([torch.cat([torch.arange(a, b) for a, b in
+                                                         sparse.key_index(pl, idx[h], int(pr[-1]))])
+                                              for h in range(d.nkv)], 1)
+                            hh = torch.arange(d.nkv)
+                            kx, vx = kk[ix, hh], vv[ix, hh]
+                        else:
+                            idx = kref.sparse_pick(ub, pl.k)
+                            ix = torch.cat([torch.arange(a, b) for a, b in sparse.key_index(pl, idx, int(pr[-1]))])
+                            kx, vx = kk[ix], vv[ix]
+                        kq, pr = torch.arange(len(ix)), pr - pl.D
+                    if f8:
+                        o = kref.attn_prefill_fp8(qr, pr, kx.to(BF), vx.to(BF), kq, gate=gr, G=G_GLOBAL, qk8=f8 == 1,
+                                                  fast=kref.attn_fp8_fast(), i8=kref.attn_fp8_i8(),
+                                                  fast_pv=kref.attn_fp8_fast_pv(), poly=kref.attn_fp8_poly(),
+                                                  cr=kref.attn_fp8_cr())
+                    else:
+                        o = kref.attention(qr, pr, kx, vx, kq, gate=gr)
+                    att[s][r0:r1] = o.reshape(r1 - r0, -1)
+                continue
             if not glob and kref.attn_slide8() and not getattr(g, 'buffered', False):  # cold prefill r11
                 att[s] = kref.attn_prefill_fp8(q, ps, kk.to(BF), vv.to(BF), kp, gate=gate, G=G_SLIDING, fast=True,
                                                window=win).reshape(len(ps), -1)
@@ -492,6 +551,7 @@ def verify_rows(W):
 
 
 J_SLIDING = 6                               # key groups a sliding decode CTA spans: 2047 + 31 keys over 512-key splits
+SP_NCMAX = 8192                              # candidate pages a sparse unit may score (csrc/sparse.cuh SP_NCMAX)
 J_DENSE = 64                                # global key groups per row the decode partials hold at a full bucket
 #                                           (256k keys); a step with a longer row attends one request at a time
 NT_BUCKETS = (8, 16, 32, 64)                # decode GEMM n-tile buckets (csrc/ops_gemm.cu nt_of)
@@ -527,6 +587,8 @@ DISPATCH = {
     'selector_top': 'topk_rows', 'codebook_scores': 'codebook_scores',
     # drafter r2 (fused round pieces; the drafter_residual_norm / drafter_qk / walk arithmetic above)
     'drafter_walk': 'drafter_walk', 'drafter_residual_norm+copy': 'drafter_resnorm', 'drafter_qk x3': 'drafter_qkv_post',
+    # sparse global attention (MG_SPARSE)
+    'sparse_summary': 'kv_summary', 'sparse_pool+scores+pick': 'sparse_select',
 }
 
 
@@ -683,7 +745,9 @@ class Cuda:
         self.g12 = self.prow == 8 and os.environ.get('MG_ATTN_FP8', '0') == '1' and \
             os.environ.get('MG_ATTN_FP8X') == '18'
         self.n12 = 0
-        self.graphs, self.failed, self.ws = {}, {}, None
+        self.graphs, self.sgraphs, self.failed, self.ws = {}, {}, {}, None
+        self.sp = self.sp_dec = False
+        self.sp_calls = None
         self.replays = self.eager = 0  # (counters: graph replays / eager steps)
         self.dr = self.dtaps = None    # (the DFlash-2 drafter, when attached: load_drafter / attach_drafter)
         self.dgraphs, self.egraphs = {}, {}
@@ -836,7 +900,23 @@ class Cuda:
                      for w in BUCKETS_W if w <= W or w == self.wide}  # one request's decode CTAs (the per-request path)
         self.rc0 = {w: torch.arange(w, dtype=torch.int32, device=dev) // verify_rows(w) for w in self.cta1}
         # page tables: [0, slots) decode buffer rows, slots = trash (zeros: page 0), then E eager rows
-        self.tbl32 = z(slots + 1 + self.E, pool.n, dt=torch.int32)
+        # sparse global attention (MG_SPARSE at load; sparse.py): + virtual table rows (decode rows, then eager units)
+        self.sp = sparse.cfg().on
+        self.nue = T // 8 + 2 * self.E if self.sp else 0  # eager units (MG_SPARSE_QB >= 8)
+        self.vt0 = slots + 1 + self.E
+        self.tbl32 = z(slots + 1 + self.E + (2 * (self.tdec + self.nue) if self.sp else 0), pool.n, dt=torch.int32)  # (2 a
+        # unit: one per kv head under MG_SPARSE_HEADS)
+        if self.sp:
+            self.nsum = 2 * self.bmax + T // kvpool.PAGE + 2 * self.E + 2  # pages a step writes (summary list)
+            self.km = z(pool.n, kvpool.G, d.nkv, 2, d.hd, dt=BF)  # per-page K min / max (kv_summary)
+            nq = self.tdec + sparse.SUBMAX * self.nue  # pooled-query slots: a decode row each, <= SUBMAX an eager unit
+            self.sp_qv = z(nq, d.nh, d.hd)
+            self.sp_hm = z(nq, d.nh, dt=torch.int32)
+            wd = max(W, self.wide)
+            # candidate scores: decode block, eager units (decode rows past it stay dense: shared-prefix rows can score
+            # more than the pool's pages)
+            self.sp_sc = (z(4 * wd * pool.n), z(2 * self.nue * pool.n))  # (x 2: per-kv-head scores)
+            pool.on_pages = self.summarize
         # (decode attn r7: a layer-major pool goes to the ops as [pages, G, PAGE, NKV, b]: the 5-d shape selects it)
         self.pages = tuple(kvpool._u8(pool.t[n]) if pool.lmaj else
                            kvpool._u8(pool.t[n]).view(-1, kvpool.G, kvpool.NKV, pool.t[n].shape[-1])
@@ -845,7 +925,8 @@ class Cuda:
         if self.g12:
             self.ncp += T // 12 + 1 + self.E               # (+ the 12-row global table behind them, r13)
         self.ndec = max(self.bmax * max(w for w in BUCKETS_W if w <= W), self.wide)  # decode CTAs (<= one per row)
-        n = len(self.META) * T + 4 * (self.ncp + self.ndec)
+        self.META = Cuda.META + (('vpos', 'vrst') if self.sp else ())
+        n = self._views(None)
         self.h_meta = torch.zeros(n, dtype=torch.int32, pin_memory=self.gpu)
         self.d_meta = torch.zeros(n, dtype=torch.int32, device=dev)
         self.hm, self.dm = self._views(self.h_meta.numpy()), self._views(self.d_meta)
@@ -854,16 +935,31 @@ class Cuda:
         return self.tbl32[:slots]
 
     def _views(self, a):
+        """Named views of the meta buffer a (None: its size in int32). Regions after the per-row arrays start on 16
+        bytes: the attention kernels read CTA tables as int4 (window sparse r2: a 14-int descriptor block put the
+        sparse calls' CTA table 8 bytes off and every sparse prefill call faulted)."""
         T, k = self.tmax, len(self.META)
+        al = lambda x: -(-x // 4) * 4  # noqa: E731
+        regs, o = [('cta_pre', 4 * self.ncp, (self.ncp, 4)), ('cta_dec', 4 * self.ndec, (self.ndec, 4))], k * T
+        if self.sp:  # sparse: unit descriptors (decode rows | eager units, each block + its tile-count row), the
+            nd, ne, SD = self.tdec + 1, self.nue + 1, sparse.SD  # summary list, the eager sparse calls' CTA tables
+            regs += [('sdd', SD * nd, (nd, SD)), ('sde', SD * ne, (ne, SD)), ('sum', 2 * self.nsum, (self.nsum, 2)),
+                     ('csp', 4 * self.ncp, (self.ncp, 4))]
+        at = {}
+        for name, cnt, shape in regs:
+            o = al(o)
+            at[name] = (o, cnt, shape)
+            o += cnt
+        if a is None:
+            return al(o)
         v = {n: a[i * T:(i + 1) * T] for i, n in enumerate(self.META)}
         i = self.META.index('tmk')  # spec r8: 64-bit ancestor masks (64-row trees) over the tmk + tmh rows
         assert self.META[i + 1] == 'tmh' and (i * T) % 2 == 0
         tm = a[i * T:(i + 2) * T]
         v['tmk'] = tm.view(np.int64) if isinstance(tm, np.ndarray) else tm.view(torch.int64)
         del v['tmh']
-        o = k * T
-        v['cta_pre'] = a[o:o + 4 * self.ncp].reshape(self.ncp, 4)
-        v['cta_dec'] = a[o + 4 * self.ncp:o + 4 * (self.ncp + self.ndec)].reshape(self.ndec, 4)
+        for name, (o, cnt, shape) in at.items():
+            v[name] = a[o:o + cnt].reshape(shape)
         return v
 
     def bytes(self):
@@ -973,10 +1069,93 @@ class Cuda:
             hm['rcta'][s] = k0 + np.arange(W) // rr
             hm['cta_dec'][k0:k0 + W // rr] = [(j * W + r, j * W + r + rr, j * W, (j + 1) * W)
                                               for r in range(0, W, rr)]
+        if self.sp:
+            self._sp_fill(eg, dg, spans, off, B, W)
         self.d_meta.copy_(self.h_meta, non_blocking=True)
         if self.meta_ev is not None:
             self.meta_ev.record()
         return off, len(ctas), spans, split
+
+    def summarize(self, items):
+        """kvpool.on_pages: page summaries of pages written outside a step (SSD loads, tree moves), items [(page id,
+        valid slots from the page start)]."""
+        items = [(int(p), int(n)) for p, n in items if p > 0 and n > 0]
+        if items:
+            ids = torch.tensor(items, dtype=torch.int32).to(self.dev)
+            self.ops.kv_summary(self.pages[0], self.pages[1], ids, self.km)
+
+    def _sp_fill(self, eg, dg, spans, off, B, W):
+        """Sparse global attention meta (sparse.py; ARCHITECTURE §6 "sparse global attention"): virtual positions /
+        table rows of every row (vpos / vrst: the real ones for dense rows), unit descriptors of the decode block (a
+        row each, fixed slots: graph-safe) and of the eager units, the eager rows' attention calls (<= 4 units a call:
+        the fp8 kernel's kvs table), and the pages this step writes (kv_summary after the step)."""
+        hm, cf = self.hm, sparse.cfg()
+        T = off + B * W
+        hm['vpos'][:T] = hm['pos'][:T]
+        hm['vrst'][:T] = hm['rst'][:T]
+        sm, ns = hm['sum'], 0
+        sm[:] = 0
+
+        def pages_of(g, p0, n):
+            nonlocal ns
+            pg = getattr(g.seq.tbl, 'pages', None)  # (synthetic timing groups carry only a device table)
+            for i, nv in sparse.touched(p0, n) if pg is not None else ():
+                if ns < self.nsum and i < len(pg):
+                    sm[ns] = (pg[i], nv)
+                    ns += 1
+
+        def unit(desc, u, r0, n, trow, pl, out, slot, soff, cap):  # (first tiles: _tile_starts below)
+            if pl is None or pl.nc > SP_NCMAX or soff + (1 + cf.heads) * pl.nc > cap:  # (dense: real table / positions)
+                return None
+            desc[u] = (r0, n, trow, pl.ns, pl.nc, pl.k, pl.rs, pl.re, out, soff, 0, slot, sparse.sub_rows(n, cf),
+                       cf.score, int(cf.heads))
+            hm['vpos'][r0:r0 + n] -= pl.D
+            hm['vrst'][r0:r0 + n] = ~out if cf.heads else out  # (per kv head: rows out, out + 1; index.h tbl_row)
+            return pl
+
+        dd, de = hm['sdd'], hm['sde']
+        dd[:] = 0
+        soff, self.sp_dec = 0, False
+        for j, g in enumerate(dg):
+            n, p0 = len(g.hids), g.pos0
+            pages_of(g, p0, n)
+            if not cf.on or p0 + n < cf.frm or verify_rows(W) != 1:  # (multi-row CTAs read their first row's table)
+                continue
+            for r in range(n):
+                row = off + j * W + r
+                p = int(hm['pos'][row])
+                pl = unit(dd, j * W + r, row, 1, j, sparse.plan(p, p, p, p0 + n - 1, cf), self.vt0 + 2 * (j * W + r),
+                          j * W + r, soff, len(self.sp_sc[0]))
+                if pl is not None:
+                    soff, self.sp_dec = soff + (1 + cf.heads) * pl.nc, True
+        _tile_starts(dd[:B * W])
+        dd[B * W, 0] = -(-dd[:B * W, sparse.SD_NC] // sparse.PT).sum()  # (the bucket's block: B W rows + tiles)
+        de[:] = 0
+        self.sp_calls, units, soff, nu, qs = None, [], 0, 0, self.tdec
+        for e, (g, (o, n)) in enumerate(zip(eg, spans)):
+            pages_of(g, g.pos0, n)
+            for r0, r1 in sparse.eager_units(g.pos0, n, cf.qb) if cf.on else ():  # (all groups: calls cover all rows)
+                pl = sparse.plan(g.pos0 + r0, g.pos0 + r1 - 1, g.pos0, g.pos0 + r1 - 1, cf) if nu < self.nue else None
+                pl = unit(de, nu, o + r0, r1 - r0, self.slots + 1 + e, pl, self.vt0 + 2 * (self.tdec + nu), qs, soff,
+                          len(self.sp_sc[1]))
+                if pl is not None:
+                    soff, nu, qs = soff + (1 + cf.heads) * pl.nc, nu + 1, qs + -(-(r1 - r0) // sparse.sub_rows(r1 - r0, cf))
+                units.append((o + r0, o + r1, g.pos0 + r1 - (pl.D if pl else 0)))
+        self.sp_nue = nu
+        _tile_starts(de[:nu])
+        de[nu, 0] = -(-de[:nu, sparse.SD_NC] // sparse.PT).sum()
+        if nu:  # eager calls: consecutive units, <= 4 a call (kvs), CTAs of prow rows rebased to the call's first row
+            self.sp_calls, c = [], 0
+            for k in range(0, len(units), 4):
+                grp = units[k:k + 4]
+                a, b = grp[0][0], grp[-1][1]
+                c0 = c
+                for u0, u1, _ in grp:
+                    for t in range(u0, u1, self.prow):
+                        hm['csp'][c] = (t - a, min(t + self.prow, u1) - a, u0 - a, u1 - a)
+                        c += 1
+                kvs = torch.tensor([(u0 - a, keys) for u0, _, keys in grp], dtype=torch.int32)
+                self.sp_calls.append((a, b, c0, c, kvs))
 
     def _var(self, name, T):
         if T > 64:
@@ -1021,8 +1200,9 @@ class Cuda:
             ext = dict(rows=rows, taps=want_taps if own else [], groups=groups,
                        media=[(rows[id(g)][0], g.media) for g in eg if g.media is not None])
         self.last, self.last_T = (B, W, off), T
-        g_ = self.graphs.get((B, W)) if not eg and ext is None and not split else None
-        mg = self.mega if g_ is not None and (B, W) == (1, 1) and mega.fits(dg) else None
+        sp = self.sp and self.sp_dec  # (sparse decode rows: the bucket's sparse graph)
+        g_ = (self.sgraphs if sp else self.graphs).get((B, W)) if not eg and ext is None and not split else None
+        mg = self.mega if g_ is not None and not sp and (B, W) == (1, 1) and mega.fits(dg) else None
         self.mark('v0')
         if mg is not None:  # (the megakernel step: the same ops, bit for bit, as one persistent kernel)
             mg.graph.replay() if mg.graph is not None else mg.step()
@@ -1031,7 +1211,7 @@ class Cuda:
             g_.replay()
             self.replays += 1
         else:
-            self._run(T, off, B, W, nctap, ext, split)
+            self._run(T, off, B, W, nctap, ext, split, sp)
             self.eager += 1
         self.mark('v1')
         if not own:  # taps = views of the tap buffer rows (the drafter's extend reads them in place)
@@ -1059,9 +1239,10 @@ class Cuda:
                             self._var('lm_head', len(x)))
         return out
 
-    def _run(self, T, off, B, W, nctap, ext, split=False):
+    def _run(self, T, off, B, W, nctap, ext, split=False, sp=False):
         """The step's ops (graph-capturable when ext is None: shapes and buffers depend only on (T, off, B, W)).
-        split: the decode block's global attention runs one request at a time with all jg key groups (eager)."""
+        split: the decode block's global attention runs one request at a time with all jg key groups (eager).
+        sp: the decode block's global attention goes through its sparse selection (virtual tables / positions)."""
         o, d, ws = self.ops, self.d, self.ws
         ids, pos, rsr, rst, flg = (self.dm[k][:T] for k in ('ids', 'pos', 'rsr', 'rst', 'flg'))
         # (decode block rows only: tmk[s]; W = 1 buckets never hold a tree, so their attention keeps the plain kernels)
@@ -1074,11 +1255,6 @@ class Cuda:
         s = slice(off, T)
         cta_p, cta_d, rc = self.dm['cta_pre'][:nctap], self.dm['cta_dec'][:B * (W // verify_rows(W))], \
             self.dm['rcta'][off:T]
-        cta_g = self.dm['cta_pre'][nctap:nctap + self.n12] if self.n12 else cta_p  # (r13: 12-row global CTAs)
-        J = self.jg if split else self.jb.get((B, W), self.jg)
-        R_ = W if split else BW  # rows per global decode attention call
-        po_g = ws['po'][:R_ * d.nh * J * d.hd].view(R_, d.nh, J, d.hd)
-        pm_g = ws['pm'][:R_ * d.nh * J * 2].view(R_, d.nh, J, 2)
         po_s = ws['po'][:BW * d.nh * J_SLIDING * d.hd].view(BW, d.nh, J_SLIDING, d.hd)
         rws = acc[:off] if self.prow == 8 else None  # eager attention row states (acc is dead after qkvg_post)
         pm_s = ws['pm'][:BW * d.nh * J_SLIDING * 2].view(BW, d.nh, J_SLIDING, 2)
@@ -1107,23 +1283,7 @@ class Cuda:
                 gi = self.m.gidx[i]
                 qpost(acc, d.nh, d.nkv, d.qk_scale, d.eps, None, pos, rst, flg, q, gate, None, 0, pk, pks, pv,
                       pvs, tbl, gi, None, None, None, None, None, None, None, None)
-                if off:
-                    o.attention(q[:off], gate[:off], att[:off], pos[:off], rst[:off], cta_g, d.nkv, self.scale, 0,
-                                G_GLOBAL, ATTN_GLOBAL, pk, pks, pv, pvs, tbl, gi, None, 0, None, None, None, None,
-                                None, None, None, None, rws, 0, None, self.kvs if rws is not None else None)
-                if B and not split:
-                    o.attention(q[s], gate[s], att[s], pos[s], rst[s], cta_d, d.nkv, self.scale, 0, G_GLOBAL,
-                                ATTN_GLOBAL, pk, pks, pv, pvs, tbl, gi, None, 0, None, None, None, None, None, po_g,
-                                pm_g, rc, None,
-                                attn_sel(coop2_from(self.c2, B * (W // verify_rows(W))), W, self.vmma),
-                                tmk[s] if tmk is not None else None)
-                for j in range(B if split else 0):  # (rows are independent: same bits as the batched call)
-                    r = slice(off + j * W, off + (j + 1) * W)
-                    o.attention(q[r], gate[r], att[r], pos[r], rst[r], self.cta1[W], d.nkv, self.scale, 0, G_GLOBAL,
-                                ATTN_GLOBAL, pk, pks, pv, pvs, tbl, gi, None, 0, None, None, None, None, None, po_g,
-                                pm_g, self.rc0[W], None,
-                                attn_sel(coop2_from(self.c2, W // verify_rows(W)), W, self.vmma),
-                                tmk[r] if tmk is not None else None)
+                self._gattn(gi, T, off, B, W, nctap, split, sp, tmk)
             else:
                 li = self.m.sliding[i]
                 qpost(acc, d.nh, d.nkv, d.qk_scale, d.eps, self.inv, pos, rsr, flg, q, gate, rings, li, None,
@@ -1164,6 +1324,8 @@ class Cuda:
                     if g.taps is None or g.taps.shape[0] != n:
                         g.taps = torch.empty(n, len(TAP_LAYERS), d.H, device=self.dev)
                     g.taps[:, TAP_LAYERS.index(i)] = x[r0:r0 + n]
+        if self.sp:  # sparse: summaries of the pages this step wrote (every global layer), for later selections
+            o.kv_summary(pk, pks, self.dm['sum'], self.km)
         if B:  # h = final norm of every row (fused into the last post-norm): the decode block's logits
             o.gemm_w4a16(self.lm[0], self.lm[1], h[s], self.lm[2], d.softcap, EPI_SOFTCAP, None,
                          self.logits_buf[:BW], self._var('lm_head', BW))
@@ -1188,6 +1350,54 @@ class Cuda:
                     g.out = lg[a0:a0 + k]
 
     # ---------------------------------------------------------------------------------------------- graphs
+    def _gattn(self, gi, T, off, B, W, nctap, split, sp, tmk):
+        """One global layer's attention of the step (after its qkvg_post): the eager rows (dense, or the sparse units'
+        selection + calls), then the decode block (sparse: its selection on virtual tables / positions; split: one
+        request at a time). Its own method so the matrix drives it on a real attached backend (tests/gpu_kernels.py
+        'sparse engine shapes')."""
+        o, d, ws = self.ops, self.d, self.ws
+        pos, rst = self.dm['pos'][:T], self.dm['rst'][:T]
+        gpos, grst = (self.dm['vpos'][:T], self.dm['vrst'][:T]) if sp else (pos, rst)
+        q, gate, att, acc = (ws[k][:T] for k in ('q', 'gate', 'att', 'acc'))
+        s, BW = slice(off, T), B * W
+        cta_p, cta_d, rc = self.dm['cta_pre'][:nctap], self.dm['cta_dec'][:B * (W // verify_rows(W))], \
+            self.dm['rcta'][off:T]
+        cta_g = self.dm['cta_pre'][nctap:nctap + self.n12] if self.n12 else cta_p  # (r13: 12-row global CTAs)
+        J = self.jg if split else self.jb.get((B, W), self.jg)
+        R_ = W if split else BW  # rows per global decode attention call
+        po_g = ws['po'][:R_ * d.nh * J * d.hd].view(R_, d.nh, J, d.hd)
+        pm_g = ws['pm'][:R_ * d.nh * J * 2].view(R_, d.nh, J, 2)
+        rws = acc[:off] if self.prow == 8 else None  # eager attention row states (acc is dead after qkvg_post)
+        pk, pks, pv, pvs = self.pages
+        tbl = self.tbl32
+        if off and self.sp and self.sp_calls:  # sparse eager units (_sp_fill)
+            vpos, vrst = self.dm['vpos'][:T], self.dm['vrst'][:T]
+            o.sparse_select(q, self.dm['sde'][:self.sp_nue + 1], tbl, self.km, gi, self.sp_qv, self.sp_hm,
+                            self.sp_sc[1], 0)
+            for a_, b_, c0, c1, kvs in self.sp_calls:
+                o.attention(q[a_:b_], gate[a_:b_], att[a_:b_], vpos[a_:b_], vrst[a_:b_], self.dm['csp'][c0:c1], d.nkv,
+                            self.scale, 0, G_GLOBAL, ATTN_GLOBAL, pk, pks, pv, pvs, tbl, gi, None, 0, None, None, None,
+                            None, None, None, None, None, rws[a_:b_] if rws is not None else None, 0, None,
+                            kvs if rws is not None else None)
+        elif off:
+            o.attention(q[:off], gate[:off], att[:off], pos[:off], rst[:off], cta_g, d.nkv, self.scale, 0, G_GLOBAL,
+                        ATTN_GLOBAL, pk, pks, pv, pvs, tbl, gi, None, 0, None, None, None, None, None, None, None,
+                        None, rws, 0, None, self.kvs if rws is not None else None)
+        if B and sp:  # (verify kernel off: its 8-row groups share one table row; one-row units: no pool launch)
+            o.sparse_select(q, self.dm['sdd'][:BW + 1], tbl, self.km, gi, self.sp_qv, self.sp_hm, self.sp_sc[0], 1)
+        vm = 0 if sp else self.vmma
+        if B and not split:
+            o.attention(q[s], gate[s], att[s], gpos[s], grst[s], cta_d, d.nkv, self.scale, 0, G_GLOBAL, ATTN_GLOBAL,
+                        pk, pks, pv, pvs, tbl, gi, None, 0, None, None, None, None, None, po_g, pm_g, rc, None,
+                        attn_sel(coop2_from(self.c2, B * (W // verify_rows(W))), W, vm),
+                        tmk[s] if tmk is not None else None)
+        for j in range(B if split else 0):  # (rows are independent: same bits as the batched call)
+            r = slice(off + j * W, off + (j + 1) * W)
+            o.attention(q[r], gate[r], att[r], gpos[r], grst[r], self.cta1[W], d.nkv, self.scale, 0, G_GLOBAL,
+                        ATTN_GLOBAL, pk, pks, pv, pvs, tbl, gi, None, 0, None, None, None, None, None, po_g, pm_g,
+                        self.rc0[W], None, attn_sel(coop2_from(self.c2, W // verify_rows(W)), W, vm),
+                        tmk[r] if tmk is not None else None)
+
     def pad_meta(self, B, W):
         """Meta of an all-padding decode block (trash slots) at rows [0, B W): capture / warm-up inputs."""
         self._fill([], [], B, W)
@@ -1205,9 +1415,14 @@ class Cuda:
             try:
                 fn()  # warm (eager): first-use attributes (smem opt-in) are set outside the capture
                 self.graphs[B, W] = self._capture(fn)
+                if self.sp:  # sparse global attention: the bucket's sparse-decode graph (same buffers)
+                    fs = lambda B=B, W=W: self._run(B * W, 0, B, W, 0, None, sp=True)  # noqa: E731
+                    fs()
+                    self.sgraphs[B, W] = self._capture(fs)
                 out[B, W] = time.time() - t0
             except Exception as e:  # (stream capture invalidated, OOM, ...): this bucket runs eager
                 self.graphs.pop((B, W), None)
+                self.sgraphs.pop((B, W), None)
                 self.failed[B, W] = f'{type(e).__name__}: {e}'
                 log(f'graph capture failed for bucket B={B} W={W}, running it eager: {e}'[:300])
                 if self.gpu:
@@ -1305,6 +1520,8 @@ class Cuda:
             p = f'layers.{i}.'
             qkv = self._parts(dr, [p + 'self_attn.' + n for n in ('q_proj', 'k_proj', 'v_proj')])
             kv = [(w[nq:], s[nq:], ws2, n - nq) for w, s, ws2, n in qkv] if len(qkv) == 1 else qkv[1:]
+            if dr.ctx:  # drafter r3: the extend's K | V from the context's own projections (the round keeps q|k|v)
+                kv = self._parts(dr, [p + 'self_attn.ctx_k_proj', p + 'self_attn.ctx_v_proj'])
             self.DL.append(dict(
                 qkv=qkv, kv=kv, o=self._parts(dr, [p + 'self_attn.o_proj']),
                 gu=self._parts(dr, [p + 'mlp.gate_proj', p + 'mlp.up_proj']),
@@ -1312,7 +1529,8 @@ class Cuda:
                 ap=b(p + 'attention_conv.kernel_projection.weight'), ab=f(p + 'attention_conv.base_kernel'),
                 mp=b(p + 'mlp_conv.kernel_projection.weight'), mb=f(p + 'mlp_conv.base_kernel'),
                 n1=f(p + 'input_layernorm.weight'), n2=f(p + 'post_attention_layernorm.weight'),
-                qn=f(p + 'self_attn.q_norm.weight'), kn=f(p + 'self_attn.k_norm.weight')))
+                qn=f(p + 'self_attn.q_norm.weight'), kn=f(p + 'self_attn.k_norm.weight'),
+                ckn=f(p + 'self_attn.ctx_k_norm.weight') if dr.ctx else None))
             if self.gpu:
                 torch.cuda.synchronize(self.dev)
         self.dfc = self._parts(dr, ['fc'])
@@ -1332,7 +1550,7 @@ class Cuda:
         ts = [self.dnorm, self.dhn, self.dP, self.dpcb, self.dscb] + [x for p in self.dfc for x in p[:2]]
         for L in self.DL:
             for k, v in L.items():
-                if k != 'kv':  # (views of q|k|v's tiles)
+                if v is not None and (k != 'kv' or self.dr.ctx):  # (kv: views of q|k|v's tiles unless ctx_kv)
                     ts += [x for p in v for x in p[:2]] if isinstance(v, list) else [v]
         return sum(t.numel() * t.element_size() for t in ts)
 
@@ -1436,8 +1654,8 @@ class Cuda:
         o.prenorm(x, self.dhn, dr.eps, 1, c, None, None, None)
         for i, L in enumerate(self.DL):
             self._gemm(L['kv'], c, kv, 'dkv')
-            o.head_norm_rope(kv[:, :nkv].view(T, dr.nkv, dr.hd), L['kn'], dr.eps, self.dinv, pos, None, None,
-                             self.drings, i, 0, es)
+            o.head_norm_rope(kv[:, :nkv].view(T, dr.nkv, dr.hd), L['ckn'] if dr.ctx else L['kn'], dr.eps, self.dinv,
+                             pos, None, None, self.drings, i, 0, es)
             o.head_norm_rope(kv[:, nkv:].view(T, dr.nkv, dr.hd), None, dr.eps, None, pos, None, None, self.drings, i,
                              1, es)
 

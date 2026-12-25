@@ -162,6 +162,13 @@ class Drafter:
             W[n + ".base"] = self.ck.f32(p + n + ".base_kernel")  # [side, tap, H]
         for n in ("input_layernorm", "post_attention_layernorm", "self_attn.q_norm", "self_attn.k_norm"):
             W[n] = self.ck.f32(p + n + ".weight")
+        # drafter r3 (ctx_kv, DRAFTER_PLAN.md): context rows get their own K / V projections and k norm; without them the
+        # context shares the block's (the original DFlash-2)
+        c = p + "self_attn.ctx_"
+        ctx = c + "k_proj.weight" in self.ck
+        W["ctx_k"] = dq(self.ck, c + "k_proj") if ctx else W["self_attn.k_proj"]
+        W["ctx_v"] = dq(self.ck, c + "v_proj") if ctx else W["self_attn.v_proj"]
+        W["ctx_k_norm"] = self.ck.f32(c + "k_norm.weight") if ctx else W["self_attn.k_norm"]
         return W
 
     def project(self, taps, rows=1024):
@@ -194,9 +201,8 @@ class Drafter:
             o = torch.empty(len(q), NQ, HD)
             s = 0
             for c, c0, pos, _ in groups:
-                ck_ = rope(rms((c @ W["self_attn.k_proj"].T).view(-1, NKV, HD), W["self_attn.k_norm"]),
-                           torch.arange(c0, c0 + len(c)))
-                cv = (c @ W["self_attn.v_proj"].T).view(-1, NKV, HD)
+                ck_ = rope(rms((c @ W["ctx_k"].T).view(-1, NKV, HD), W["ctx_k_norm"]), torch.arange(c0, c0 + len(c)))
+                cv = (c @ W["ctx_v"].T).view(-1, NKV, HD)
                 pos = torch.as_tensor(pos)
                 for a0 in range(0, len(pos), chunk):
                     pc = pos[a0 : a0 + chunk]
@@ -361,6 +367,9 @@ class RingDrafter:
         self.ln = [{n: f(f"layers.{i}.{n}.weight") for n in ("input_layernorm", "post_attention_layernorm",
                                                               "self_attn.q_norm", "self_attn.k_norm")}
                    for i in range(self.L)]
+        self.ctx = "layers.0.self_attn.ctx_k_proj.weight" in self.w  # drafter r3: the context's own K / V (extend only)
+        for i, ln in enumerate(self.ln):
+            ln["ctx_k_norm"] = f(f"layers.{i}.self_attn.ctx_k_norm.weight") if self.ctx else ln["self_attn.k_norm"]
 
     def state(self):
         """(spec.Spec only checks it for presence: the context lives in the sequence's drafter ring.)"""
@@ -399,8 +408,8 @@ class RingDrafter:
             sl.append(slice(o, o + n))
             o += n
         for i in range(self.L):
-            a = f"layers.{i}.self_attn."
-            k = kref.drafter_qk(self._lin(c, a + "k_proj").view(-1, self.nkv, self.hd), self.ln[i]["self_attn.k_norm"],
+            a = f"layers.{i}.self_attn." + ("ctx_" if self.ctx else "")
+            k = kref.drafter_qk(self._lin(c, a + "k_proj").view(-1, self.nkv, self.hd), self.ln[i]["ctx_k_norm"],
                                 pos, self.eps, self.theta).to(kref.BF)
             v = self._lin(c, a + "v_proj").view(-1, self.nkv, self.hd).to(kref.BF)
             for (s, _, _), q in zip(items, sl):

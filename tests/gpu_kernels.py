@@ -13,6 +13,7 @@ row, decode == prefill, chunked == whole), a CUDA-graph + PDL capture check, and
     python tests/gpu_kernels.py --bench-decode5        # GPU: decode r5 glue fusion, r4 defaults vs r5 (~3 min)
     python tests/gpu_kernels.py --bench-decode6        # GPU: decode r6 GEMM TB/s, edit cost, L2 prefetch links (~4 min)
     python tests/gpu_kernels.py --bench-drafter        # GPU: drafter r2 GEMM configs -> data/drafter_variants.json, pieces (~3 min)
+    python tests/gpu_kernels.py --bench-sparse         # GPU: sparse global attention vs dense per layer, 128k-1M (~5 min)
     pytest tests/gpu_kernels.py                        # same cases; skipped cleanly without a GPU / the extension
 
 Inputs are regenerated from fixed seeds (cheap); only the reference outputs are cached (data/gpu_ref/, gitignored
@@ -1959,6 +1960,383 @@ def _c29():
 @case('attn global prefill fp8: random pages (full e2m1 / scale range), 600 rows at 4,000')
 def _c30():
     return _attn_fp8_case((4600, 600, (64, 65, 400), False), 30)
+
+
+# ------------------------------------------------------------------------------------------------ sparse global attention
+# ARCHITECTURE §6 "sparse global attention" (csrc/sparse.cuh, sparse.py): the summaries and the selection against
+# kref (bit-exact: the selection is discrete), and the virtual tables against compacted pools (the dense kernels on
+# the kept pages only, bit for bit), the full budget against dense.
+@case('sparse: kv_summary (13 layers, both pool layouts, partial / zero pages) == kref', small=True)
+def _csp1():
+    ids = [[1, 256], [7, 256], [12, 100], [0, 256], [3, 0], [39, 1]]
+
+    def make():
+        g = gen(41)
+        return dict(pk=torch.randint(0, 256, (40 * 256, 13, NKV, 64), generator=g, dtype=U8),
+                    pks=torch.randint(0x28, 0x40, (40 * 256, 13, NKV, 8), generator=g, dtype=U8))
+
+    def ref(i):
+        from tests import kemu
+        km = torch.zeros(40, 13, NKV, 2, HD, dtype=BF)
+        kemu.Emu()._kv_summary(i['pk'], i['pks'], torch.tensor(ids, dtype=torch.int32), km)
+        return {'km': km}
+
+    def gpu(i, r, dev, ops):
+        res = []
+        for lm in (False, True):
+            pk, pks = (dev_t(lmaj(i['pk']), dev), dev_t(lmaj(i['pks']), dev)) if lm else \
+                (dev_t(i['pk'], dev), dev_t(i['pks'], dev))
+            km = torch.zeros(40, 13, NKV, 2, HD, dtype=BF, device=dev)
+            ops.kv_summary(pk, pks, dev_t(torch.tensor(ids, dtype=torch.int32), dev), km)
+            res.append(exact(f'kv_summary ({"layer" if lm else "token"}-major) == kref', km, r['km']))
+        return res
+
+    return make, ref, gpu
+
+
+def _sp_desc(units):
+    """sparse.py descriptor block from [(row0, rows, table row, Plan, out row, first slot[, rows a pooled query, score
+    kind[, per kv head]])] (+ the tile-count row) -> (desc, score entries)."""
+    import sparse
+    d, soff = torch.zeros(len(units) + 1, sparse.SD, dtype=torch.int32), 0
+    for u, (r0, n, trow, p, out, slot, *x) in enumerate(units):
+        if p is None:
+            continue
+        sub, score, heads = (list(x) + [0])[:3] if x else (n, 0, 0)
+        d[u] = torch.tensor([r0, n, trow, p.ns, p.nc, p.k, p.rs, p.re, out, soff, 0, slot, sub, score, heads],
+                            dtype=torch.int32)
+        soff += p.nc * (1 + heads)
+    t = -(-d[:-1, sparse.SD_NC] // sparse.PT)  # (skipped rows too: the kernel's search needs nondecreasing starts)
+    d[:-1, sparse.SD_T0] = torch.cumsum(t, 0) - t
+    d[len(units), 0] = t.sum()
+    return d, max(soff, 1)
+
+
+@case('sparse: selection (pool / 2 score passes / pick -> virtual tables) == kref: ties, K = all, 8,192 candidates, '
+      'sub-queries, centre score, one-row blocks')
+def _csp2():
+    import sparse
+    NP, ST = 6001, 8200
+
+    def make():
+        g = gen(42)
+        a = (torch.randn(NP, 2, NKV, 1, HD, generator=g).abs() * 2).to(BF).float()
+        km = torch.cat([-a, a * torch.rand(NP, 2, NKV, 1, HD, generator=g).to(BF).float()], 3)
+        km[100:141] = km[50]  # equal summaries: equal bounds (ties to the lower index)
+        km[0] = 0
+        tbl = torch.zeros(10, ST, dtype=torch.int32)
+        perm = torch.randperm(NP - 1, generator=g).to(torch.int32) + 1
+        tbl[0, :NP - 1], tbl[1, :NP - 1], tbl[2, :8192] = perm, perm.flip(0), torch.arange(8192) % 6000 + 1
+        P = sparse.Plan
+        units = [(0, 1, 0, P(1, 4000, 256, 4001, 4009, 0), 3, 0), (1, 128, 1, P(2, 5990, 64, 5992, 6000, 0), 4, 1, 16, 0),
+                 (0, 0, 0, None, 0, 9), (129, 1, 0, P(1, 300, 300, 301, 305, 0), 5, 9, 1, 1),
+                 (130, 7, 0, P(40, 110, 17, 150, 151, 0), 6, 10, 3, 1),
+                 (137, 64, 2, P(0, 8192, 4000, 8192, 8192, 0), 7, 13, 8, 0),
+                 (140, 20, 1, P(3, 2500, 300, 2503, 2510, 0), 8, 21, 8, 1, 1)]  # (sparse r3: per kv head, rows 8 / 9)
+        rows1 = [(r, 1, 0, P(1, 3000, 200, 3001, 3005, 0), 3 + j, j, 1, j % 2) for j, r in enumerate((0, 129, 200))]
+        desc, nsc = _sp_desc(units)
+        desc1, _ = _sp_desc(rows1)
+        q = torch.randn(201, NH, HD, generator=g)
+        q = (q / (q.pow(2).mean(-1, keepdim=True) + 1e-5).sqrt() * 3.87).to(BF)
+        return dict(km=km.to(BF), tbl=tbl, desc=desc, desc1=desc1, q=q, nsc=torch.tensor(nsc))
+
+    def ref(i):
+        from tests import kemu
+        out = {}
+        for k, inrow in (('desc', 0), ('desc1', 1)):
+            t = i['tbl'].clone()
+            kemu.Emu()._sparse_select(i['q'], i[k], t, i['km'], 1, None, None, None, inrow)
+            out['tbl' + k[4:]] = t
+        return out
+
+    def gpu(i, r, dev, ops):
+        q, km = dev_t(i['q'], dev), dev_t(i['km'], dev)
+        res = []
+        for run, k, inrow in ((0, 'desc', 0), (1, 'desc', 0), (0, 'desc1', 1), (1, 'desc1', 1)):
+            desc, t = dev_t(i[k], dev), dev_t(i['tbl'], dev)
+            qv, hm = torch.zeros(32, NH, HD, device=dev), torch.zeros(32, NH, dtype=torch.int32, device=dev)
+            sc = torch.zeros(int(i['nsc']), device=dev)
+            if run == 0:
+                ops.sparse_select(q, desc, t, km, 1, qv, hm, sc, inrow)
+                ops.sparse_select(q, desc, t, km, 1, qv, hm, sc, inrow)  # (again: the pick left hmax at 0)
+            else:  # (inside a CUDA graph: the score kernels read the tile count from the descriptor block)
+                gr = torch.cuda.CUDAGraph()
+                torch.cuda.synchronize()
+                with torch.cuda.graph(gr):
+                    ops.sparse_select(q, desc, t, km, 1, qv, hm, sc, inrow)
+                gr.replay()
+            torch.cuda.synchronize()
+            res.append(exact(f'sparse_select {"one-row block " if inrow else ""}virtual tables == kref '
+                             f'({"graph" if run else "eager x2"})', t, r['tbl' + k[4:]]))
+            res.append(exact(f'sparse_select {"one-row block " if inrow else ""}hmax back at 0', hm, torch.zeros_like(hm)))
+        return res
+
+    return make, ref, gpu
+
+
+@case('sparse: virtual tables == compacted pools (decode coop3, fp8x10 prefill units), full budget == dense')
+def _csp3():
+    import sparse
+    n, nq = 150000, 300
+
+    def make():
+        g = gen(43)
+        kf, rows = _real_pages(g, n)
+        return dict(rows=rows, qd=_q_like(g, 2, kf[n - 2:]), qp=_q_like(g, nq, kf[n - nq:]),
+                    gd=torch.randn(2, NH * HD, generator=g).to(BF), gp=torch.randn(nq, NH * HD, generator=g).to(BF))
+
+    def ref(i):
+        return {}
+
+    def gpu(i, r, dev, ops):
+        np_ = -(-n // 256)
+        flat = {}
+        for nm in ('k', 'ks', 'v', 'vs'):
+            t = torch.zeros((np_ + 1) * 256, 1, NKV, 64 if nm in 'kv' else 8, dtype=U8)
+            t[256:256 + n, 0] = i['rows'][nm].view(U8)  # (page 0 = the zero page; real pages 1 ..)
+            flat[nm] = t
+
+        def pool(pages):  # layer-major pool holding `pages` (flat page ids) as pages 1 .. len, + its table row
+            P = {nm: dev_t(lmaj(torch.cat([t[:256]] + [t[p * 256:(p + 1) * 256] for p in pages])), dev)
+                 for nm, t in flat.items()}
+            return P, torch.arange(1, len(pages) + 1, dtype=torch.int32)
+        Pf = {nm: dev_t(lmaj(t), dev) for nm, t in flat.items()}
+        real = torch.arange(1, np_ + 1, dtype=torch.int32)
+        km = torch.zeros(np_ + 1, 1, NKV, 2, HD, dtype=BF, device=dev)
+        ops.kv_summary(Pf['k'], Pf['ks'], dev_t(torch.tensor([[p, 256] for p in range(1, np_ + 1)], dtype=torch.int32),
+                                                 dev), km)
+
+        def tables(rows):  # page table rows: 0 = real, then virtual rows
+            t = torch.zeros(rows, np_ + 8, dtype=torch.int32)
+            t[0, :np_] = real
+            return dev_t(t, dev)
+
+        def select(q, units, rows, inrow=0):
+            desc, nsc = _sp_desc(units)
+            t = tables(rows)
+            ops.sparse_select(q, dev_t(desc, dev), t, km, 0, torch.zeros(len(units) + 1, NH, HD, device=dev),
+                              torch.zeros(len(units) + 1, NH, dtype=torch.int32, device=dev),
+                              torch.zeros(nsc, device=dev), inrow)
+            return t
+
+        def decode(P, tbl, q, gate, pos, rs):
+            B = len(pos)
+            J = int(max(pos)) // (kref.SPLIT * me.G_GLOBAL) + 1
+            out = torch.zeros(B, NH * HD, dtype=BF, device=dev)
+            ops.attention(q, gate, out, dev_t(torch.tensor(pos, dtype=torch.int32), dev),
+                          dev_t(torch.tensor(rs, dtype=torch.int32), dev),
+                          dev_t(torch.tensor([[j, j + 1, j, j + 1] for j in range(B)], dtype=torch.int32), dev), NKV,
+                          SCALE, 0, me.G_GLOBAL, me.ATTN_GLOBAL, P['k'], P['ks'], P['v'], P['vs'], tbl, 0, None, 0,
+                          None, None, None, None, None, torch.zeros(B, NH, J, HD, device=dev),
+                          torch.zeros(B, NH, J, 2, device=dev), dev_t(torch.arange(B, dtype=torch.int32), dev), None,
+                          coop2_from=1)
+            return out
+
+        def prefill(P, tbl, q, gate, pos, rs, units):  # units [(r0, r1)]: <= 4 a call, CTAs inside units
+            T = len(pos)
+            out = torch.zeros(T, NH * HD, dtype=BF, device=dev)
+            P_, R_ = dev_t(torch.tensor(pos, dtype=torch.int32), dev), dev_t(torch.tensor(rs, dtype=torch.int32), dev)
+            for k in range(0, len(units), 4):
+                grp = units[k:k + 4]
+                a, b = grp[0][0], grp[-1][1]
+                cta = torch.tensor([[t - a, min(t + 8, u1) - a, u0 - a, u1 - a] for u0, u1 in grp
+                                    for t in range(u0, u1, 8)], dtype=torch.int32)
+                kvs = torch.tensor([[u0 - a, pos[u1 - 1] + 1] for u0, u1 in grp], dtype=torch.int32)
+                o = torch.zeros(b - a, NH * HD, dtype=BF, device=dev)
+                ops.attention(q[a:b].contiguous(), gate[a:b].contiguous(), o, P_[a:b].contiguous(),
+                              R_[a:b].contiguous(), dev_t(cta, dev), NKV, SCALE, 0, me.G_GLOBAL, me.ATTN_GLOBAL, P['k'],
+                              P['ks'], P['v'], P['vs'], tbl, 0, None, 0, None, None, None, None, None, None, None,
+                              None, torch.full(((b - a) * NH * (HD + 2),), float('nan'), device=dev), 0, None, kvs)
+                out[a:b] = o
+            return out
+
+        res = []
+        Qd, Gd, Qp, Gp = (dev_t(i[k], dev) for k in ('qd', 'gd', 'qp', 'gp'))
+        # decode: 2 rows (positions n - 1, n - 300), K = 48 / every candidate (forced: identity tables)
+        for pages, force in ((48, False), (10 ** 6, True)):
+            cf = sparse.Cfg(True, 1, pages, 1, 2048, 64, force)
+            pos = [n - 1, n - 300]
+            pls = [sparse.plan(p, p, p, p, cf) for p in pos]
+            t = select(Qd, [(j, 1, 0, pl, 1 + j, j) for j, pl in enumerate(pls)], 3, 1)
+            vpos = [p - pl.D for p, pl in zip(pos, pls)]
+            got = decode(Pf, t, Qd, Gd, vpos, [1, 2])
+            tag = f'sparse decode K {"all" if force else pages}'
+            if force:
+                for j, pl in enumerate(pls):
+                    res.append(exact(f'{tag}: row {j} identity table == the real table', t[1 + j, :pl.vlen],
+                                     t[0, :pl.vlen]))
+                res.append(exact(f'{tag} == dense', got, decode(Pf, t, Qd, Gd, pos, [0, 0])))
+                continue
+            vt = t.cpu()
+            for j, pl in enumerate(pls):
+                Pc, tc = pool(vt[1 + j, :pl.vlen].tolist())
+                want = decode(Pc, dev_t(tc[None], dev), Qd[j:j + 1].contiguous(), Gd[j:j + 1].contiguous(),
+                              [vpos[j]], [0])
+                res.append(exact(f'{tag} row {j}: virtual table == compacted pool', got[j:j + 1], want))
+        # prefill: 300 rows at the end, 64-row units (5 -> calls of 4 + 1), fp8x 10 (prod) and 3
+        for x in (10, 3):
+            with env(MG_ATTN_FP8=1, MG_ATTN_FP8X=x):
+                p0 = n - nq
+                us = sparse.eager_units(p0, nq, 64)
+                pos = list(range(p0, n))
+                dense = prefill(Pf, tables(1), Qp, Gp, pos, [0] * nq, [(0, nq)])
+                for pages, force in ((40, False), (10 ** 6, True)):
+                    cf = sparse.Cfg(True, 1, pages, 1, 2048, 64, force)
+                    pls = [sparse.plan(p0 + a, p0 + b - 1, p0, p0 + b - 1, cf) for a, b in us]
+                    t = select(Qp, [(a, b - a, 0, pl, 1 + u, u) for u, ((a, b), pl) in enumerate(zip(us, pls))],
+                               1 + len(us))
+                    vpos = [pos[r] - pl.D for (a, b), pl in zip(us, pls) for r in range(a, b)]
+                    vrs = [1 + u for u, (a, b) in enumerate(us) for _ in range(a, b)]
+                    got = prefill(Pf, t, Qp, Gp, vpos, vrs, us)
+                    tag = f'sparse prefill fp8x {x} K {"all" if force else pages}'
+                    if force:
+                        res.append(exact(f'{tag} (units, 2 calls) == dense (one call)', got, dense))
+                        continue
+                    vt = t.cpu()
+                    for u, ((a, b), pl) in enumerate(zip(us, pls)):
+                        Pc, tc = pool(vt[1 + u, :pl.vlen].tolist())
+                        want = prefill(Pc, dev_t(tc[None], dev), Qp[a:b].contiguous(), Gp[a:b].contiguous(),
+                                       vpos[a:b], [0] * (b - a), [(0, b - a)])
+                        res.append(exact(f'{tag} unit {u}: virtual table == compacted pool', got[a:b], want))
+        return res
+
+    return make, ref, gpu
+
+
+REAL_DIMS = dict(H=6656, layers=52, nh=32, nkv=2, hd=128, ffn=19968, vocab=202048, window=2048, qk_scale=3.87,
+                 eps=1e-5, post_eps=1e-8, out_mult=0.19611613513818404, softcap=20.0, theta=500000.0,
+                 glob=tuple(i % 4 == 3 for i in range(52)), VW=1536, VL=50, VH=16, VFFN=8960, vfull=frozenset())
+
+
+class _DecG:
+    """A decode-block row group (the engine's buffered request) for the bare backend."""
+    buffered, logits, media, tap, taps, tree = True, 'last', None, False, None, None
+
+    def __init__(self, j, seq, pos0, n=1):
+        self.brow, self.seq, self.pos0 = j, seq, pos0
+        self.hids = self.ids = [1000 + j + r for r in range(n)]
+
+
+def bare_cuda(dev, ops, slots, W, pool_tokens, tmax, dims=None):
+    """model.Cuda attached to a real-layout pool (13 layers, layer-major, the engine's meta buffer, tables and
+    workspaces) without weights: _fill / _sp_fill / _gattn (one global layer's attention, eager or captured) run as
+    in the engine. MG_SPARSE must be set before (it sizes the sparse buffers at attach)."""
+    from types import SimpleNamespace
+
+    import kvpool
+    import model
+    import spec
+    d = model.Dims(**(dims or REAL_DIMS))
+    c = object.__new__(model.Cuda)
+    c.m, c.d, c.dev, c.ops, c.gpu = SimpleNamespace(), d, torch.device(dev), ops, torch.device(dev).type == 'cuda'
+    c.vmma, c.c2, c.tree, c.prow, c.g12, c.n12 = model.load_verify_mma_from(), model.load_attn_variants(), spec.TREE, \
+        8, False, 0
+    c.graphs, c.sgraphs, c.failed, c.ws, c.sp, c.sp_dec, c.sp_calls = {}, {}, {}, None, False, False, None
+    c.scale, c.dr, c.dtaps, c.mega, c.prof, c.attached = float(kref.f32(d.hd ** -0.5)), None, None, None, None, False
+    pool = kvpool.KVPool(pool_tokens, dev, wid='bare', cache_dir=None)
+    rings = torch.zeros(slots + 1, 8, dtype=BF, device=dev)
+    logits = torch.zeros(max(slots * W, 64), 1, device=dev)
+    c.attach(pool, rings, slots, tmax, logits, W, pool_tokens // 2)
+    return c, pool
+
+
+def sparse_engine_checks(dev, ops, ctx, rows, pool_tokens, Bs=(1, 4), budgets=('1024', '256')):
+    """The sparse paths at the engine's real shapes and buffers (window sparse r2: every engine run faulted on a
+    misaligned CTA table that the standalone matrix cases, with their own tensors, could not hit): a `rows`-row
+    prefill chunk at context ctx and decode blocks B x 1 (eager and from a captured graph) through Cuda._gattn, fp8x
+    10. Checks: the int4-read meta regions are 16-byte aligned; full budget (MG_SPARSE_FORCE) == dense bit for bit;
+    each budget (plain r1 selection, and the r2 variant A) runs, is finite, graph == eager, and repeats bit for bit."""
+    import kvpool
+    import model
+    res = []
+    base = dict(MG_SPARSE='1', MG_SPARSE_FROM='16384', MG_SPARSE_FORCE='0', MG_SPARSE_SUB='0', MG_SPARSE_SCORE='0',
+                MG_SPARSE_HEADS='0',
+                MG_SPARSE_RECENT='2048', MG_SPARSE_SINK='1', MG_SPARSE_FRAC='0', MG_SPARSE_QB='128',
+                MG_ATTN_FP8='1', MG_ATTN_FP8X='10')
+    va = dict(MG_SPARSE_RECENT='8192', MG_SPARSE_SINK='4', MG_SPARSE_SCORE='1', MG_SPARSE_SUB='32')
+    with env(**base):
+        c, pool = bare_cuda(dev, ops, max(Bs), 1, pool_tokens, rows + 64)
+    for nm in ('cta_pre', 'cta_dec', 'csp', 'sdd', 'sde', 'sum'):
+        res.append((f'engine meta {nm} 16-byte aligned', c.dm[nm].data_ptr() % 16 == 0, str(c.dm[nm].data_ptr() % 16)))
+    for nm, t in pool.t.items():
+        kvpool._u8(t).random_(0, 256)
+        if nm in ('ks', 'vs'):
+            kvpool._u8(t).clamp_(0x28, 0x3f)  # (modest e4m3 scales: the f16 QK^T sums of fp8x 10 stay finite)
+    seqs = [model.Seq(pool, c.rings[j]) for j in range(max(Bs))]
+    for j, s in enumerate(seqs):
+        assert pool.reserve(s.tbl, ctx + rows + 8 * j + 2)
+        c.tbl32[j].copy_(s.tbl.t)
+    c.summarize([(p, 256) for p in range(1, pool.n)])
+    g = torch.Generator(device=dev).manual_seed(7)
+    gi = 5
+    configs = [('dense', dict(MG_SPARSE='0')), ('full budget', dict(MG_SPARSE_FORCE='1', MG_SPARSE_PAGES='100000'))]
+    configs += [(f'K {k}', dict(MG_SPARSE_PAGES=k)) for k in budgets] + [(f'K {budgets[-1]} variant A',
+                                                                         dict(va, MG_SPARSE_PAGES=budgets[-1]))]
+    configs += [(f'K {budgets[-1]} variant A per kv head', dict(va, MG_SPARSE_PAGES=budgets[-1], MG_SPARSE_HEADS='1')),
+                ('full budget per kv head', dict(MG_SPARSE_FORCE='1', MG_SPARSE_PAGES='100000', MG_SPARSE_HEADS='1'))]
+
+    def run(groups_e, dg, B, kv, graph=False):
+        with env(**dict(base, **kv)):
+            off, nctap, spans, split = c._fill(groups_e, dg, B, 1 if B else 0)
+            T = off + B
+            q, gate, att = c.ws['q'][:T], c.ws['gate'][:T], c.ws['att'][:T]
+            q.copy_((torch.randn(q.shape, generator=g, device=dev) * 0.3).to(BF))
+            gate.copy_(torch.randn(gate.shape, generator=g, device=dev).to(BF))
+            g.manual_seed(7)  # (the same inputs for every config)
+            sp = c.sp and c.sp_dec
+            att.zero_()
+            fn = lambda: c._gattn(gi, T, off, B, 1 if B else 0, nctap, split, sp, None)  # noqa: E731
+            if graph:
+                gr = c._capture(fn)
+                gr.replay()
+            else:
+                fn()
+            if c.gpu:
+                torch.cuda.synchronize()
+            return att.clone(), (c.sp_calls is not None, sp)
+
+    # prefill chunk at ctx (sequence 0)
+    outs = {}
+    for nm, kv in configs:
+        o1, used = run([model.Rows(seqs[0], ctx, list(range(1000, 1000 + rows)))], [], 0, kv)
+        outs[nm] = o1
+        if nm not in ('dense',):
+            res.append(exact(f'engine prefill {rows} rows at {ctx}, {nm}: repeat == first', run(
+                [model.Rows(seqs[0], ctx, list(range(1000, 1000 + rows)))], [], 0, kv)[0], o1))
+            res.append((f'engine prefill {nm}: sparse calls ran, finite', used[0] and bool(torch.isfinite(o1.float()).all()),
+                        str(used)))
+    res.append(exact(f'engine prefill {rows} rows at {ctx}: full budget == dense', outs['full budget'], outs['dense']))
+    res.append(exact(f'engine prefill {rows} rows at {ctx}: full budget per kv head == dense', outs['full budget per kv head'],
+                     outs['dense']))
+    for B in Bs:  # decode blocks B x 1
+        dg = [_DecG(j, seqs[j], ctx + rows + 8 * j) for j in range(B)]
+        outs = {}
+        for nm, kv in configs:
+            e1, used = run([], dg, B, kv)
+            outs[nm] = e1
+            if nm != 'dense':
+                res.append(exact(f'engine decode B={B} at {ctx + rows}, {nm}: graph == eager', run([], dg, B, kv, True)[0],
+                                 e1))
+                res.append((f'engine decode B={B} {nm}: sparse ran, finite', used[1] and bool(torch.isfinite(e1.float()).all()),
+                            str(used)))
+        res.append(exact(f'engine decode B={B}: full budget == dense', outs['full budget'], outs['dense']))
+        res.append(exact(f'engine decode B={B}: full budget per kv head == dense', outs['full budget per kv head'],
+                         outs['dense']))
+    return res
+
+
+@case('sparse engine shapes: 2,040-row chunk at 300k, decode B = 1 / 4 (graphs), real meta / pool / tables')
+def _csp4():
+    def make():
+        return {}
+
+    def ref(i):
+        return {}
+
+    def gpu(i, r, dev, ops):
+        return sparse_engine_checks(dev, ops, 300000, 2040, 1 << 21)
+
+    return make, ref, gpu
 
 
 def _attn_slide8_case(seqs, cuts, seed):
@@ -4124,6 +4502,144 @@ def bench_ksplit(dev, out_path=BENCH_KSPLIT_OUT):
     print(f'{"ALL PASS" if not bad else f"{bad} FAILED"} -> {out_path}')
     return 1 if bad else 0
 
+BENCH_SPARSE_OUT = os.path.join(ROOT, 'data', 'gpu_bench_sparse.json')
+
+
+def bench_sparse(dev, out_path=BENCH_SPARSE_OUT):
+    """--bench-sparse (sparse global attention): one global layer's attention, dense vs sparse (the selection op +
+    the same kernels over virtual tables) at 128k / 512k / ~1M, budgets K = 256 / 512 / 1,024 pages (sink 1, recent
+    2,048): decode (coop3, B = 1 / 4, graph replay, L2 cold) and a 2,040-row fp8x 10 prefill chunk (eager, 128-row
+    units in calls of 4; + the prefill selection with 32-row sub-queries and the centre score). Random pages (the
+    selection's cost, not its choices). -> data/gpu_bench_sparse.json"""
+    import json
+
+    import musegine_ext as me
+    import sparse
+
+    ops, bn, rows = me.ops, Bench(dev), []
+    torch.manual_seed(0)
+    budgets = (256, 512, 1024)
+
+    def pages(npg):
+        P = [torch.randint(0, 256, (npg + 1, 1, 256, NKV, m), dtype=U8, device=dev) for m in (64, 8, 64, 8)]
+        for t in P[1::2]:
+            t.clamp_(0x28, 0x3f)
+        km = torch.zeros(npg + 1, 1, NKV, 2, HD, dtype=BF, device=dev)
+        ids = torch.stack([torch.arange(1, npg + 1), torch.full((npg,), 256)], 1).to(torch.int32).to(dev)
+        ops.kv_summary(P[0], P[1], ids, km)
+        return P, km
+
+    def select_args(units, nslot):
+        desc, nsc = _sp_desc(units)
+        return (dev_t(desc, dev), torch.zeros(nslot, NH, HD, device=dev),
+                torch.zeros(nslot, NH, dtype=torch.int32, device=dev), torch.zeros(nsc, device=dev))
+
+    with torch.no_grad():
+        for ctx in (131072, 524288, (1 << 20) - 2048):
+            for B in (1, 4):  # ---- decode
+                npg = ctx // 256 + 1
+                P, km = pages(B * npg)
+                tb = torch.zeros(2 * B, npg + 8, dtype=torch.int32)
+                for j in range(B):
+                    tb[j, :npg] = 1 + j * npg + torch.arange(npg)
+                tbl = dev_t(tb, dev)
+                q = (torch.randn(B, NH, HD, device=dev) * 2).to(BF)
+                gate = torch.randn(B, NH * HD, device=dev).to(BF)
+                out = torch.zeros(B, NH * HD, dtype=BF, device=dev)
+                J = ctx // (kref.SPLIT * me.G_GLOBAL) + 1
+                po, pm = torch.zeros(B, NH, J, HD, device=dev), torch.zeros(B, NH, J, 2, device=dev)
+                cta = dev_t(torch.tensor([[j, j + 1, j, j + 1] for j in range(B)], dtype=torch.int32), dev)
+                rc = dev_t(torch.arange(B, dtype=torch.int32), dev)
+                pos = dev_t(torch.full((B,), ctx, dtype=torch.int32), dev)
+                rs = dev_t(torch.arange(B, dtype=torch.int32), dev)
+
+                def att(pos_, rs_):
+                    ops.attention(q, gate, out, pos_, rs_, cta, NKV, SCALE, 0, me.G_GLOBAL, me.ATTN_GLOBAL, P[0], P[1],
+                                  P[2], P[3], tbl, 0, None, 0, None, None, None, None, None, po, pm, rc, None,
+                                  coop2_from=1)
+                t_d = bn.us(lambda: att(pos, rs))
+                row = dict(kind='decode', ctx=ctx, B=B, dense_us=round(t_d, 1))
+                for K in budgets:
+                    pl = sparse.plan(ctx, ctx, ctx, ctx, sparse.Cfg(True, 1, K, 1, 2048, 128, False))
+                    if pl is None:  # (K >= the candidates: dense)
+                        continue
+                    desc, qv, hm, sc = select_args([(j, 1, j, pl, B + j, j) for j in range(B)], B + 1)
+                    vpos = dev_t(torch.full((B,), ctx - pl.D, dtype=torch.int32), dev)
+                    vrs = dev_t(torch.arange(B, 2 * B, dtype=torch.int32), dev)
+                    t_sel = bn.us(lambda: ops.sparse_select(q, desc, tbl, km, 0, qv, hm, sc, 1))
+                    ops.sparse_select(q, desc, tbl, km, 0, qv, hm, sc, 1)
+                    t_att = bn.us(lambda: att(vpos, vrs))
+                    row[f'K{K}_select_us'], row[f'K{K}_attn_us'] = round(t_sel, 1), round(t_att, 1)
+                    print(f'  decode ctx {ctx:8d} B={B} K {K:5d}: dense {t_d:8.1f} us   sparse {t_sel:6.1f} select + '
+                          f'{t_att:7.1f} attn = {t_sel + t_att:8.1f} us  x{t_d / (t_sel + t_att):.2f}  (13 layers '
+                          f'{13 * t_d / 1e3:.2f} -> {13 * (t_sel + t_att) / 1e3:.2f} ms)', flush=True)
+                rows.append(row)
+                del P, km
+                torch.cuda.empty_cache()
+            nr = 2040  # ---- prefill chunk
+            npg = (ctx + nr) // 256 + 1
+            P, km = pages(npg)
+            q = (torch.randn(nr, NH, HD, device=dev) * 0.3).to(BF)
+            gate = torch.randn(nr, NH * HD, device=dev).to(BF)
+            out = torch.zeros(nr, NH * HD, dtype=BF, device=dev)
+            ws = torch.zeros(nr * NH * (HD + 2), device=dev)
+            us = sparse.eager_units(ctx, nr, 128)
+            tb = torch.zeros(1 + len(us), npg + 8, dtype=torch.int32)
+            tb[0, :npg] = 1 + torch.arange(npg)
+            tbl = dev_t(tb, dev)
+            pos = torch.arange(ctx, ctx + nr, dtype=torch.int32)
+
+            def calls(units, keys, vpos, vrs):
+                vp, vr = dev_t(vpos, dev), dev_t(vrs, dev)
+                cl = []
+                for k in range(0, len(units), 4):
+                    grp = units[k:k + 4]
+                    a, b = grp[0][0], grp[-1][1]
+                    cta = dev_t(torch.tensor([[t - a, min(t + 8, u1) - a, u0 - a, u1 - a] for u0, u1 in grp
+                                              for t in range(u0, u1, 8)], dtype=torch.int32), dev)
+                    kvs = torch.tensor([[u0 - a, keys[k + i]] for i, (u0, _) in enumerate(grp)], dtype=torch.int32)
+                    cl.append((a, b, cta, kvs))
+
+                def run():
+                    for a, b, cta, kvs in cl:
+                        ops.attention(q[a:b], gate[a:b], out[a:b], vp[a:b], vr[a:b], cta, NKV, SCALE, 0, me.G_GLOBAL,
+                                      me.ATTN_GLOBAL, P[0], P[1], P[2], P[3], tbl, 0, None, 0, None, None, None, None,
+                                      None, None, None, None, ws[:(b - a) * NH * (HD + 2)], 0, None, kvs)
+                return run
+            with env(**R3, MG_ATTN_FP8=1, MG_ATTN_FP8X=10):
+                dense = calls([(0, nr)], [ctx + nr], pos, torch.zeros(nr, dtype=torch.int32))
+                t_d = _eager_us(dense, 2)
+                row = dict(kind='prefill', ctx=ctx, rows=nr, dense_us=round(t_d, 1))
+                for K in budgets:
+                    cf = sparse.Cfg(True, 1, K, 1, 2048, 128, False)
+                    pls = [sparse.plan(ctx + a, ctx + b - 1, ctx, ctx + b - 1, cf) for a, b in us]
+                    desc, qv, hm, sc = select_args([(a, b - a, 0, pl, 1 + u, u) for u, ((a, b), pl) in
+                                                    enumerate(zip(us, pls))], len(us) + 1)
+                    d4, qv4, hm4, sc4 = select_args([(a, b - a, 0, pl, 1 + u, 4 * u, 32, 1) for u, ((a, b), pl) in
+                                                     enumerate(zip(us, pls))], 4 * len(us) + 1)
+                    row[f'K{K}_select_sub32_centre_us'] = round(
+                        _eager_us(lambda: ops.sparse_select(q, d4, tbl, km, 0, qv4, hm4, sc4, 0), 5), 1)
+                    if all(pl is None for pl in pls):  # (K >= the candidates: dense)
+                        continue
+                    vpos = torch.cat([pos[a:b] - (pl.D if pl else 0) for (a, b), pl in zip(us, pls)])
+                    vrs = torch.cat([torch.full((b - a,), 1 + u if pl else 0, dtype=torch.int32)
+                                     for u, ((a, b), pl) in enumerate(zip(us, pls))])
+                    run = calls(us, [ctx + b - (pl.D if pl else 0) for (a, b), pl in zip(us, pls)], vpos, vrs)
+                    t_sel = _eager_us(lambda: ops.sparse_select(q, desc, tbl, km, 0, qv, hm, sc, 0), 5)
+                    t_att = _eager_us(run, 2)
+                    row[f'K{K}_select_us'], row[f'K{K}_attn_us'] = round(t_sel, 1), round(t_att, 1)
+                    print(f'  prefill {nr} rows at {ctx:8d} K {K:5d}: dense {t_d / 1e3:8.2f} ms   sparse {t_sel / 1e3:6.2f} '
+                          f'select + {t_att / 1e3:7.2f} attn  x{t_d / (t_sel + t_att):.2f}  (13 layers '
+                          f'{13 * t_d / 1e6:.2f} -> {13 * (t_sel + t_att) / 1e6:.2f} s a chunk)', flush=True)
+            rows.append(row)
+            del P, km
+            torch.cuda.empty_cache()
+    with open(out_path, 'w') as f:
+        json.dump(dict(rows=rows), f, indent=1)
+    print(f'-> {out_path}')
+    return 0
+
+
 def _eager_us(fn, reps):
     """us per call, eager (the fp8 v2 kernel allocates its scratch and never runs inside a graph capture)."""
     fn()
@@ -4572,6 +5088,9 @@ def main():
                     help='decode attn r6: only the coop3 decode kernel phases of --attn-prof')
     ap.add_argument('--bench-dattn', action='store_true',
                     help='decode attn r6: global decode attention old vs coop3 at 128k-1M x B 1/2/4 -> data/gpu_bench_dattn.json')
+    ap.add_argument('--bench-sparse', action='store_true',
+                    help='sparse global attention: dense vs sparse attention per layer at 128k / 512k / 1M -> '
+                         'data/gpu_bench_sparse.json')
     ap.add_argument('--bench-ksplit', action='store_true',
                     help='r12: fp8 prefill attention, key split vs unsplit, rows x context -> data/gpu_bench_ksplit.json')
     ap.add_argument('--bench-drafter', action='store_true',
@@ -4631,6 +5150,8 @@ def main():
         return bench_dattn(torch.device('cuda'))
     if args.bench_ksplit:
         return bench_ksplit(torch.device('cuda'))
+    if args.bench_sparse:
+        return bench_sparse(torch.device('cuda'))
     if args.ncu_target:
         return ncu_target(torch.device('cuda'), args.ncu_target)
     if args.attn_prof or args.attn_prof_decode:

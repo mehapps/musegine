@@ -141,6 +141,10 @@ void attention(const Tensor& q, const OptT& gate, const Tensor& out, const OptT&
                const OptT& vg, const OptT& idx, const OptT& part_o, const OptT& part_ml, const OptT& row_cta,
                const OptT& row_ws, int64_t coop2_from,
                const OptT& tmask, const OptT& kvs);
+// sparse global attention (ops_sparse.cu, MG_SPARSE): per-page key summaries; a layer's page selection -> virtual tables
+void kv_summary(const Tensor& pk, const Tensor& pks, const Tensor& ids, const Tensor& km);
+void sparse_select(const Tensor& q, const Tensor& desc, const Tensor& tbl, const Tensor& km, int64_t glayer,
+                   const Tensor& qv, const Tensor& hmax, const Tensor& sc, int64_t inrow);
 
 void sample(const Tensor& logits, const Tensor& temp, const Tensor& top_p, const Tensor& top_k, const Tensor& min_p,
             const Tensor& rep, const Tensor& freq, const Tensor& pres, const Tensor& seed, const Tensor& step,

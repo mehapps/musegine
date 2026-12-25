@@ -7,13 +7,13 @@
 | ops_attn.cu | attn_coop2_kernel<false> | 183 | 0 | 0 | 16 | 49152 | ok |
 | ops_attn.cu | attn_coop2_kernel<true> | 185 | 0 | 0 | 16 | 49152 | ok |
 | ops_attn.cu | attn_coop3_kernel<false, false, false> | 208 | 0 | 0 | 0 | 49416 | ok |
-| ops_attn.cu | attn_coop3_kernel<false, false, true> | 221 | 0 | 0 | 0 | 49416 | ok |
-| ops_attn.cu | attn_coop3_kernel<false, true, false> | 207 | 0 | 0 | 0 | 49416 | ok |
-| ops_attn.cu | attn_coop3_kernel<false, true, true> | 213 | 0 | 0 | 0 | 49416 | ok |
-| ops_attn.cu | attn_coop3_kernel<true, false, false> | 213 | 0 | 0 | 0 | 49416 | ok |
-| ops_attn.cu | attn_coop3_kernel<true, false, true> | 245 | 0 | 0 | 0 | 49416 | ok |
-| ops_attn.cu | attn_coop3_kernel<true, true, false> | 211 | 0 | 0 | 0 | 49416 | ok |
-| ops_attn.cu | attn_coop3_kernel<true, true, true> | 245 | 0 | 0 | 0 | 49416 | ok |
+| ops_attn.cu | attn_coop3_kernel<false, false, true> | 217 | 0 | 0 | 0 | 49416 | ok |
+| ops_attn.cu | attn_coop3_kernel<false, true, false> | 208 | 0 | 0 | 0 | 49416 | ok |
+| ops_attn.cu | attn_coop3_kernel<false, true, true> | 211 | 0 | 0 | 0 | 49416 | ok |
+| ops_attn.cu | attn_coop3_kernel<true, false, false> | 207 | 0 | 0 | 0 | 49416 | ok |
+| ops_attn.cu | attn_coop3_kernel<true, false, true> | 243 | 0 | 0 | 0 | 49416 | ok |
+| ops_attn.cu | attn_coop3_kernel<true, true, false> | 210 | 0 | 0 | 0 | 49416 | ok |
+| ops_attn.cu | attn_coop3_kernel<true, true, true> | 239 | 0 | 0 | 0 | 49416 | ok |
 | ops_attn.cu | attn_coop_kernel<0, false> | 191 | 0 | 0 | 16 | 70144 | ok |
 | ops_attn.cu | attn_coop_kernel<0, true> | 207 | 0 | 0 | 16 | 70144 | ok |
 | ops_attn.cu | attn_coop_kernel<1, false> | 192 | 0 | 0 | 16 | 98560 | ok |
@@ -25,7 +25,7 @@
 | ops_attn.cu | attn_kernel<128, 0, 1, 4> | 255 | 0 | 0 | 0 | 99328 | ok |
 | ops_attn.cu | attn_kernel<96, 1, 2, 1> | 224 | 0 | 0 | 0 | 82944 | ok |
 | ops_attn.cu | attn_prefill8_kernel<false> | 255 | 0 | 0 | 0 | 91136 | ok |
-| ops_attn.cu | attn_prefill8_kernel<true> | 248 | 0 | 0 | 0 | 82944 | ok |
+| ops_attn.cu | attn_prefill8_kernel<true> | 255 | 0 | 0 | 0 | 82944 | ok |
 | ops_attn.cu | attn_prefill8pp_kernel<0> | 254 | 0 | 0 | 0 | 99328 | ok |
 | ops_attn.cu | attn_prefill8pp_kernel<1112> | 254 | 0 | 0 | 16 | 99328 | ok |
 | ops_attn.cu | attn_prefill8pp_kernel<1116> | 254 | 0 | 0 | 16 | 99328 | ok |
@@ -336,8 +336,7 @@
 | ops_glue.cu | qkvg_post_kernel | 47 | 0 | 0 | 0 | 0 | ok |
 | ops_glue.cu | ring_window_copy_kernel | 40 | 0 | 0 | 0 | 0 | ok |
 | ops_glue.cu | scratch_to_ring_kernel | 26 | 0 | 0 | 0 | 0 | ok |
-| ops_mega.cu | cub::_V_300200_SM_1200::detail::EmptyKernel<void> | 4 | 0 | 0 | 0 | 0 | ok |
-| ops_mega.cu | mega_kernel | 255 | 0 | 0 | 2176 | 98560 | ok |
+| ops_mega.cu | mega_kernel | 254 | 0 | 0 | 2176 | 98560 | ok |
 | ops_misc.cu | bf16_skinny_kernel<2, 8> | 72 | 0 | 0 | 8192 | 0 | ok |
 | ops_misc.cu | bf16_skinny_kernel<4, 8> | 88 | 0 | 0 | 16384 | 0 | ok |
 | ops_misc.cu | bf16_skinny_kernel<8, 8> | 130 | 0 | 0 | 32768 | 0 | ok |
@@ -374,3 +373,9 @@
 | ops_misc.cu | vit_gemm_kernel<1> | 96 | 0 | 0 | 0 | 61440 | ok |
 | ops_misc.cu | vit_gemm_kernel<2> | 96 | 0 | 0 | 0 | 61440 | ok |
 | ops_misc.cu | vit_qkv_post_kernel | 40 | 0 | 0 | 0 | 0 | ok |
+| ops_sparse.cu | cub::_V_300200_SM_1200::detail::EmptyKernel<void> | 4 | 0 | 0 | 0 | 0 | ok |
+| ops_sparse.cu | kv_summary_kernel | 40 | 0 | 0 | 0 | 0 | ok |
+| ops_sparse.cu | sparse_pick_kernel | 44 | 0 | 0 | 32896 | 0 | ok |
+| ops_sparse.cu | sparse_pool_kernel | 24 | 0 | 0 | 0 | 0 | ok |
+| ops_sparse.cu | sparse_score_kernel<false> | 70 | 0 | 0 | 25600 | 0 | ok |
+| ops_sparse.cu | sparse_score_kernel<true> | 75 | 0 | 0 | 24704 | 0 | ok |

@@ -105,6 +105,9 @@ MG_HD int w4a16_real_k(int s, int t, int q, int e) { return 16 * t + 4 * s + 2 *
 
 // --------------------------------------------------------------------------------------------- KV addressing (#3 #12)
 MG_HD int64_t page_slot(const int32_t* tbl, int64_t pos) { return int64_t(tbl[pos / PAGE]) * PAGE + pos % PAGE; }
+// sparse r3 (per-kv-head page sets): a negative row slot r names kv head h's own page-table row ~r + h (rows ~r and
+// ~r + 1 hold the two heads' virtual tables); r >= 0 is the row of both heads, as before
+MG_HD int64_t tbl_row(int r, int h) { return r < 0 ? int64_t(~r) + h : int64_t(r); }
 // decode attn r7: the pool row (of [rows, nkv, bytes]) holding key slot `slot` of pool layer gl (Gl layers).
 // Token-major (lm = 0, before r7): [slot][layer]; layer-major (lm = 1, kvpool MG_KV_LAYOUT=layer): [page][layer][slot
 // in page], so one layer's keys of a page are one contiguous span (256 x nkv x 64 B codes, x 8 B scales).

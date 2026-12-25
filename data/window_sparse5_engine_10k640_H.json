@@ -1,0 +1,130 @@
+{
+ "load": {
+  "ok": true,
+  "seconds": 32.2,
+  "result": {
+   "seconds": 32.2,
+   "weights_s": 25.3,
+   "pool_tokens": 2097152,
+   "graphs": 12,
+   "failed": {},
+   "capture_s": 0.6,
+   "bytes": {
+    "weights": 15675865344,
+    "drafter": 1870902272,
+    "workspace": 532550720,
+    "tables": 27102604
+   },
+   "drafter": "CudaDrafter",
+   "drafter_graphs": 4,
+   "extend_graphs": 12,
+   "free_gib": 3.47,
+   "allocated_gib": 26.93,
+   "reserve": {
+    "rings": 421724160,
+    "workspace": 532550720,
+    "logits": 103448576,
+    "graphs": 268435456,
+    "drafter": 414257920
+   }
+  },
+  "free_gib": 3.47,
+  "peak_gib": null
+ },
+ "decode": {
+  "ok": true,
+  "seconds": 3.8,
+  "result": {
+   "short B=1": {
+    "ms": 10.863,
+    "tok_s": 92.1,
+    "graph": true
+   },
+   "short B=2": {
+    "ms": 10.93,
+    "tok_s": 183.0,
+    "graph": true
+   },
+   "short B=4": {
+    "ms": 10.959,
+    "tok_s": 365.0,
+    "graph": true
+   },
+   "128k B=1": {
+    "ms": 11.296,
+    "tok_s": 88.5,
+    "graph": true
+   },
+   "128k B=2": {
+    "ms": 11.758,
+    "tok_s": 170.1,
+    "graph": true
+   },
+   "128k B=4": {
+    "ms": 12.491,
+    "tok_s": 320.2,
+    "graph": true
+   },
+   "1M B=1": {
+    "ms": 14.16,
+    "tok_s": 70.6,
+    "graph": true
+   },
+   "1M B=2": {
+    "ms": 16.696,
+    "tok_s": 119.8,
+    "graph": true
+   },
+   "1M B=4": {
+    "ms": 21.364,
+    "tok_s": 187.2,
+    "graph": true
+   }
+  },
+  "free_gib": 3.47,
+  "peak_gib": 0.0
+ },
+ "needle": {
+  "ok": true,
+  "seconds": 94.5,
+  "result": [
+   {
+    "tokens": 260270,
+    "depth": 0.5,
+    "s": 46.5,
+    "answer": "7316492",
+    "hit": true
+   },
+   {
+    "tokens": 260270,
+    "depth": 0.9,
+    "s": 46.8,
+    "answer": "5520871",
+    "hit": true
+   }
+  ],
+  "free_gib": 3.19,
+  "peak_gib": 0.2
+ },
+ "copy": {
+  "ok": true,
+  "seconds": 10.6,
+  "result": {
+   "tokens": 60660,
+   "target": "Record 0320: fjord granite quartz harbor fjord iris nectar basalt marble delta raven umber iris cedar quartz tundra lumen harbor iris tundra pewter harbor kelp marble xenon velvet marble nectar iris granite ember sable yarrow yarrow willow marble lumen raven sable yarrow (checksum 939778).",
+   "fp8": {
+    "s": 8.7,
+    "exact": true,
+    "answer": "Record 0320: fjord granite quartz harbor fjord iris nectar basalt marble delta raven umber iris cedar quartz tundra lumen harbor iris tundra pewter harbor kelp marble xenon velvet marble nectar iris granite ember sable yarrow yarrow willow marble lumen raven sable yarrow (checksum 939778)."
+   },
+   "bf16": {
+    "s": 1.7,
+    "exact": true,
+    "answer": "Record 0320: fjord granite quartz harbor fjord iris nectar basalt marble delta raven umber iris cedar quartz tundra lumen harbor iris tundra pewter harbor kelp marble xenon velvet marble nectar iris granite ember sable yarrow yarrow willow marble lumen raven sable yarrow (checksum 939778)."
+   },
+   "answers_equal": true
+  },
+  "free_gib": 3.11,
+  "peak_gib": 0.08
+ }
+}

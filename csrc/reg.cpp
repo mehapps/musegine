@@ -46,6 +46,9 @@ TORCH_LIBRARY(musegine, m) {
         "Tensor(b!)? part_o, Tensor(c!)? part_ml, Tensor? row_cta, Tensor(d!)? row_ws, int coop2_from, "
         "Tensor? tmask=None, Tensor? kvs=None) -> ()",
         &mg::attention);
+  m.def("kv_summary(Tensor pk, Tensor pks, Tensor ids, Tensor(a!) km) -> ()", &mg::kv_summary);
+  m.def("sparse_select(Tensor q, Tensor desc, Tensor(a!) tbl, Tensor km, int glayer, Tensor(b!) qv, Tensor(c!) hmax, "
+        "Tensor(d!) sc, int inrow) -> ()", &mg::sparse_select);
   m.def("mma_peak(Tensor(a!) out, int kind, int iters) -> ()", &mg::mma_peak);
   m.def("attn_prof(Tensor(a!) out, bool reset) -> ()", &mg::attn_prof);
   m.def("sample(Tensor(a!) logits, Tensor temp, Tensor top_p, Tensor top_k, Tensor min_p, Tensor rep, Tensor freq, "

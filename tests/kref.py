@@ -1101,3 +1101,63 @@ def scale4_base(P):
     h = np.bincount((np.arange(R)[:, None] * W + s).ravel(), minlength=R * W).reshape(R, W)
     cs = np.concatenate([np.zeros((R, 1), np.int64), np.cumsum(h, 1)], 1)
     return np.argmax(cs[:, 15:15 + 241] - cs[:, :241], 1).astype(np.uint8)
+
+
+# ------------------------------------------------------------------------- sparse global attention (csrc/sparse.cuh)
+# ARCHITECTURE §6 "sparse global attention"; the host plan (which pages are candidates, the virtual table and
+# positions) is sparse.py. These are the kernels' arithmetic, bit-exact: the selection is discrete, so the kernel
+# and the torch path must pick the same pages.
+def sparse_summary(k):
+    """kv_summary_kernel: per page of dequantized keys k fp32 [n, nkv, hd] (n a multiple of 256: whole pages) the
+    elementwise min and max over its 256 slots -> fp32 [n / 256, nkv, 2, hd] (0 = min, 1 = max), + 0.0 (a -0 becomes
+    +0). Stored as bf16: exact (e2m1 x e4m3 has <= 6 significant bits)."""
+    p = k.reshape(-1, 256, *k.shape[1:])
+    return torch.stack([p.amin(1), p.amax(1)], 2) + 0.0
+
+
+def sparse_pool(q, sub=None):
+    """sparse_pool_kernel: a unit's pooled queries, q bf16 [n, nh, hd] -> fp32 [ceil(n / sub), nh, hd] (sub: rows a
+    pooled query, default n): per consecutive block of sub rows, the fp32 sum in row order (sequential, from 0), then /
+    its row count (IEEE division)."""
+    sub = sub or len(q)
+    out = []
+    for a in range(0, len(q), sub):
+        acc = torch.zeros(q.shape[1:], dtype=torch.float32)
+        for r in range(a, min(len(q), a + sub)):
+            acc = acc + q[r].float()
+        out.append(acc / float(min(len(q), a + sub) - a))
+    return torch.stack(out)
+
+
+def sparse_scores(qv, km, score=0):
+    """sparse_score_kernel: a page score per pooled query and q head: qv fp32 [m, nh, hd], km [nc, nkv, 2, hd]
+    (bf16-exact) -> fp32 [m, nh, nc] = sum over d in ascending order (sequential fp32 adds from 0) of score 0 (Quest's
+    upper bound of q.k over the page) max(fp32(q_d * min_d), fp32(q_d * max_d)), or score 1 (the box centre)
+    fp32(q_d * fp32((min_d + max_d) * 0.5)) (exact sum and halving), from the summary of the head's kv head. A 2-d qv
+    [nh, hd] gives [nh, nc]."""
+    if qv.dim() == 2:
+        return sparse_scores(qv[None], km, score)[0]
+    m, nh, hd = qv.shape
+    nkv = km.shape[1]
+    q = qv.view(m, nkv, nh // nkv, hd)
+    lo, hi = km[:, :, 0].float().permute(1, 2, 0), km[:, :, 1].float().permute(1, 2, 0)  # [nkv, hd, nc]
+    mid = (lo + hi) * 0.5
+    acc = torch.zeros(m, nkv, nh // nkv, km.shape[0])
+    for d in range(hd):
+        qd = q[:, :, :, d, None]
+        acc = acc + (torch.maximum(qd * lo[None, :, None, d], qd * hi[None, :, None, d]) if score == 0
+                     else qd * mid[None, :, None, d])
+    return acc.reshape(m, nh, -1)
+
+
+def sparse_pick(ub, k, nkv=0):
+    """sparse_pick_kernel: s = max over pooled queries and heads of (score - that (query, head)'s max over the
+    candidates) (fp32; <= 0, exactly +0 at each one's best page); the k largest s, ties to the lower index -> int64
+    candidate indices, ascending. ub [m, nh, nc] (or [nh, nc]). nkv > 0 (sparse r3, MG_SPARSE_HEADS): one pick per kv
+    head over its nh / nkv q heads -> [nkv, k]."""
+    d = ub - ub.amax(-1, keepdim=True)
+    if nkv:
+        d = d.reshape(-1, nkv, d.shape[-2] // nkv, d.shape[-1]).transpose(0, 1).reshape(nkv, -1, d.shape[-1])
+        return torch.stack([torch.sort(-x.amax(0), stable=True).indices[:k].sort().values for x in d])
+    s = d.reshape(-1, ub.shape[-1]).amax(0)
+    return torch.sort(-s, stable=True).indices[:k].sort().values

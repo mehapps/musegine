@@ -425,6 +425,8 @@ ADAPT = os.environ.get("MG_SPEC_ADAPT", "1") == "1"  # window spec5: code 259->2
 # +4-14% tokens per round at ~equal tok/s greedy; T = 1 can't be replayed offline (no coupled noise), so the window decides.
 ADAPT_T = os.environ.get("MG_SPEC_ADAPT_T", "0") == "1"
 CAL_W = (0.7733, 0.0595, 0.0022, 0.4045, -0.9404, 0.5733, 0.2973, -0.2861, 1.0389)  # spec_eval.py adapt (8 + bias)
+if os.environ.get('MG_CAL_W'):  # (a retrained drafter's own fit, comma-separated: train/eval_accept.py --out + adapt)
+    CAL_W = tuple(float(x) for x in os.environ['MG_CAL_W'].split(','))
 # extra per-round host + extend of a 32-row tree vs a 16-row one, in plain steps (window decode: extend 0.456 vs
 # 0.34 ms, host 0.779 vs 0.711, of a 10.6 ms step)
 TREE31_REST = 0.017

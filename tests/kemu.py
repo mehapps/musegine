@@ -403,7 +403,7 @@ class Emu:
                 k_scr is None, 'attention: tmask needs decode rows with one CTA each'
             assert tmask.dtype == torch.int64, 'attention: tmask int64 (spec r8: 64-row trees)'
             tm = [int(v) & ((1 << 64) - 1) for v in tmask.tolist()]
-        for x0, x1, z, w in self._seqs(cta):
+        for x0, x1, z, w in self._seqs(cta, row_slot):
             if tmask is not None and any(tm[x0:x1]):  # tree rows: one kref call per row
                 for r in range(x0, x1):
                     self._attn_rows(q, gate, out, p, row_slot, r, r + 1, z, window, G, kind, pk, pks, pv, pvs, tbl,
@@ -434,9 +434,12 @@ class Emu:
             spos[own] = anchor + torch.tensor(bits)[kpos[own] - anchor]
         rs = int(row_slot[x0])
         if kind == 0:
-            sl = tbl.long()[rs, spos // kref_page()] * kref_page() + spos % kref_page()
             pg = kref_page()  # (decode attn r7: a 5-d pool is layer-major [pages, G, PAGE, NKV, b])
-            rows = {n: (t.view(U8)[sl // pg, glayer, sl % pg] if t.dim() == 5 else t.view(U8)[sl, glayer])
+            # sparse r3: row slot < 0 = kv head h's table in row ~rs + h (index.h tbl_row); slots [n, nkv]
+            trows = [rs] * pk.shape[-2] if rs >= 0 else [~rs + h for h in range(pk.shape[-2])]
+            sl = torch.stack([tbl.long()[r, spos // pg] * pg + spos % pg for r in trows], 1)
+            hh = torch.arange(len(trows))
+            rows = {n: (t.view(U8)[sl // pg, glayer, sl % pg, hh] if t.dim() == 5 else t.view(U8)[sl, glayer, hh])
                     for t, n in ((pk, 'k'), (pks, 'ks'), (pv, 'v'), (pvs, 'vs'))}
             rows['ks'], rows['vs'] = rows['ks'].view(F8), rows['vs'].view(F8)
             k, v = kref.kv_page_read(rows)
@@ -486,11 +489,52 @@ class Emu:
                     o = kref.attention(q[r0:r1], p[r0:r1], k, v, kpos, window=window, scale=scale, block=ps0)
                     out[r0:r1] = o.reshape(r1 - r0, -1)
 
+    # -------------------------------------------------------------------- sparse global attention (sparse.cuh)
+    def _kv_summary(self, pk, pks, ids, km):
+        """kref.sparse_summary of slots [0, valid) of each listed page (page 0 / 0 slots: skipped), every layer."""
+        assert ids.dtype == torch.int32 and ids.dim() == 2 and ids.shape[1] == 2 and km.dtype == BF and km.dim() == 5
+        for page, nv in ids.tolist():
+            if page <= 0 or nv <= 0:
+                continue
+            if pk.dim() == 5:  # layer-major [pages, G, 256, nkv, b]
+                c, sc = pk.view(U8)[page, :, :nv], pks.view(U8)[page, :, :nv]
+            else:  # token-major [slots, G, nkv, b]
+                c, sc = pk.view(U8)[page * 256:page * 256 + nv].transpose(0, 1), \
+                    pks.view(U8)[page * 256:page * 256 + nv].transpose(0, 1)
+            k = kref.nvfp4_dequant(c, sc.view(F8))  # [G, nv, nkv, hd]
+            km[page] = (torch.stack([k.amin(1), k.amax(1)], 2) + 0.0).to(BF)
+
+    def _sparse_select(self, q, desc, tbl, km, glayer, qv, hmax, sc, inrow):
+        """Per unit of the descriptor block (sparse.py SD_*; rows 0: skipped): kref.sparse_pool -> sparse_scores
+        over the candidates' summaries of this layer -> sparse_pick -> the virtual table row (sparse.vtable)."""
+        import sparse
+        assert desc.dtype == torch.int32 and desc.dim() == 2 and desc.shape[1] == sparse.SD and tbl.dtype == torch.int32
+        nu = desc.shape[0] - 1
+        tiles = 0
+        for u in range(nu):
+            r0, n, trow, ns, nc, k, rs, re, out, soff, t0, slot, sub, score, heads = desc[u].tolist()
+            assert t0 == tiles, f'sparse_select: unit {u} first tile {t0} != {tiles} (nondecreasing, skipped rows too)'
+            if n <= 0:
+                continue
+            assert 0 < k <= nc <= 8192 and score in (0, 1) and -(-n // max(sub, 1)) <= sparse.SUBMAX and \
+                (not inrow or n == 1), f'sparse_select: unit {u} {desc[u].tolist()}'
+            tiles += -(-nc // sparse.PT)
+            pages = tbl[trow].long()
+            ub = kref.sparse_scores(kref.sparse_pool(q[r0:r0 + n], max(sub, 1)), km[pages[ns:ns + nc], glayer].float(),
+                                    score)
+            pl = sparse.Plan(ns, nc, k, rs, re, 0)
+            for h, ix in enumerate(kref.sparse_pick(ub, k, 2) if heads else [kref.sparse_pick(ub, k)]):
+                v = sparse.vtable(pages.tolist(), pl, ix.tolist())  # (per kv head: rows out, out + 1)
+                tbl[out + h, :len(v)] = torch.tensor(v, dtype=torch.int32)
+        assert int(desc[nu, 0]) == tiles, f'sparse_select: tile count {int(desc[nu, 0])} != {tiles}'
+
     @staticmethod
-    def _seqs(cta):
-        out = []
+    def _seqs(cta, row_slot=None):
+        """Consecutive CTAs of one sequence (same (z, w)) as one row range; with row_slot, also the same table / ring
+        row (a CTA reads row_slot[its first row] for all its rows: sparse global attention's per-unit virtual tables)."""
+        out, rs = [], None if row_slot is None else row_slot.tolist()
         for x0, x1, z, w in cta.tolist():
-            if out and out[-1][2:] == [z, w] and out[-1][1] == x0:
+            if out and out[-1][2:4] == [z, w] and out[-1][1] == x0 and (rs is None or rs[out[-1][0]] == rs[x0]):
                 out[-1][1] = x1
             else:
                 out.append([x0, x1, z, w])

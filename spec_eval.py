@@ -835,6 +835,8 @@ def adapt_cmd():
               "round (untilted) | tilted tok/round, ms/round -> B=1 tok/s")
         for c in ("code", "prose", "tools", "reasoning"):
             rs = [r for r in rows if r["key"][1] == T and r["cat"] == c]
+            if not rs:  # (other recordings, e.g. train/eval_accept.py's held-out set: the CAL_W fit above is the point)
+                continue
             line = []
             for sh in shapes:
                 tk = tilted(rs, lambda r: r[sh], live[c])
@@ -864,6 +866,66 @@ R8_MODEL = {'512:16': 1.059, '512:32': 1.125, '512:64': 1.25, '32768:16': 1.146,
             '1048512:64': 7.5}
 
 
+class _LiveRec:
+    """live_sim's drafter: the lattice's own walk at each anchor (cand / S recorded teacher-forced)."""
+
+    def __init__(self, L):
+        self.at = {p: i for i, p in enumerate(L["anchors"])}
+        self.L = L
+
+    def state(self):
+        return None
+
+    def extend(self, st, taps, c):
+        pass
+
+    def draft(self, p):
+        i = self.at[p]
+        d = dflash2.Drafter.walk(self.L["cand"][i], self.L["S"][i].float())
+        d.z = self.L["S"][i].float()
+        return d
+
+
+def live_sim(j, L, tree_n, adapt, plain=10.5):
+    """One greedy recording j (ids, P) walked round by round through Spec.prep / take with lattice L (anchors, cand,
+    S) as the drafter, the next anchor at p + 1 + kept (only visited anchors count). -> (tokens, rounds, ms) under
+    spec.round_cost (verify table + DRAFT + ROUND_REST), copies plain x verify_cost + 0.9, plain steps plain + 0.4.
+    (spec r7 / r8's replay; train/eval_accept.py runs it on new drafters' lattices.)"""
+    PLAIN = plain
+    ids = _turn(j)
+    rec = _LiveRec(L)
+    sp = spec.Spec(rec, ids[:j["P"]])
+    sp.st = object()
+    p, tok, ms, rounds = j["P"], 0, 0.0, 0
+    while p in rec.at:
+        sp.tree_n, sp.adapt = tree_n, adapt
+        go, plan = sp.prep(ids[p], left=len(ids) - p)
+        d = rec.draft(p) if go else None
+        dr, _ = sp.take(d, plan)
+        truth = ids[p + 1:]
+        if sp.tree is not None:
+            par, dep = sp.tree
+            k = len(spec.tree_accept(par, dr, lambda nd: truth[0] if nd < 0 else
+                                     (truth[dep[nd] + 1] if dep[nd] + 1 < len(truth) else -1)))
+        else:
+            k = kept_list(truth, dr)
+        kind = sp.last[0] if sp.last else "plain"
+        if kind == "draft" and sp.last[2] == 0 and not dr:
+            ms += PLAIN * (1 + spec.DRAFT) + 0.6
+        elif kind == "plain":
+            ms += PLAIN + 0.4
+        elif kind == "copy":
+            ms += PLAIN * spec.verify_cost(max(len(dr), 1)) + 0.9
+        else:
+            ms += PLAIN * spec.round_cost(len(dr))
+        out = ids[p + 1:p + k + 2]
+        sp.commit(None, dr, out)
+        tok += len(out)
+        rounds += 1
+        p += len(out)
+    return tok, rounds, ms
+
+
 def live_cmd(model_costs=False):
     """Live-round replay (spec r7's /tmp sim, now here): every greedy recording walked round by round through
     Spec.prep / take with the lattice's own walk as the drafter, the next anchor at p + 1 + kept. Round ms = 10.5 x
@@ -882,57 +944,8 @@ def live_cmd(model_costs=False):
             tab.setdefault(w, []).append((c, v))
         spec.VERIFY = {w: sorted(p) for w, p in tab.items()}
 
-    class Rec:
-        def __init__(self, L):
-            self.at = {p: i for i, p in enumerate(L["anchors"])}
-            self.L = L
-
-        def state(self):
-            return None
-
-        def extend(self, st, taps, c):
-            pass
-
-        def draft(self, p):
-            i = self.at[p]
-            d = dflash2.Drafter.walk(self.L["cand"][i], self.L["S"][i].float())
-            d.z = self.L["S"][i].float()
-            return d
-
     def sim(key, tree_n, adapt):
-        j, L = jobs[key], lat[key]
-        ids = _turn(j)
-        rec = Rec(L)
-        sp = spec.Spec(rec, ids[:j["P"]])
-        sp.st = object()
-        p, tok, ms, rounds = j["P"], 0, 0.0, 0
-        while p in rec.at:
-            sp.tree_n, sp.adapt = tree_n, adapt
-            go, plan = sp.prep(ids[p], left=len(ids) - p)
-            d = rec.draft(p) if go else None
-            dr, _ = sp.take(d, plan)
-            truth = ids[p + 1:]
-            if sp.tree is not None:
-                par, dep = sp.tree
-                k = len(spec.tree_accept(par, dr, lambda nd: truth[0] if nd < 0 else
-                                         (truth[dep[nd] + 1] if dep[nd] + 1 < len(truth) else -1)))
-            else:
-                k = kept_list(truth, dr)
-            kind = sp.last[0] if sp.last else "plain"
-            if kind == "draft" and sp.last[2] == 0 and not dr:
-                ms += PLAIN * (1 + spec.DRAFT) + 0.6
-            elif kind == "plain":
-                ms += PLAIN + 0.4
-            elif kind == "copy":
-                ms += PLAIN * spec.verify_cost(max(len(dr), 1)) + 0.9
-            else:
-                ms += PLAIN * spec.round_cost(len(dr))
-            out = ids[p + 1:p + k + 2]
-            sp.commit(None, dr, out)
-            tok += len(out)
-            rounds += 1
-            p += len(out)
-        return tok, rounds, ms
+        return live_sim(jobs[key], lat[key], tree_n, adapt, PLAIN)
 
     print(f"verify costs: {'spec r8 model' if model_costs else spec.COST_FILE}: "
           + ", ".join(f"W{w} {spec.verify_cost(w - 1):.3f}" for w in (16, 32, 64)))

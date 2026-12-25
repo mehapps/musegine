@@ -1,0 +1,113 @@
+{
+ "load": {
+  "ok": true,
+  "seconds": 32.6,
+  "result": {
+   "seconds": 32.6,
+   "weights_s": 26.4,
+   "pool_tokens": 2097152,
+   "graphs": 12,
+   "failed": {},
+   "capture_s": 0.6,
+   "bytes": {
+    "weights": 15675865344,
+    "drafter": 1870902272,
+    "workspace": 532550720,
+    "tables": 27102604
+   },
+   "drafter": "CudaDrafter",
+   "drafter_graphs": 4,
+   "extend_graphs": 12,
+   "free_gib": 3.47,
+   "allocated_gib": 26.93,
+   "reserve": {
+    "rings": 421724160,
+    "workspace": 532550720,
+    "logits": 103448576,
+    "graphs": 268435456,
+    "drafter": 414257920
+   }
+  },
+  "free_gib": 3.47,
+  "peak_gib": null
+ },
+ "kl8long": {
+  "ok": false,
+  "seconds": 1844.2,
+  "result": {
+   "long512k": {
+    "tokens": 511157,
+    "scored": 2048,
+    "noise_mean_kl": 0.021862022578716278,
+    "noise_top1": 0.96240234375,
+    "seeds": [
+     {
+      "mean_kl": 0.020643260329961777,
+      "max_kl": 1.4695650339126587,
+      "top1": 0.96240234375
+     },
+     {
+      "mean_kl": 0.019541023299098015,
+      "max_kl": 0.9490640163421631,
+      "top1": 0.96533203125
+     },
+     {
+      "mean_kl": 0.021862022578716278,
+      "max_kl": 2.3598592281341553,
+      "top1": 0.97021484375
+     },
+     {
+      "mean_kl": 0.020701074972748756,
+      "max_kl": 1.219796061515808,
+      "top1": 0.96484375
+     }
+    ],
+    "fp8x10": {
+     "mean_kl": 0.02210943214595318,
+     "max_kl": 4.330388069152832,
+     "top1": 0.966796875,
+     "mean_pct": 100.0,
+     "pass": true
+    },
+    "fp8x10k1024@C": {
+     "mean_kl": 0.029253672808408737,
+     "max_kl": 1.007887840270996,
+     "top1": 0.958984375,
+     "mean_pct": 100.0,
+     "pass": false
+    },
+    "fp8x10k1024@E": {
+     "mean_kl": 0.02967401221394539,
+     "max_kl": 1.9436736106872559,
+     "top1": 0.95751953125,
+     "mean_pct": 100.0,
+     "pass": false
+    },
+    "fp8x10k1536@E": {
+     "mean_kl": 0.022924022749066353,
+     "max_kl": 3.6834726333618164,
+     "top1": 0.96142578125,
+     "mean_pct": 100.0,
+     "pass": true
+    },
+    "fp8x10k640@F": {
+     "mean_kl": 0.03127070888876915,
+     "max_kl": 1.1853430271148682,
+     "top1": 0.96044921875,
+     "mean_pct": 100.0,
+     "pass": false
+    },
+    "fp8x10k640@G": {
+     "mean_kl": 0.026637837290763855,
+     "max_kl": 3.7822952270507812,
+     "top1": 0.9599609375,
+     "mean_pct": 100.0,
+     "pass": false
+    },
+    "s": 1842.4
+   }
+  },
+  "free_gib": 1.9,
+  "peak_gib": 1.56
+ }
+}

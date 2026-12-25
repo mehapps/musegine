@@ -19,4 +19,5 @@ data/gpu_ref/
 *.so
 .venv-gpu/
 third_party/ncu/
-data/kl8long_docs.json
+data/kl8long_docs*.json
+data/books/

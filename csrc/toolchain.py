@@ -11,7 +11,7 @@ import os
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CSRC = os.path.join(ROOT, 'csrc')
-SOURCES = ['reg.cpp', 'ops_gemm.cu', 'ops_glue.cu', 'ops_attn.cu', 'ops_misc.cu', 'ops_drafter.cu', 'ops_mega.cu']
+SOURCES = ['reg.cpp', 'ops_gemm.cu', 'ops_glue.cu', 'ops_attn.cu', 'ops_misc.cu', 'ops_drafter.cu', 'ops_mega.cu', 'ops_sparse.cu']
 ARCH = ['-gencode', 'arch=compute_120a,code=sm_120a']
 NVCC_FLAGS = ARCH + [
     '-O3',

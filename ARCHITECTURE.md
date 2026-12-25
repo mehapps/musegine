@@ -1825,6 +1825,180 @@ in `__host__ __device__` functions so CPU tests cover it. Startup captures every
   differ only from a row the CPU drafter had conf < 0.9: GEMM order and expf flip near-ties), and code spec tok/s at
   B = 1.
 
+- **Sparse global attention** (SHELVED after windows sparse r1-r5: default off, `MG_SPARSE=0` in code and compose;
+  the code stays; window: `window_sparse.sh`). New numerics. Conclusion and results table at the end of this entry.
+  - *Why.* Six exact restructures of global prefill attention plateaued at ~415-435 TF (cold prefill r1-r13): a
+    cold 1M prompt is ~390 s, ~75% of it global fp8 attention; long agent turns pay global attention in the suffix
+    prefill and every decode step (1M B = 4: 12.7 of 22.5 ms). The remaining lever is computing less.
+  - *Literature, what fits pages of 256 with NVFP4 K.* Quest (per-page elementwise K min / max, the bound
+    sum_d max(q_d min_d, q_d max_d) >= every q.k in the page, top-K pages per query) for decode / verify; MoBA / NSA
+    (block top-K with the current block and a local window always kept) with a pooled query (MInference / FlexPrefill
+    estimate block patterns from pooled queries) for prefill; StreamingLLM's sink. XAttention's antidiagonal scoring
+    and DuoAttention's per-head split need per-head key sets, and the pool shares one page table across both kv heads
+    and all 13 layers' attention calls: not taken. A cumulative-score threshold budget (FlexPrefill / XAttention) makes
+    the key counts data-dependent, and the prefill kernel's scratch table (kvs) and the graphs' launches need them on
+    the host: fixed page budgets only.
+  - *The trick: no kernel change.* The 13 global layers are NoPE, so a key's position only enters the causal mask.
+    Attending to a subset of whole pages is the dense kernel over a *virtual page table* listing only the kept pages,
+    with every query row's position shifted down by the dropped tokens (D, a multiple of 256: in-page offsets keep).
+    coop3 decode, the fp8 ping-pong prefill + kv8 fill + key split, the tree remap (index.h tree_key is
+    shift-invariant) all run unchanged on (virtual table row, virtual position). A full budget gives the identity
+    table and D = 0: dense bit for bit.
+  - *Units and the plan* (sparse.py `plan`). A decode / verify row is a unit (c = its position); a prefill chunk is
+    cut into `MG_SPARSE_QB`-row units (default 128) at absolute multiples (c = the chunk's first position). A unit at
+    positions [a, b] keeps: the first `MG_SPARSE_SINK` pages (1), the top-K candidates (`MG_SPARSE_PAGES`, default
+    256), then every page from rs = min(page(a - `MG_SPARSE_RECENT`), page(c)) (2,048) to its last readable page
+    (a verify tree's storage rows: pos0 + n - 1). Candidates are the full pages between the sinks and rs, so their
+    summaries are final and the chunk's own rows (pages summarized only at the end of the step) are always attended
+    densely. A unit is dense (real table, real positions) below `MG_SPARSE_FROM` keys (65,536) or when the candidates
+    fit the budget; `MG_SPARSE_FORCE=1` sends those through the selection too (the identity table: the matrix's
+    full-budget check). All knobs are read per step; a captured graph reads them from the meta buffer.
+  - *Summaries* (csrc/sparse.cuh `kv_summary_kernel`, kref.sparse_summary): per page, layer, kv head and dim, the min
+    and max of the dequantized K (bf16: exact, e2m1 x e4m3 has <= 6 bits; -0 -> +0). model.Cuda keeps them in `km`
+    [pool pages, 13, 2, 2, 128] bf16 (13,312 B a page, 109 MB at the 2M pool, only under MG_SPARSE=1 at load) and
+    writes them at the end of every step for the pages the step wrote (`sum` list in the meta: graph-safe), after SSD
+    loads (kvpool `on_pages`) and after tree K / V moves. Not on disk: they are derived from K, so no FORMAT bump, the
+    512 GB cache stays valid and extents stay 15.3 MB; a restore recomputes them (~1 ms a GB of pages). A page's
+    final summary is always written: the step that writes its last slot with accepted tokens touches it (a verify
+    step's rejected rows are rewritten, and resummarized, by the next step).
+  - *Selection* (`sparse_select` op, 4 launches a global layer when a block has sparse units; kref sparse_pool /
+    sparse_scores / sparse_pick, bit-exact: the choice is discrete). Pool: the unit's queries summed in row order, /
+    n (a decode row: itself). Score pass 1: the Quest bound per (candidate, q head), sequential over d, each head's max
+    over the candidates (atomicMax of an order-preserving key: order-independent). Pass 2: s = max over heads of (bound
+    - head max): a page counts if it is near its best page for any head (top-K per head, unioned by the max).
+    Persistent CTAs over 32-candidate tiles (a unit found by binary search over nondecreasing tile starts). Pick: one
+    1,024-thread CTA a unit, a 32-step radix select of the K-th key, the K largest (ties to the lower index) compacted
+    in index order, written with the sinks and the recent pages into the unit's virtual table row (tbl32 rows after
+    the eager rows: one per decode row, then the eager units).
+  - *Wiring* (model.py). Torch path `_layer`: the same plan / kref selection, keys gathered, the attention on
+    virtual positions. Cuda `_sp_fill`: vpos / vrst meta rows (= pos / rst for dense rows), descriptor blocks (decode
+    rows at fixed slots: graph-safe; eager units), the eager calls (<= 4 units a call: the fp8 kernel's kvs table holds
+    4 sequences; each unit is a pseudo-sequence whose CTAs never straddle it), the summary list. Each decode bucket
+    gets a second graph with the selection (`sgraphs`), replayed when a decode row is sparse that step; the dense graph
+    adds only the per-step summary launch. Sparse decode turns the verify kernel off (its 8-row groups share one table
+    row; coop3 reads row_slot per one-row CTA) and multi-row decode CTAs (MG_VERIFY_CTA 0 / 4) stay dense.
+  - *Bit properties, sparse on.* Hold: batched == alone, spec == plain (a verify row selects exactly as the plain
+    decode row at its position: same q, same final summaries, same plan from its own position), graph == eager,
+    emulated CUDA path == torch path, below FROM / full budget == dense. Relaxed: chunked == whole and warm == cold
+    (the prefill units' recent window reaches back to the chunk's start), decode == prefill (as fp8).
+  - *Expected* [e] (bench + window measure): per row ~K x 256 + ~3.3k keys (sink, recent, in-chunk) against ~512k on
+    average for a cold 1M prompt; the 4-unit calls run ~60-70% of the dense kernel's efficiency (key split folds,
+    waves). Cold 1M (~100 s of linears + ~290 s attention): K 64 ~120 s (x3.2), 256 ~160 s (x2.4), 1,024 ~330 s. Cold
+    256k (45.4 s; sparse rows only past 64k): K 64 ~33 s, 256 ~40 s. Decode 1M: B = 1 global attention 3.9 -> ~0.9 ms
+    incl. ~0.3 ms of selection (step ~14.2 -> ~11.2 ms), B = 4 12.7 -> ~2 ms (step ~22.5 -> ~12 ms) at K 256. The
+    1M suffix prefill of an agent turn shrinks the same way (~16.5 ms of global attention for one row -> ~1-2 ms).
+  - *Checks.* CPU (tests/test_sparse.py): the plan (candidates, recent window incl. tree rows, D), the kernels'
+    selection algorithm replayed in numpy == kref (ties, K = all, 8,192 candidates) and the tile -> unit search, kemu's
+    kv_summary == kref in both layouts, the SSD-load hook, torch path below FROM / full budget == dense bit for bit,
+    emulated CUDA == torch (tokens + top-5 logprobs, prefill units in several calls, sparse graphs), full budget ==
+    dense on the CUDA path, verify rows == plain, an SSD restore. GPU matrix (`-k sparse`): kv_summary and
+    sparse_select == kref (eager and in a graph), virtual tables == compacted pools (the kept pages copied into a
+    fresh pool, dense kernels: decode coop3 rows, fp8x 10 / 3 prefill units in 4-unit calls) and full budget == dense,
+    bit for bit. `--bench-sparse`: one layer dense vs select + sparse attention at 128k / 512k / ~1M, K 64 / 256 /
+    1,024 (decode B = 1 / 4, a 2,040-row prefill chunk).
+  - *Gate* (window_sparse.sh; prod numerics fp8x 10 underneath; ~110 min): matrix -> bench -> cold TTFT 256k / ~1M
+    dense and per budget -> decode at 1M B = 1 / 4 per budget -> per budget: needle 256k, ~60k copy (sparse from 16k
+    keys, bf16 dense reference), kl8 (7 short prompts: below every threshold, == dense) -> kl8long 16k / 64k / 128k
+    + a frozen ~256k doc (MG_KL8LONG_256), 8 seeds, every budget in one step (`10kK` entries, sparse from 8k keys) ->
+    the ~1M needle through the server (haystack prefill + 2 restored agent turns) per budget. Adoption (budget, FROM)
+    is the user's call on those numbers.
+  - *Not done.* Per-head page sets (DuoAttention-style; one page table per call), a cumulative-score budget (host
+    key counts), cached selections across prefill units or decode steps (Quest reselects every step; the selection is
+    ~0.3 ms a step at 1M B = 1), sparse sliding layers (2,048 keys already).
+  - *Window sparse (r1, measured).* Matrix all bit-exact. K 1,024 passes every gate (<= 256k it is dense; 1M needle
+    OK): cold 1M 394 -> 272 s, decode 1M B = 1 14.2 -> 12.3 ms, B = 4 22.5 -> 15.0; adopted in compose.musegine.yaml
+    (MG_SPARSE=1, MG_SPARSE_PAGES=1024). K 256: cold 1M 159 s, 256k 38 s, needles 256k / 1M and copy pass, kl8long
+    fails at 128k (mean KL 1.13x noise, top-1 0.973 vs 0.977) and 256k (3.7x, 0.923 vs 0.963). K 64 fails the 256k
+    needle, kl8long >= 64k and the 1M needle (cold 1M 126 s). Decode selection at 128k: 31 us vs 23 us of attention a
+    layer.
+  - *Sparse r2 (selection quality; CPU-built, gate clean, not yet run; window: `window_sparse.sh`, now the r2 sweep).*
+    Knobs, all read per step (graph-safe: score kind and rows a pooled query ride in the unit descriptor, SD 14):
+    `MG_SPARSE_SUB` (rows a pooled query inside a prefill unit, <= 8 sub-queries a unit: a page counts if it is near
+    its best page for any (sub-query, head); kref sparse_pool(q, sub)), `MG_SPARSE_SCORE=1` (the page's box centre
+    sum_d q (min + max) / 2 instead of Quest's bound, which a few outlier dims of a page dominate; same summaries, exact
+    halving), `MG_SPARSE_FRAC` (K = max(MG_SPARSE_PAGES, ceil(FRAC x candidates)): a budget proportional to context
+    with a floor), plus the existing MG_SPARSE_RECENT / SINK / QB. Decode blocks skip the pool launch (a one-row unit's
+    pooled query is the row itself, read by the score kernel; `sparse_select(..., inrow)`), and the pick kernel resets
+    the unit's head maxima after use (no reset in the pool). Per-kv-head page sets stay out: the attention kernels take
+    one page-table row per query row (row_slot[cta.x]) for both kv heads, so per-head tables need a kernel change.
+    The window runs kl8long 16k-256k for K 256 / 512 plain and with variants A (recent 8k, 4 sinks, centre, 32-row
+    sub-queries), B (A with Quest's bound), C (recent 16k, 4 sinks, centre, 64-row units of 16-row sub-queries) in one
+    step, then takes K 512 plain and the smallest-K config that passed every kl8long prompt through cold TTFT, decode
+    1M, needle 256k + copy and the 1M needle.
+  - *Window sparse r2 (failed): `misaligned address` in every engine run* (kl8long at 128k, cold, decode, the 1M
+    needle), matrix all pass. Cause: the descriptor grew 12 -> 14 ints, so the meta regions after it moved by 8 bytes
+    and the sparse prefill calls' CTA table (`csp`), which the attention kernels read as int4, sat 8 bytes off 16; the
+    matrix cases built their own (aligned) tensors. Fix: `Cuda._views` starts every region after the per-row arrays on
+    16 bytes (the dense layout's offsets are unchanged: they already were). Guards: the global-attention block of a
+    step is now `Cuda._gattn`, and the matrix case 'sparse engine shapes' drives it on a weightless backend attached
+    to the real pool (2M tokens, 13 layers, layer-major), meta buffer and tables: a 2,040-row chunk at 300k and decode
+    B = 1 / 4 (eager and captured), dense / full budget (== dense) / K 1,024 / K 256 / K 256 variant A, plus the
+    alignment of every int4-read region; tests/test_sparse.py runs it on the CPU with emulated ops. K 1,024 plain
+    computes what r1 did (whole-unit pooled query, Quest bound: the r2 defaults); the window re-measures it first.
+  - *Window r2b / r3 quick sweep (measured).* K 512 plain: cold 1M 198 s, needles / copy pass, kl8long 256k 0.0785 vs
+    noise 0.047. Variant C (recent 16k, 4 sinks, centre score, 64-row units of 16-row sub-queries) is the best
+    selection: K 512@C 256k 0.0566 (1.2x); K 640@C passes every gate (kl8long 256k 0.0457 vs 0.047; needles 256k / 1M,
+    copy), cold 1M 241.6 s, decode 1M B = 1 12.02 ms, B = 4 13.94 ms; cold 256k 47.6 s vs dense 45 (no gain there).
+    Adopted in compose.musegine.yaml: PAGES 640, RECENT 16384, SINK 4, SCORE 1, SUB 16, QB 64, FROM 393216.
+  - *Sparse r3 (per-kv-head page sets; CPU-built, gate clean, not yet run).* `MG_SPARSE_HEADS=1`: each kv head keeps
+    its own K pages, picked from its own 16 q heads' scores (score pass 2 reduces per half-warp; the pick runs one CTA
+    per (unit, kv head)). Kernel change, the only one sparse needed: a negative row slot r names kv head h's page
+    table row ~r + h (index.h `tbl_row`), applied at every page-table read of the attention kernels (fetch_pages, coop,
+    coop2, coop3 via C3Row.hs, the prefill v1 / v2 / verify kernels, kv8_fill); r >= 0 reads as before, so every dense
+    and shared-table path keeps its bits (registers: coop3's default instance and the fp8 ping-pong / kv8 fill
+    unchanged, coop3 variants within -6 / +4, prefill v1 fallback 248 -> 255, no spills). The two heads keep the same
+    key count, so the virtual positions stay shared; each unit owns two adjacent virtual table rows. kref
+    sparse_pick(nkv=2), the torch path and kemu gather keys per head. Checks: emulated == torch with heads on, the
+    matrix selection case with a per-head unit, the engine-shapes case with per-head K and full budget (== dense).
+    Profiling: `tests/gpu_profile.py -k prefill` takes MG_PROF_PREFILL_CTX (the cold 1M cost split per op, dense vs
+    sparse); kl8long gains a frozen ~512k doc (MG_KL8LONG_512, a 4-seed bf16 band). Not built: a cheaper selection
+    (fused into the attention prologue, or 2-level summaries): at 256k the budget, not the selection, makes sparse a
+    loss (640 pages = 164k keys against ~128k dense on average), and the profile sizes the selection at 512k / 1M
+    first.
+  - *Windows sparse4 / sparse5 / book1m (measured).* Per-op profile of a 2,040-row chunk (sparse 640@C, the adopted
+    r2b config): at 1M dense 1,233 ms (global attention 1,042) vs sparse 486 (attention 284, selection 7.6-14.7); at
+    512k 717 vs 470. The selection is cheap; attention dominates. The ~512k doc (4-seed band, noise 0.0219) failed
+    640@E (0.0400) and 384-512@E (~0.047), so compose went back to MG_SPARSE=0. The code-text ~1M doc was degenerate
+    (noise 0.0003, top-1 1.000: ~93% of its scored tail continues an earlier 8-gram), so it was replaced by book1m
+    (8 Project Gutenberg novels, 1,000,744 tokens, the first novel's ending scored ~1M tokens after its start; 1% of
+    the tail copyable; 2-seed band: noise 0.0582, top-1 0.89).
+  - *Results (kl8long mean KL vs the noise band's worst seed; pass = <= 1.05x and top-1 within 2 points).*
+
+    | config | 128k | 256k | 512k | 1M (book1m) | cold 256k / 512k / 1M (s) | decode 1M B = 1 / 4 (ms) |
+    |---|---|---|---|---|---|---|
+    | noise band | 0.0198 | 0.047 | 0.0219 | 0.0582 | | |
+    | dense (prod fp8x 10) | pass | pass | 0.0221 pass | 0.0559 pass | 45 / - / 394 | 14.2 / 22.5 |
+    | K 64 (r1) | - | needle 256k / 1M fail | | | - / - / 126 | |
+    | K 256 (r1) | 0.0223 fail | 0.172 fail | | | 38 / - / 159 | |
+    | K 512 (r1) | 0.0161 | 0.0785 fail | | | 44 / - / 198 | |
+    | K 1,024 (r1, adopted then) | dense | dense | | needle pass | 45 / - / 272 (269 r2b) | 12.3 / 15.0 |
+    | K 256@A / @C (r2) | 0.0197 / 0.0190 | 0.181 / 0.153 fail | | | | |
+    | K 512@A / @B / @C (r2) | 0.0161 | 0.0824 / 0.0772 / 0.0566 fail | | | | |
+    | K 640@C (r2, adopted then, FROM 393k) | pass | 0.0457 pass | | needle pass | 47.6 / - / 241.6 | 12.02 / 13.94 |
+    | K 768@C | | 0.0436 pass | | | | |
+    | K 384-512@E (per kv head, r3) | | ~0.062-0.065 fail | ~0.047 fail | | | |
+    | K 640@E | | 0.0426 pass | 0.0400 fail | | | |
+    | K 1,024@C / @E | | | 0.0293 / 0.0297 fail | | | |
+    | K 640@F (40% of candidates) | | | 0.0313 fail | | | |
+    | K 640@G (50%) | | | 0.0266 fail | 0.0710 fail | | |
+    | K 1536@E (~75% of pages) | | | 0.0229 pass | | | |
+    | K 640@H (80%, FROM 393k) | | | | 0.0615 fail (1.06x) | - / 133 / 436 | 14.16 / 21.4 |
+
+    Variants: A = recent 8k, 4 sinks, centre score, 32-row sub-queries; B = A with Quest's bound; C = recent 16k, 4
+    sinks, centre score, 64-row units of 16-row sub-queries; E = C per kv head; F / G / H = E with K = max(640,
+    0.4 / 0.5 / 0.8 x candidates). Needles (256k, 1M) and the ~60k copy passed for every config from K 256 up.
+  - *Conclusion.* Under the strict gates (kl8long on natural far-context text, not just needles), the global layers
+    need ~75-80% of their pages from 512k to 1M: the KL budget scales with context, it does not stay a fixed page
+    count. At 80%, the selection plus the prefill's fragmentation (<= 4 units a call, key-split folds, smaller waves)
+    cost more than the 20% of keys skipped: cold 1M 436 s vs 394 dense, decode at parity. Budgets that save time
+    (16-50% of pages: cold 1M 126-242 s, decode 1M B = 4 22.5 -> 14 ms) pass the needles and copy but fail kl8long
+    at >= 256k. So sparse global attention cannot save time at 512k-1M on this model within the accuracy gates:
+    shelved, MG_SPARSE default 0. Kept: the kernels (kv_summary, sparse_select), the per-kv-head table read
+    (tbl_row: dense bits unchanged), the matrix and engine-shapes cases, the frozen 512k and book1m docs (good long
+    gates for any future approximate-attention work). What would reopen it: a selection that reaches dense KL at
+    <= ~50% of pages (e.g. learned / trained retrieval heads), or a sparse kernel without the per-call fragmentation
+    (per-CTA page lists inside the fp8 kernel instead of virtual tables, 4-unit calls).
+
 ## 7. Weights plan (sizes [v] from the safetensors headers)
 | part | checkpoint | runs as | where | size |
 |---|---|---|---|---|
@@ -2402,6 +2576,23 @@ the engine's down launch before reusing any of this.
     Window B on a loaded host (r7 / r8 / r8 + MG_TREE=63, same window): code 247 / 249 / 275, prose 186 / 174 / 192,
     tools 382 / 426 / 444, reasoning 458 / 458 / 496, B = 2 / 4 / 8 323-465-541 / 317-487-560 / 336-521-590: 63 + cut
     beat the replay's prediction. `window_spec8b.sh` re-measures (verify W = 1 / 16 / 32 / 64, interleaved window B).
+
+- **Drafter retrain (drafter r3; plan and CPU-built code, not yet run: DRAFTER_PLAN.md, `window_drafter_train.sh`).**
+  - *Why this shape.* The drafter is ~15% of a 15.9 ms round, so depth / width / block length cost bytes about in step
+    with what they buy (7 layers +0.7 ms for +1–3%; DFlash-2's conv already absorbed most of depth's gain), and every
+    per-round candidate loses at B = 1 (DRAFTER_PLAN §1). r3 keeps the 5-layer block-16 round (2.34 ms) and changes only
+    what is free per round: per-layer context K / V projections (`ctx_kv`) and the weights.
+  - *ctx_kv.* `layers.i.self_attn.ctx_k_proj` / `ctx_v_proj` (NVFP4) + `ctx_k_norm` project the context rows c into
+    each layer's ring K / V (extend only); block rows keep k_proj / v_proj. dflash2.Drafter / RingDrafter read them when
+    present; model.Cuda.load_drafter repacks them as the extend's k|v GEMM (own tiles instead of q|k|v views, +38 MB),
+    `_extend_run` uses ctx_k_norm. No new kernel instantiation. Checks: tests/test_train_drafter.py (emulated
+    CudaDrafter == RingDrafter on a ctx_kv export; trainer forward == dflash2.Drafter on the export).
+  - *Training.* train/: public prompts → musegine's own answers (edit on) → per-epoch tap records (c rows + the target's
+    top-32) in a 75 GB ring → TrainDrafter (exact init: NVFP4 QAT with the checkpoint's block scales frozen, so export ==
+    the trained forward bit for bit): position-decayed CE to the target argmax + KL to its top-32 + a path-listwise
+    selector loss on the true path; MLPs, fc and the target tables frozen. ~25.5 GPU-h in 5 windows; gates: per-window
+    held-out live replay (`train/eval_accept.py`, spec_eval.live_sim), then window B spec on == off and tok/s vs base
+    (with the new drafter's CAL_W: `MG_CAL_W`). Expected +4–10% tokens per round at an unchanged round.
 
 ## 9. Speed targets
 **Decode bytes per step at B=1** [e]: weights 14.91 GB + sliding window 39 × 2,048 × 1,024 B = 81.8 MB + global KV

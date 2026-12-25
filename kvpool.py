@@ -350,6 +350,7 @@ class KVPool:
         self.t = {k: torch.zeros(self.n, *page_shape(s, self.lmaj), dtype=dt, device=self.dev)
                   for k, (s, dt) in PAGE_LAYOUT.items()}
         self.ref, self.free = [0] * self.n, list(range(self.n - 1, 0, -1))
+        self.on_pages = None  # sparse global attention (model.Cuda.summarize): [(page, valid slots)] written here
         self.wid, self.edit = wid, edit
         self.root = H(wid.encode(), b'\0', edit.encode(), b'\0', FORMAT.encode())
         self.nodes, self.pnode, self.evict, self.clock = {}, {}, {}, 0  # key -> Node; page -> Node; ref-1 Nodes
@@ -635,6 +636,8 @@ class KVPool:
                         bad.append(p)
         for p in bad:
             self._drop_file(p)
+        if self.on_pages is not None and got:  # sparse global attention: summaries of the loaded (full) pages
+            self.on_pages([(nd.page, PAGE) for nd in got.values()])
         return got
 
     def _page_ok(self, r, slot, key, blk):

@@ -1,0 +1,87 @@
+{
+ "load": {
+  "ok": true,
+  "seconds": 25.3,
+  "result": {
+   "seconds": 25.3,
+   "weights_s": 18.5,
+   "pool_tokens": 2097152,
+   "graphs": 12,
+   "failed": {},
+   "capture_s": 0.6,
+   "bytes": {
+    "weights": 15675865344,
+    "drafter": 1870902272,
+    "workspace": 532550720,
+    "tables": 13759488
+   },
+   "drafter": "CudaDrafter",
+   "drafter_graphs": 4,
+   "extend_graphs": 12,
+   "free_gib": 3.52,
+   "allocated_gib": 26.88,
+   "reserve": {
+    "rings": 421724160,
+    "workspace": 532550720,
+    "logits": 103448576,
+    "graphs": 268435456,
+    "drafter": 414257920
+   }
+  },
+  "free_gib": 3.52,
+  "peak_gib": null
+ },
+ "decode": {
+  "ok": true,
+  "seconds": 3.4,
+  "result": {
+   "short B=1": {
+    "ms": 10.856,
+    "tok_s": 92.1,
+    "graph": true
+   },
+   "short B=2": {
+    "ms": 10.913,
+    "tok_s": 183.3,
+    "graph": true
+   },
+   "short B=4": {
+    "ms": 10.956,
+    "tok_s": 365.1,
+    "graph": true
+   },
+   "128k B=1": {
+    "ms": 11.285,
+    "tok_s": 88.6,
+    "graph": true
+   },
+   "128k B=2": {
+    "ms": 11.766,
+    "tok_s": 170.0,
+    "graph": true
+   },
+   "128k B=4": {
+    "ms": 12.482,
+    "tok_s": 320.5,
+    "graph": true
+   },
+   "1M B=1": {
+    "ms": 12.33,
+    "tok_s": 81.1,
+    "graph": true
+   },
+   "1M B=2": {
+    "ms": 13.312,
+    "tok_s": 150.2,
+    "graph": true
+   },
+   "1M B=4": {
+    "ms": 15.031,
+    "tok_s": 266.1,
+    "graph": true
+   }
+  },
+  "free_gib": 3.52,
+  "peak_gib": 0.0
+ }
+}

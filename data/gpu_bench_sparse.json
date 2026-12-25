@@ -1,0 +1,109 @@
+{
+ "rows": [
+  {
+   "kind": "decode",
+   "ctx": 131072,
+   "B": 1,
+   "dense_us": 46.7,
+   "K256_select_us": 31.1,
+   "K256_attn_us": 22.5
+  },
+  {
+   "kind": "decode",
+   "ctx": 131072,
+   "B": 4,
+   "dense_us": 144.1,
+   "K256_select_us": 30.5,
+   "K256_attn_us": 88.1
+  },
+  {
+   "kind": "prefill",
+   "ctx": 131072,
+   "rows": 2040,
+   "dense_us": 10285.4,
+   "K256_select_sub32_centre_us": 120.7,
+   "K256_select_us": 48.8,
+   "K256_attn_us": 7373.3,
+   "K512_select_sub32_centre_us": 13.5,
+   "K1024_select_sub32_centre_us": 13.0
+  },
+  {
+   "kind": "decode",
+   "ctx": 524288,
+   "B": 1,
+   "dense_us": 146.9,
+   "K256_select_us": 32.9,
+   "K256_attn_us": 22.1,
+   "K512_select_us": 32.9,
+   "K512_attn_us": 46.8,
+   "K1024_select_us": 32.8,
+   "K1024_attn_us": 86.7
+  },
+  {
+   "kind": "decode",
+   "ctx": 524288,
+   "B": 4,
+   "dense_us": 499.1,
+   "K256_select_us": 37.2,
+   "K256_attn_us": 89.0,
+   "K512_select_us": 37.1,
+   "K512_attn_us": 151.5,
+   "K1024_select_us": 37.2,
+   "K1024_attn_us": 268.6
+  },
+  {
+   "kind": "prefill",
+   "ctx": 524288,
+   "rows": 2040,
+   "dense_us": 41719.5,
+   "K256_select_sub32_centre_us": 344.4,
+   "K256_select_us": 107.5,
+   "K256_attn_us": 7403.8,
+   "K512_select_sub32_centre_us": 344.2,
+   "K512_select_us": 107.4,
+   "K512_attn_us": 14365.7,
+   "K1024_select_sub32_centre_us": 342.8,
+   "K1024_select_us": 107.0,
+   "K1024_attn_us": 28336.1
+  },
+  {
+   "kind": "decode",
+   "ctx": 1046528,
+   "B": 1,
+   "dense_us": 276.9,
+   "K256_select_us": 34.8,
+   "K256_attn_us": 22.7,
+   "K512_select_us": 34.8,
+   "K512_attn_us": 46.3,
+   "K1024_select_us": 34.7,
+   "K1024_attn_us": 87.3
+  },
+  {
+   "kind": "decode",
+   "ctx": 1046528,
+   "B": 4,
+   "dense_us": 974.7,
+   "K256_select_us": 53.7,
+   "K256_attn_us": 88.7,
+   "K512_select_us": 54.0,
+   "K512_attn_us": 149.0,
+   "K1024_select_us": 54.1,
+   "K1024_attn_us": 270.6
+  },
+  {
+   "kind": "prefill",
+   "ctx": 1046528,
+   "rows": 2040,
+   "dense_us": 85378.3,
+   "K256_select_sub32_centre_us": 713.9,
+   "K256_select_us": 203.8,
+   "K256_attn_us": 7322.7,
+   "K512_select_sub32_centre_us": 704.4,
+   "K512_select_us": 200.7,
+   "K512_attn_us": 14428.4,
+   "K1024_select_sub32_centre_us": 712.2,
+   "K1024_select_us": 204.2,
+   "K1024_attn_us": 28439.4
+  }
+ ]
+}

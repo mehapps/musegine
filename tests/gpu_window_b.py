@@ -428,7 +428,13 @@ def cold_prompts(ctx):
         else ctx.S['cold']
     tag = os.environ.get('MG_COLD_TAG', f"fp8={os.environ.get('MG_ATTN_FP8', '0')} "
                                        f"fp8x={os.environ.get('MG_ATTN_FP8X', 'default')} "
-                                       f"slide8={os.environ.get('MG_ATTN_SLIDE8', '0')}")
+                                       f"slide8={os.environ.get('MG_ATTN_SLIDE8', '0')}"
+                                       + (f" sparse={os.environ.get('MG_SPARSE_PAGES', 256)}"
+                                          f"@{os.environ.get('MG_SPARSE_FROM', 65536)}"
+                                          + ''.join(f" {k[10:].lower()}={os.environ[k]}" for k in (
+                                              'MG_SPARSE_RECENT', 'MG_SPARSE_SINK', 'MG_SPARSE_SCORE', 'MG_SPARSE_SUB',
+                                              'MG_SPARSE_QB', 'MG_SPARSE_FRAC') if os.environ.get(k))
+                                          if os.environ.get('MG_SPARSE', '0') not in ('', '0') else ''))
     path = os.path.join(ROOT, 'data', 'window_cold.json')
     try:
         with open(path) as f:

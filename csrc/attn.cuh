@@ -137,7 +137,7 @@ __device__ __forceinline__ void fetch_pages(const AttnArgs& p, int4 c, int h, in
   const int64_t kp = kp0 + key;
   f.ok = kp >= kr.first && kp <= kr.last;
   if (f.ok) {
-    int64_t slot = page_slot(p.tbl + int64_t(p.row_slot[c.x]) * p.tbl_stride, kp);
+    int64_t slot = page_slot(p.tbl + tbl_row(p.row_slot[c.x], h) * p.tbl_stride, kp);
     int64_t base = kv_row(slot, p.Gl, p.glayer, p.lmaj) * p.nkv + h;
     const uint4* kq = reinterpret_cast<const uint4*>(p.pk + base * 64 + hf * 32);
     const uint4* vq = reinterpret_cast<const uint4*>(p.pv + base * 64 + hf * 32);
@@ -1082,7 +1082,7 @@ __global__ void __maxnreg__(coop_maxreg(KS, TREE)) attn_coop_kernel(AttnArgs p) 
   const __nv_bfloat16* rbase = nullptr;
   int64_t rstride = 0;
   if constexpr (KS == KS_PAGES) {
-    const int32_t* trow = p.tbl + int64_t(rs) * p.tbl_stride;
+    const int32_t* trow = p.tbl + tbl_row(rs, h) * p.tbl_stride;
     for (int i = tid; i <= ce / PAGE - pg0; i += ATT_WARPS * 32) ptab[i] = trow[pg0 + i];
     __syncthreads();
     kpage = p.pk; vpage = p.pv; kspage = p.pks; vspage = p.pvs;
@@ -1100,7 +1100,7 @@ __global__ void __maxnreg__(coop_maxreg(KS, TREE)) attn_coop_kernel(AttnArgs p) 
         const int i = tid + u * ATT_WARPS * 32, kv = i >> 8, key = (i >> 2) & 63, ch = i & 3;
         const int kp = kp0 + key;
         const bool ok = kp >= first && kp <= last;
-        const int64_t sl = TREE && ok && kp >= tanchor ? page_slot(p.tbl + int64_t(rs) * p.tbl_stride, tree_key(kp, qpos, tm))
+        const int64_t sl = TREE && ok && kp >= tanchor ? page_slot(p.tbl + tbl_row(rs, h) * p.tbl_stride, tree_key(kp, qpos, tm))
                                          : slot0 + key;
         const int64_t base = kv_row(sl, p.Gl, p.glayer, p.lmaj) * p.nkv + h;
         cp_async16_z(raw + kv * 4096 + key * 64 + ch * 16, (kv ? vpage : kpage) + (ok ? base * 64 + ch * 16 : 0), ok);
@@ -1108,7 +1108,7 @@ __global__ void __maxnreg__(coop_maxreg(KS, TREE)) attn_coop_kernel(AttnArgs p) 
       {  // scales: 64 keys x 2 x 8 B
         const int kv = tid >> 6, key = tid & 63, kp = kp0 + key;
         const bool ok = kp >= first && kp <= last;
-        const int64_t sl = TREE && ok && kp >= tanchor ? page_slot(p.tbl + int64_t(rs) * p.tbl_stride, tree_key(kp, qpos, tm))
+        const int64_t sl = TREE && ok && kp >= tanchor ? page_slot(p.tbl + tbl_row(rs, h) * p.tbl_stride, tree_key(kp, qpos, tm))
                                          : slot0 + key;
         const int64_t base = kv_row(sl, p.Gl, p.glayer, p.lmaj) * p.nkv + h;
         cp_async8_z(raw + 8192 + kv * 512 + key * 8, (kv ? vspage : kspage) + (ok ? base * 8 : 0), ok);
@@ -1386,7 +1386,7 @@ __global__ void __launch_bounds__(PF_WARPS * 32, 1) attn_prefill_kernel(AttnArgs
     ps0 = p.pos[c.z];
     rrow = int64_t(p.row_slot[c.x]) * p.R;
   }
-  const int32_t* trow = KS == KS_PAGES ? p.tbl + int64_t(p.row_slot[c.x]) * p.tbl_stride : nullptr;
+  const int32_t* trow = KS == KS_PAGES ? p.tbl + tbl_row(p.row_slot[c.x], h) * p.tbl_stride : nullptr;
   auto vis_k = [&](int q, int k) { return k <= q && (win <= 0 || q - k < win); };  // index.h visible()
   int jg0 = int(group_of(first, p.G)), jg1 = int(group_of(last, p.G));
   if constexpr (DEC) {
@@ -2038,7 +2038,7 @@ __global__ void __launch_bounds__(PF_WARPS * 32, 1) attn_prefill8_kernel(AttnArg
   const int4 c = p.cta[blockIdx.x];
   const KeyRange kr = cta_keys<D, QM_GQA, KS_PAGES>(p, c);
   const int first = int(kr.first), last = int(kr.last);
-  const int32_t* trow = p.tbl + int64_t(p.row_slot[c.x]) * p.tbl_stride;
+  const int32_t* trow = p.tbl + tbl_row(p.row_slot[c.x], h) * p.tbl_stride;
   const int jg0 = int(group_of(first, p.G)), jg1 = int(group_of(last, p.G));
   const int nrows = c.y - c.x;
   for (int r0 = 0; r0 < nrows; r0 += PF_WARPS) {
@@ -2179,7 +2179,7 @@ __global__ void __launch_bounds__(256) kv8_fill_kernel(AttnArgs p) {
       uint4 k0 = make_uint4(0, 0, 0, 0), k1 = k0, v0 = k0, v1 = k0;
       if (p.kv8_k0 + kr < nk) {
         PageFragQ f;
-        fetch_pages_q(p, p.tbl + int64_t(p.row_slot[row]) * p.tbl_stride, h, p.kv8_k0 + blockIdx.x * ATT_KC, 0,
+        fetch_pages_q(p, p.tbl + tbl_row(p.row_slot[row], h) * p.tbl_stride, h, p.kv8_k0 + blockIdx.x * ATT_KC, 0,
                       nk - 1, f);
         if constexpr (KQ == 2) {
           k0 = blki8(&f.kc.x, f.sc & 255);
@@ -2209,7 +2209,7 @@ __global__ void __launch_bounds__(256) kv8_fill_kernel(AttnArgs p) {
     }
   } else if (kr < p.kv8_P && p.kv8_k0 + kr < nk) {
     PageFragQ f;
-    fetch_pages_q(p, p.tbl + int64_t(p.row_slot[row]) * p.tbl_stride, h, p.kv8_k0 + blockIdx.x * ATT_KC, 0, nk - 1, f);
+    fetch_pages_q(p, p.tbl + tbl_row(p.row_slot[row], h) * p.tbl_stride, h, p.kv8_k0 + blockIdx.x * ATT_KC, 0, nk - 1, f);
     const int64_t o = ((int64_t(j) * p.kv8_P + kr) * p.nkv + h) * 128 + qt * 32;
     uint4* dk = reinterpret_cast<uint4*>(p.kv8 + o);
     uint4* dv = reinterpret_cast<uint4*>(p.kv8 + int64_t(p.kv8_n) * p.kv8_P * p.nkv * 128 + o);
@@ -2930,10 +2930,10 @@ __global__ void __launch_bounds__(ATT_WARPS * 32, 2) attn_coop2_kernel(AttnArgs 
   const int qpos = p.pos[c.x];
   const uint64_t tm = TREE && p.tmask != nullptr ? uint64_t(p.tmask[c.x]) : 0ull;  // tree spec: coop's remap
   const int tanchor = TREE && tm ? qpos - (__popcll(tm) - 1) : 0x7fffffff;
-  const int32_t* trow_g = p.tbl + int64_t(p.row_slot[c.x]) * p.tbl_stride;
+  const int32_t* trow_g = p.tbl + tbl_row(p.row_slot[c.x], h) * p.tbl_stride;
   const int pg0 = cs / PAGE;
   {
-    const int32_t* trow = p.tbl + int64_t(p.row_slot[c.x]) * p.tbl_stride;
+    const int32_t* trow = trow_g;
     for (int i = tid; i <= ce / PAGE - pg0; i += ATT_WARPS * 32) ptab[i] = trow[pg0 + i];
     __syncthreads();
   }
@@ -3145,6 +3145,7 @@ struct C3Row {  // a decode row's key range and split units (ns = 0: another ker
   int first, last, s0, ns, cend, g0, qpos, x, tanchor;
   uint64_t tm;  // (spec r8: 64-row trees)
   const int32_t* trow;
+  int hs;  // sparse r3: kv head h's page table is trow + h hs (0: one table for both heads)
 };
 
 template <bool TREE>
@@ -3164,7 +3165,9 @@ __device__ __forceinline__ C3Row c3_row(const AttnArgs& p, int e) {
   r.ns = skip ? 0 : r.cend / SPLIT - r.s0 + 1;
   r.tm = TREE && p.tmask != nullptr ? uint64_t(p.tmask[c.x]) : 0ull;
   r.tanchor = TREE && r.tm ? r.qpos - (__popcll(r.tm) - 1) : 0x7fffffff;
-  r.trow = p.tbl + int64_t(p.row_slot[c.x]) * p.tbl_stride;
+  const int rs = p.row_slot[c.x];
+  r.trow = p.tbl + tbl_row(rs, 0) * p.tbl_stride;
+  r.hs = rs < 0 ? p.tbl_stride : 0;  // (sparse r3: kv head h's table is trow + h hs)
   return r;
 }
 
@@ -3334,7 +3337,7 @@ __global__ void __launch_bounds__(ATT_WARPS * 32, 2) attn_coop3_kernel(AttnArgs 
   C3Cur I, C;
   c3_seek<TREE>(I, p, base, nrow, lo);
   C = I;
-  int pgI = I.r.trow[I.kp0 / PAGE];
+  int pgI = (I.r.trow + I.h * I.r.hs)[I.kp0 / PAGE];
   bool iv = true;
   int sti = 0;
   auto step_issue = [&]() {  // coop2's raw NVFP4 copy of the issue cursor's sub-chunk, then the cursor moves on
@@ -3351,7 +3354,7 @@ __global__ void __launch_bounds__(ATT_WARPS * 32, 2) attn_coop3_kernel(AttnArgs 
         const int kp = kp0 + key;
         const bool ok = kp >= I.r.first && kp <= I.r.last;
         const int64_t row = TREE && ok && kp >= I.r.tanchor
-                                ? kv_row(page_slot(I.r.trow, tree_key(kp, I.r.qpos, I.r.tm)), p.Gl, p.glayer, p.lmaj)
+                                ? kv_row(page_slot(I.r.trow + I.h * I.r.hs, tree_key(kp, I.r.qpos, I.r.tm)), p.Gl, p.glayer, p.lmaj)
                                 : row0 + key * rstep;
         const int64_t b = row * p.nkv + I.h;
         cp_async16_z(raw + kv * 4096 + key * 64 + ch * 16, (kv ? p.pv : p.pk) + (ok ? b * 64 + ch * 16 : 0), ok);
@@ -3360,14 +3363,14 @@ __global__ void __launch_bounds__(ATT_WARPS * 32, 2) attn_coop3_kernel(AttnArgs 
         const int kv = tid >> 6, key = tid & 63, kp = kp0 + key;
         const bool ok = kp >= I.r.first && kp <= I.r.last;
         const int64_t row = TREE && ok && kp >= I.r.tanchor
-                                ? kv_row(page_slot(I.r.trow, tree_key(kp, I.r.qpos, I.r.tm)), p.Gl, p.glayer, p.lmaj)
+                                ? kv_row(page_slot(I.r.trow + I.h * I.r.hs, tree_key(kp, I.r.qpos, I.r.tm)), p.Gl, p.glayer, p.lmaj)
                                 : row0 + key * rstep;
         const int64_t b = row * p.nkv + I.h;
         cp_async8_z(raw + 8192 + kv * 512 + key * 8, (kv ? p.pvs : p.pks) + (ok ? b * 8 : 0), ok);
       }
       sti = sti + 1 == NST ? 0 : sti + 1;
       iv = c3_next<TREE>(I, p, base, hi);
-      if (iv) pgI = I.r.trow[I.kp0 / PAGE];  // (consumed at the next issue, a sub-chunk later)
+      if (iv) pgI = (I.r.trow + I.h * I.r.hs)[I.kp0 / PAGE];  // (consumed at the next issue, a sub-chunk later)
     }
     cp_async_commit();
   };

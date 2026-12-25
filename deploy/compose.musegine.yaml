@@ -45,7 +45,15 @@ services:
       MG_CHUNK: ${MG_CHUNK:-2040}            # window P3: prefill attention 1.29-1.31x vs 2048
       MG_ATTN_FP8: ${MG_ATTN_FP8:-1}         # fp8 prefill attention: passes kl8 + kl8long 16k/64k/128k + needles + copy (12-20)
       MG_ATTN_FP8X: ${MG_ATTN_FP8X:-10}      # = fp8x 7 numerics (user OK 12-21) + transposed V, bit-identical to 7: 419 TF; cold 256k 45.4 s, 1M 395 s
-      MG_PRIORITY: ${MG_PRIORITY:-0}         # as prod qwengine (QW_PRIORITY=0 since 2026-12-05): arrival order
+      MG_SPARSE: ${MG_SPARSE:-0}             # SHELVED 12-25: strict gates need >=80% of pages at 512k-1M (book1m: 80% still 1.06x) and then it is slower than dense
+      MG_SPARSE_PAGES: ${MG_SPARSE_PAGES:-640}    # cold 1M 394 -> 242 s; decode 1M B=1 14.2 -> 12.0 ms, B=4 22.5 -> 13.9
+      MG_SPARSE_RECENT: ${MG_SPARSE_RECENT:-16384}
+      MG_SPARSE_SINK: ${MG_SPARSE_SINK:-4}
+      MG_SPARSE_SCORE: ${MG_SPARSE_SCORE:-1}
+      MG_SPARSE_SUB: ${MG_SPARSE_SUB:-16}
+      MG_SPARSE_QB: ${MG_SPARSE_QB:-64}
+      MG_SPARSE_FROM: ${MG_SPARSE_FROM:-393216}   # dense (exact) up to 384k: sparse at 256k cost +2.4 s cold, no gain
+      MG_PRIORITY: ${MG_PRIORITY:-0}        # as prod qwengine (QW_PRIORITY=0 since 2026-12-05): arrival order
       MG_CACHE_DIR: /musecache
       MG_CACHE_GB: ${MG_CACHE_GB:-512}                  # decision 14.10
       MG_CACHE_MIN_FREE_GB: ${MG_CACHE_MIN_FREE_GB:-30}

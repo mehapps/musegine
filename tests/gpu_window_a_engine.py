@@ -429,11 +429,15 @@ LONG_DOCS = os.path.join(ROOT, 'data', 'kl8long_docs.json')
 LONG_Q = '\n\nWhich file above defines the attention kernels, and what do they do?'
 
 
-def _long_docs(tok, sizes):
-    """{name: document} for (name, target tokens) in sizes: sorted source files concatenated to ~target tokens."""
+def _long_docs(tok, sizes, more=False):
+    """{name: document} for (name, target tokens) in sizes: sorted source files concatenated to ~target tokens (more:
+    then CUTLASS's headers under third_party/cutlass/include, for the ~1M doc: the tree alone is ~650k tokens)."""
     files = sorted(os.path.join(dp, f) for dp, _, fs in os.walk(ROOT) for f in fs
                    if f.endswith(('.py', '.cuh', '.md'))
                    and not any(x in dp for x in ('third_party', '.venv', 'build', 'logs')))
+    if more:
+        inc = os.path.join(ROOT, 'third_party', 'cutlass', 'include')
+        files += sorted(os.path.join(dp, f) for dp, _, fs in os.walk(inc) for f in fs if f.endswith(('.h', '.hpp')))
     docs = {}
     for name, target in sizes:
         parts, n = [], 0
@@ -446,6 +450,39 @@ def _long_docs(tok, sizes):
         doc = '\n\n'.join(parts)
         docs[name] = doc[:int(len(doc) * min(1.0, target / n))]  # (~target tokens: cut the text, keep the question)
     return docs
+
+
+BOOK_DIR = os.environ.get('MG_KL8LONG_BOOKS', os.path.join(ROOT, 'data', 'books'))
+# Project Gutenberg plain texts (public domain in the US; the PG header / license footer stripped, as the PG license
+# allows for texts used without the trademark): Pride and Prejudice (1342) is the anchor, the rest fill.
+BOOKS = (1342, 2701, 1400, 98, 766, 145, 2600, 1399)
+BOOK_Q = '\n\nWho does Elizabeth Bennet marry at the end of the first novel above, and why did she first refuse him?'
+
+
+def _pg_text(i):
+    t = open(os.path.join(BOOK_DIR, f'pg{i}.txt'), encoding='utf-8', errors='replace').read()
+    a, b = t.find('*** START OF'), t.find('*** END OF')
+    return t[t.find('\n', a) + 1:b].strip() if a >= 0 and b > a else t
+
+
+def _book_doc(tok, target, tail_chars=12000):
+    """~target tokens of natural prose whose scored tail depends on far context: the anchor novel without its last
+    tail_chars, then whole other novels (cut to fit), then the anchor's last tail_chars (its ending: names, plot and
+    style from ~1M tokens back, not copyable text), then BOOK_Q."""
+    anchor = _pg_text(BOOKS[0])
+    head, tail = anchor[:-tail_chars], anchor[-tail_chars:]
+    n = len(tok.encode(head)) + len(tok.encode(tail)) + 64
+    fill = []
+    for i in BOOKS[1:]:
+        t = _pg_text(i)
+        m = len(tok.encode(t))
+        if n + m > target:
+            t = t[:int(len(t) * (target - n) / m)]
+            fill.append(t)
+            break
+        fill.append(t)
+        n += m
+    return '\n\n'.join([head] + fill) + '\n\n[The first novel, concluded.]\n\n' + tail
 
 
 def _long_prompts(c):
@@ -462,13 +499,58 @@ def _long_prompts(c):
         docs = _long_docs(tok, (('long64k', 64000), ('long128k', 128000)))
         with open(LONG_DOCS, 'w') as f:
             json.dump(docs, f)
-    out += [(name, prompt_ids(tok, doc + LONG_Q)) for name, doc in docs.items()]
+    if c.gpu and os.environ.get('MG_KL8LONG_256', '0') != '0' and 'long256k' not in docs:  # (sparse: a 256k point,
+        docs.update(_long_docs(tok, (('long256k', 256000),)))  # frozen like the others once built)
+        with open(LONG_DOCS, 'w') as f:
+            json.dump(docs, f)
+    if c.gpu and os.environ.get('MG_KL8LONG_256', '0') == '0':
+        docs.pop('long256k', None)
+    if c.gpu and os.environ.get('MG_KL8LONG_512', '0') != '0':  # (sparse r3: a ~512k point, frozen apart from the
+        p512 = LONG_DOCS.replace('.json', '_512k.json')       # others so their file stays as it was)
+        if not os.path.exists(p512):
+            with open(p512, 'w') as f:
+                json.dump(_long_docs(tok, (('long512k', 512000),)), f)
+        docs.update(json.load(open(p512)))
+    if c.gpu and os.environ.get('MG_KL8LONG_1M', '0') != '0':  # (sparse r4: a ~1M point, 1,000,000 tokens of text)
+        p1m = LONG_DOCS.replace('.json', '_1m.json')
+        if not os.path.exists(p1m):
+            with open(p1m, 'w') as f:
+                json.dump(_long_docs(tok, (('long1m', 1000000),), more=True), f)
+        docs.update(json.load(open(p1m)))
+    if c.gpu and os.environ.get('MG_KL8LONG_BOOK1M', '0') != '0':  # (sparse r5: natural prose, far-context tail)
+        pb = LONG_DOCS.replace('.json', '_book1m.json')
+        if not os.path.exists(pb):
+            with open(pb, 'w') as f:
+                json.dump({'book1m': _book_doc(tok, 1000000)}, f)
+        docs.update(json.load(open(pb)))
+    if c.gpu and os.environ.get('MG_KL8LONG_ONLY'):  # (only these docs, e.g. long512k,long1m)
+        keep = set(os.environ['MG_KL8LONG_ONLY'].split(','))
+        out = [o for o in out if o[0] in keep]
+        docs = {k: v for k, v in docs.items() if k in keep}
+    out += [(name, prompt_ids(tok, doc + (BOOK_Q if name.startswith('book') else LONG_Q))) for name, doc in docs.items()]
     return [(n, torch.as_tensor(i)) for n, i in out]
 
 
 # prefill perf r3: an entry 'Np' scores MG_ATTN_FP8X=N with MG_PROJ_FP8=1 (e4m3 q|k|v|gate / o_proj prefill rows);
-# cold prefill r11: 'Ns' with MG_ATTN_SLIDE8=1 (fp8 sliding prefill attention), 'Nps' both
+# cold prefill r11: 'Ns' with MG_ATTN_SLIDE8=1 (fp8 sliding prefill attention), 'Nps' both;
+# sparse global attention: 'NkK' (e.g. 10k256) with MG_SPARSE=1, MG_SPARSE_PAGES=K from MG_KL8LONG_SPARSE_FROM keys
+# (default 8,192: every scored row of every prompt goes sparse); the engine must load with MG_SPARSE=1
 LONG_FP8X = tuple(x.strip() for x in os.environ.get('MG_KL8LONG_FP8X', '3,7,8').split(',') if x.strip())
+
+
+def _long_env(x):
+    """MG_* switches of one LONG_FP8X entry; 'NkK@V' adds the selection variant V, the space-separated KEY=VALUE list
+    in env MG_SV_<V> (sparse r2, window_sparse.sh)."""
+    x, _, v = x.partition('@')
+    x, _, k = x.partition('k')
+    kv = dict(MG_ATTN_FP8=1, MG_ATTN_FP8X=int(x.rstrip('ps')), MG_PROJ_FP8=int('p' in x), MG_ATTN_SLIDE8=int('s' in x),
+              MG_SPARSE=int(bool(k)))
+    if k:
+        kv.update(MG_SPARSE_PAGES=int(k), MG_SPARSE_FROM=int(os.environ.get('MG_KL8LONG_SPARSE_FROM', 8192)),
+                  MG_SPARSE_RECENT=2048, MG_SPARSE_SINK=1, MG_SPARSE_SCORE=0, MG_SPARSE_SUB=0, MG_SPARSE_FRAC=0,
+                  MG_SPARSE_QB=128, MG_SPARSE_HEADS=0)
+        kv.update(dict(a.split('=', 1) for a in os.environ.get(f'MG_SV_{v}', '').split()) if v else {})
+    return kv
 
 
 def step_kl8long(c):
@@ -486,21 +568,24 @@ def step_kl8long(c):
         t0 = max(0, len(ids) - LONG_TAIL)
         keep = kl_gate.text_positions(ids)[t0:]
         t = time.perf_counter()
-        with _env(MG_ATTN_FP8=0, MG_PROJ_FP8=0, MG_ATTN_SLIDE8=0):
+        with _env(MG_ATTN_FP8=0, MG_PROJ_FP8=0, MG_ATTN_SLIDE8=0, MG_SPARSE=0):
             base = _all_logits(c, ids, keep_from=t0, chunk=ch)
 
         def score(le, ref=base):
             k, t1 = kl_gate.kl_top1(ref, le)
             return dict(mean_kl=k[keep].mean().item(), max_kl=k[keep].max().item(), top1=t1[keep].mean().item())
         band = []
-        for sd in LONG_SEEDS:
-            with _env(MG_ATTN_FP8=0, MG_PROJ_FP8=0, MG_ATTN_SLIDE8=0):
+        # (sparse r3: the ~512k doc's bf16 band from MG_KL8LONG_SEEDS_512 seeds, default 4: ~4 min a bf16 run)
+        nsd = {'long512k': int(os.environ.get('MG_KL8LONG_SEEDS_512', 4)),  # (bf16 ~4.5 min a run at 512k, ~15.5 at 1M)
+               'long1m': int(os.environ.get('MG_KL8LONG_SEEDS_1M', 2)),
+               'book1m': int(os.environ.get('MG_KL8LONG_SEEDS_1M', 2))}.get(name, len(LONG_SEEDS))
+        for sd in LONG_SEEDS[:nsd]:
+            with _env(MG_ATTN_FP8=0, MG_PROJ_FP8=0, MG_ATTN_SLIDE8=0, MG_SPARSE=0):
                 band.append(score(_all_logits(c, ids, keep_from=t0, nudge_seed=sd, chunk=ch)))
         r = dict(tokens=len(ids), scored=int(keep.sum()), noise_mean_kl=max(b['mean_kl'] for b in band),
                  noise_top1=min(b['top1'] for b in band), seeds=band)
         for x in LONG_FP8X:  # window r7b: every fp8 variant against the same band (mean_pct: seeds it beats)
-            with _env(MG_ATTN_FP8=1, MG_ATTN_FP8X=int(x.rstrip('ps')), MG_PROJ_FP8=int('p' in x),
-                      MG_ATTN_SLIDE8=int('s' in x)):
+            with _env(**_long_env(x)):
                 m = score(_all_logits(c, ids, keep_from=t0, chunk=ch))
             m['mean_pct'] = 100 * sum(b['mean_kl'] < m['mean_kl'] for b in band) / len(band)
             m['pass'] = (m['mean_kl'] <= kl_gate.MEAN_X * r['noise_mean_kl']
@@ -536,7 +621,8 @@ def step_copy(c):
     out = {}
     for mode in (_fp8_mode(), 0):
         e.pool._evict(len(e.pool.evict))  # (no prefix reuse across the two runs)
-        with _env(MG_ATTN_FP8=mode, **({} if mode else dict(MG_PROJ_FP8=0, MG_ATTN_SLIDE8=0))):  # (bf16 reference)
+        with _env(MG_ATTN_FP8=mode, **({} if mode else dict(MG_PROJ_FP8=0, MG_ATTN_SLIDE8=0, MG_SPARSE=0))):  # (bf16,
+            # dense reference)
             t0 = time.perf_counter()
             r = drive(e, [request(e, ids, 1024 if c.gpu else 4, temperature=0.0)], chunk=e.chunk)[0]
             sync(c)
@@ -706,6 +792,8 @@ def _synthetic(c, B, ctx):
         for t in pool.t.values():  # (in place: a randint temporary the size of the K pages was window A #5's
             kvpool._u8(t).random_(0, 120)  # 3.25 GiB VRAM dip, cached by the allocator for every later step)
         e.rings.normal_()
+        if getattr(e.m.cuda, 'sp', False):  # (sparse global attention: summaries of the random pages)
+            e.m.cuda.summarize([(p, 256) for p in range(1, pool.n)])
         c._filled = True
     pages = torch.arange(ctx // 256 + 1) % (pool.n - 1) + 1
     gs = []

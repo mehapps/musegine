@@ -406,8 +406,11 @@ def step_prefill(c):
     e = c.eng
     out = {}
     # perf round 3: 2,040-row chunks (510 attention CTAs = 3 waves on 170 SMs) next to 2,048 (512 = 3.01)
-    for n, ctx in [(n, ctx) for n in ((2048, 2040) if c.gpu else (128, 120))
-                   for ctx in ((0, 32768, 131072) if c.gpu else (0, 1024))]:
+    # (sparse r3: MG_PROF_PREFILL_CTX = comma list of contexts, 2,040-row chunks only: the 1M cost split)
+    cx = [int(x) for x in os.environ.get('MG_PROF_PREFILL_CTX', '').split(',') if x]
+    for n, ctx in ([(2040, x) for x in cx] if cx and c.gpu else
+                   [(n, ctx) for n in ((2048, 2040) if c.gpu else (128, 120))
+                    for ctx in ((0, 32768, 131072) if c.gpu else (0, 1024))]):
         gs = wa._synthetic(c, 1, ctx)
         s = model.Seq(e.pool, e.rings[0])
         s.tbl.t[:len(gs[0].seq.tbl.t)].copy_(gs[0].seq.tbl.t.long())
