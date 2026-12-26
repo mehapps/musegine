@@ -334,10 +334,11 @@ class Node:
 
 class Park:
     """A GPU-parked state at P: its own table over [0, P) (shared pages + a private partial page) and device tensors."""
-    __slots__ = ('P', 'keys', 'tbl', 'state', 'used', 'keep', 'nbytes')
+    __slots__ = ('P', 'keys', 'tbl', 'state', 'used', 'keep', 'nbytes', 'pe')
 
-    def __init__(self, P, keys, tbl, state, used, keep):
+    def __init__(self, P, keys, tbl, state, used, keep, pe=False):
         self.P, self.keys, self.tbl, self.state, self.used, self.keep = P, keys, tbl, state, used, keep
+        self.pe = pe  # end of a prompt: a client may resend the turn differently (e.g. without the reasoning)
         self.nbytes = sum(_nb(v) for v in state.values())
 
 
@@ -679,7 +680,7 @@ class KVPool:
         return rd
 
     # ------------------------------------------------------------------ parks (GPU)
-    def park(self, tbl, keys, state, keep=False):
+    def park(self, tbl, keys, state, keep=False, pe=False):
         """Park a state at P = len(keys) on the GPU (end of prompt >= SNAP_MIN, end of reply): its full pages are
         published (keep), the partial page forked. The pool owns `state` (device tensors, check_state) from here.
         -> the Park, or None if no page is free for the partial page."""
@@ -695,20 +696,21 @@ class KVPool:
         if snap is None:
             return None
         self.clock += 1
-        pk = Park(P, keys.clone(), snap, state, self.clock, keep)
+        pk = Park(P, keys.clone(), snap, state, self.clock, keep, pe)
         self.parks.append(pk)
         return pk
 
     def release_parked(self, nbytes=None):
         """VRAM pressure (lesson 4): release parks, least recently used first, until nbytes of state are freed (None:
-        all). A park another park extends (same chat, newer) is dropped; else a kept one goes to SSD first (without its
-        logits). -> bytes freed."""
+        all). A park another park extends (same chat, newer) is dropped, unless it ends a prompt (the client may resend
+        the reply differently, e.g. without its reasoning, so only this state still matches); else a kept one goes to
+        SSD first (without its logits). -> bytes freed."""
         freed = 0
         for pk in sorted(self.parks, key=lambda pk: pk.used):
             if nbytes is not None and freed >= nbytes:
                 break
             dominated = any(o.P > pk.P and torch.equal(o.keys[:pk.P], pk.keys) for o in self.parks)
-            if pk.keep and not dominated and self.dir:
+            if pk.keep and (pk.pe or not dominated) and self.dir:
                 self.save_state(pk.tbl, pk.keys, pk.state)
             self._drop_park(pk)
             freed += pk.nbytes

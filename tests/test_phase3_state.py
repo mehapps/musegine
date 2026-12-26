@@ -141,6 +141,31 @@ def test_restart_restores_from_disk(ck, tmp_path):
     e2.close()
 
 
+def test_restart_with_omitted_reasoning(ck, tmp_path, monkeypatch):
+    """A reply with reasoning and its shorter prompt are both valid branches after eviction."""
+    d = str(tmp_path / 'c')
+    eng = mk(ck, d, spec=False)
+    p = ids(300, 21)
+    reply = eng.tok.encode(' to=self<|message|>think<|eom|><|start|>assistant to=user<|message|>yes<|eot|>')
+    visible = eng.tok.encode(' to=user<|message|>yes<|eot|>')
+    a = rq(eng, p, keep=True, raw=False, max_tokens=len(reply) + 1)
+    with monkeypatch.context() as m:
+        m.setattr(type(eng), 'sample', staticmethod(lambda r, x: (reply[len(r.out)], None)))
+        run(eng, [a])
+    assert a.n_reason and a.stats['finish_reason'] == 'stop'
+    eng.pool.release_parked(1)  # prompt evicted first, while the longer reply is still resident
+    eng.close()
+    e2 = mk(ck, d, spec=False)
+    for history, expected in ((visible, len(p)), (reply, len(p) + len(reply) - 1)):
+        prompt = p + history + ids(15, 22)[1:]
+        w = rq(e2, prompt, max_tokens=4, seed=5)
+        lw = run(e2, [w])[w]
+        assert w.stats['src'] == 'disk' and w.cached == expected
+        c, lc = plain(ck, prompt, mt=4, seed=5)
+        assert w.out == c.out and same(lw, lc)
+    e2.close()
+
+
 def test_parks_released_under_pressure(ck, tmp_path):
     """A small pool full of parks admits a request that needs nearly every page: parks are pushed out (the kept chat
     to SSD), the request runs, and the kept chat later restores from SSD == cold."""

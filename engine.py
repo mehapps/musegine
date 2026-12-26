@@ -830,7 +830,7 @@ class Engine(ea.Engine):
                 r._feats = {}
                 if end >= self.snap_min:
                     self._park(r._s.tbl, r._keys, lambda: dict(r._s.state(end), logits=pf.out[-1].clone()),
-                               r.prompt.keep)
+                               r.prompt.keep, pe=True)
                 self._take(r, pf.out[-1])
         self.pool.poll()
         if isinstance(self.pool.io, CudaHostIO):
@@ -892,10 +892,10 @@ class Engine(ea.Engine):
         except Exception as e2:
             r.err, r.done = ea.OutOfMemory(f'out of GPU memory (prompt {len(r.ids)} tokens): {e2}'), True
 
-    def _park(self, tbl, keys, state, keep):
+    def _park(self, tbl, keys, state, keep, pe=False):
         """pool.park(state()) unless the state's copy hits OOM (near the limit a park is skipped, nothing fails)."""
         try:
-            pk = self.pool.park(tbl, keys, state(), keep=keep)
+            pk = self.pool.park(tbl, keys, state(), keep=keep, pe=pe)
         except torch.OutOfMemoryError:
             print(f'park skipped at {len(keys)} tokens: CUDA OOM', flush=True)
             return None
