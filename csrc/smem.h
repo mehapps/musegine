@@ -51,6 +51,7 @@ static_assert(w4a4_prefill_smem(2, 8, 4) <= SMEM_LIMIT, "w4a4 prefill smem");
 static_assert(w4a4_prefill2_smem(4, 2, 4, 6) <= SMEM_LIMIT, "w4a4 prefill v2 smem");
 static_assert(w4a16_prefill_smem(1, 8, 3) <= SMEM_LIMIT, "w4a16 prefill smem");
 static_assert(w4a4_prefill2mb_smem(4, 2, 4, 5) <= SMEM_LIMIT, "w4a4 prefill v2mb smem");
+static_assert(w4a4_prefill2mb_smem(4, 2, 4, 6) <= SMEM_LIMIT, "w4a4 prefill v2p smem (prefill perf r4)");
 static_assert(attn_smem(128, true) <= SMEM_LIMIT, "attention smem");
 static_assert(attn_smem(96, true) <= SMEM_LIMIT, "attention smem");
 static_assert(vit_gemm_smem() <= SMEM_LIMIT, "vit gemm smem");

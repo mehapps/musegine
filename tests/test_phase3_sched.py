@@ -63,10 +63,13 @@ def alone(ck, p, mt, **sp):
     return r.out, lg
 
 
-def test_mixed_spec_and_n_choices(ck):
+def test_mixed_spec_and_n_choices(ck, monkeypatch):
     """Four requests through the scheduler: oracle drafter (greedy), prediction copies (T = 1), spec: false, and two
-    choices of one 300-token prompt (different seeds). Decodes ride along with later prefills; the second choice
-    restores the first's prompt-end park (logits included); every output == alone with spec off."""
+    choices of one 300-token prompt (different seeds). Decodes ride along with later prefills, every other step a
+    decode-only one (MG_MIX_MS 1 ms: every mixed step is late); the second choice restores the first's prompt-end
+    park (logits included); every output == alone with spec off."""
+    monkeypatch.setattr(sched, 'MIX_MS', 1.0)
+    solo0 = sched.M['decode_only_steps']
     eng = mk(ck, chunk=256, mix_chunk=128)
     shared = ids(300, 70)
     specs = [(ids(90, 71), dict(temperature=0.0, seed=31), {}), (ids(150, 72), dict(seed=32), dict(pred=True)),
@@ -85,6 +88,7 @@ def test_mixed_spec_and_n_choices(ck):
         assert d.kinds[r] == ['done'] and r.out == out and same(d.seen[r], lg)
     assert rs[4].cached == 300 and rs[3].cached == 0
     assert any(x[0] > 1 and len(x) > 1 and max(x[1:]) > 1 for x in rows), rows  # verify rows rode with a chunk
+    assert sched.M['decode_only_steps'] > solo0
 
 
 def test_priority_and_short_first(ck):

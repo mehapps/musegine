@@ -436,3 +436,99 @@ def test_w4a4_prefill2mb_barrier_schedule():
                     reading[st].discard(t)
                     arrive(empty_cnt, empty_ph, st)
                 pc[t] += 1
+
+
+def test_w4a4_prefill2p_stream_schedule():
+    """prefill perf r4: w4a4_prefill2p (persistent v2mb) under random thread interleavings: one copy stream over a
+    CTA's tiles (step g = i KS + s, the copy cursor D steps ahead, its stage / round counters incremental) keeps v2mb's
+    guarantees across tile boundaries, the SwiGLU amax partials in `red` are never rewritten for tile i + 1 while a
+    thread still reads tile i's (no barrier between the epilogue and the next tile), and the tiles a CTA walks cover
+    the grid once in v2mb's block order."""
+    import random
+    # tile walk: L = blockIdx.x + i gridDim.x -> (row block, token tile) == v2mb's block (x fastest) for both orders
+    for nrb, ntb, grid in ((156, 16, 170), (26, 16, 170), (26, 1, 26), (5, 3, 4)):
+        tiles = nrb * ntb
+        for tmaj in (0, 1):
+            seen = []
+            for b in range(min(tiles, grid)):
+                my = (tiles - b + min(tiles, grid) - 1) // min(tiles, grid)
+                for i in range(my):
+                    L = b + i * min(tiles, grid)
+                    seen.append((L // ntb, L % ntb) if tmaj else (L % nrb, L // nrb))
+            blocks = [(by, bx) if tmaj else (bx, by) for by in range(nrb if tmaj else ntb)
+                      for bx in range(ntb if tmaj else nrb)]  # (row block, token tile) in launch order
+            assert sorted(seen) == sorted(blocks) and len(seen) == tiles
+    for ST in (5, 6):
+        D = ST - 2
+        for trial in range(120):
+            rng = random.Random(1000 + trial)
+            nth, KS, ntile = 3, 1 + trial % 7, 1 + trial % 4
+            total = ntile * KS
+            full_cnt, empty_cnt, full_ph, empty_ph = [0] * ST, [0] * ST, [0] * ST, [0] * ST
+            copies, reading = [dict() for _ in range(ST)], [set() for _ in range(ST)]
+            red, red_read, at_sync = {}, [-1] * nth, {}
+
+            def arrive(cnt, ph, st):
+                cnt[st] += 1
+                if cnt[st] == nth:
+                    cnt[st], ph[st] = 0, ph[st] + 1
+
+            def passes(ph, st, k):
+                ok = ph[st] % 2 != k % 2
+                assert not ok or ph[st] == k + 1, ('stale parity pass', ph[st], k)
+                return ok
+
+            prog = []
+            for t in range(nth):
+                # the kernel's cursors: copy (stc, rc) = ((g + D) % ST, (g + D) // ST), compute (st, r)
+                ops, stc, rc = [], 0, 0
+                for g in range(min(D, total)):
+                    ops.append(('load', g, stc, rc))
+                    stc, rc = (0, rc + 1) if stc + 1 == ST else (stc + 1, rc)
+                g = st = r = 0
+                for i in range(ntile):
+                    for s in range(KS):
+                        if g + D < total:
+                            if g + D >= ST:
+                                ops.append(('wait_empty', g + D, stc, rc))
+                            ops.append(('load', g + D, stc, rc))
+                            stc, rc = (0, rc + 1) if stc + 1 == ST else (stc + 1, rc)
+                        ops += [('wait_full', g, st, r), ('read', g, st, r), ('release', g, st, r)]
+                        st, r = (0, r + 1) if st + 1 == ST else (st + 1, r)
+                        g += 1
+                    ops += [('red_write', i, 0, 0), ('sync', i, 0, 0), ('red_read', i, 0, 0)]
+                    if KS <= D:  # the kernel's extra barrier: with KS > D step D of the next tile orders it
+                        ops.append(('sync', ntile + i, 0, 0))
+                prog.append(ops)
+            pc = [0] * nth
+            while any(pc[t] < len(prog[t]) for t in range(nth)):
+                t = rng.choice([t for t in range(nth) if pc[t] < len(prog[t])])
+                op, g, st, r = prog[t][pc[t]]
+                if op in ('load', 'wait_empty', 'wait_full', 'read', 'release'):
+                    assert (st, r) == (g % ST, g // ST), ('cursor', op, g, st, r)
+                if op == 'wait_empty' and not passes(empty_ph, st, r - 1):
+                    continue
+                if op == 'wait_full' and not passes(full_ph, st, r):
+                    continue
+                if op == 'sync':  # __syncthreads in the SwiGLU epilogue
+                    at_sync.setdefault(g, set()).add(t)
+                    if len(at_sync[g]) < nth:
+                        continue
+                if op == 'load':
+                    assert not reading[st], ('copy into a stage still read', g)
+                    copies[st][t] = g
+                    arrive(full_cnt, full_ph, st)
+                elif op == 'read':
+                    assert all(copies[st].get(u) == g for u in range(nth)), ('read before all copies', g)
+                    reading[st].add(t)
+                elif op == 'release':
+                    reading[st].discard(t)
+                    arrive(empty_cnt, empty_ph, st)
+                elif op == 'red_write':
+                    assert all(rr >= g - 1 for rr in red_read), ('red rewritten while read', g, red_read)
+                    red[t] = g
+                elif op == 'red_read':
+                    assert all(red.get(u) == g for u in range(nth)), ('red read stale', g)
+                    red_read[t] = g
+                pc[t] += 1
+            assert red_read == [ntile - 1] * nth

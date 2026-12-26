@@ -1,0 +1,134 @@
+{
+ "load": {
+  "ok": true,
+  "seconds": 9.6,
+  "result": {
+   "seconds": 9.6,
+   "weights_s": 5.9,
+   "pool_tokens": 2097152,
+   "graphs": 12,
+   "failed": {},
+   "capture_s": 0.3,
+   "bytes": {
+    "weights": 15675865344,
+    "drafter": 1870902272,
+    "workspace": 532550720,
+    "tables": 375236
+   },
+   "drafter": "CudaDrafter",
+   "drafter_graphs": 4,
+   "extend_graphs": 12,
+   "free_gib": 3.68,
+   "allocated_gib": 26.75,
+   "reserve": {
+    "rings": 421724160,
+    "workspace": 532550720,
+    "logits": 103448576,
+    "graphs": 268435456,
+    "drafter": 414257920
+   }
+  },
+  "free_gib": 3.68,
+  "peak_gib": null
+ },
+ "tokens": {
+  "ok": true,
+  "seconds": 0.2,
+  "result": [
+   {
+    "got": [
+     328,
+     19669,
+     200023,
+     10064,
+     2818,
+     17001,
+     1509,
+     10894
+    ],
+    "want": [
+     328,
+     19669,
+     200023,
+     10064,
+     2818,
+     17001,
+     1509,
+     10894
+    ],
+    "first_diff": null,
+    "gap": null,
+    "ok": true
+   },
+   {
+    "got": [
+     328,
+     19669,
+     200023,
+     3668,
+     373,
+     220,
+     1087,
+     492
+    ],
+    "want": [
+     328,
+     19669,
+     200023,
+     3668,
+     373,
+     220,
+     1087,
+     492
+    ],
+    "first_diff": null,
+    "gap": null,
+    "ok": true
+   }
+  ],
+  "free_gib": 3.61,
+  "peak_gib": 0.06
+ },
+ "batched": {
+  "ok": true,
+  "seconds": 2.0,
+  "result": {
+   "alone_eq_batched": [
+    true,
+    true,
+    true,
+    true
+   ],
+   "spec_eq_plain": true,
+   "replays": 46,
+   "host_sampled": 0
+  },
+  "free_gib": 3.61,
+  "peak_gib": 0.06
+ },
+ "prefill": {
+  "ok": true,
+  "seconds": 4.0,
+  "result": {
+   "chunk at 0": {
+    "s": 0.192,
+    "tok_s": 10655
+   },
+   "chunk at 32768": {
+    "s": 0.234,
+    "tok_s": 8739
+   },
+   "chunk at 131072": {
+    "s": 0.361,
+    "tok_s": 5666
+   },
+   "cold prompt": {
+    "tokens": 8192,
+    "s": 0.82,
+    "tok_s": 10021
+   }
+  },
+  "free_gib": 3.47,
+  "peak_gib": 0.13
+ }
+}

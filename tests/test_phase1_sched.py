@@ -98,9 +98,11 @@ def test_rows_every_step(tok):
         assert len(reqs[n].out) == 30 and reqs[n].stats['finish_reason'] == 'length'
 
 
-def test_mixed_steps(tok):
+def test_mixed_steps(tok, monkeypatch):
     """A long prefill while a request decodes: every step carries the decode row and a mix_chunk prefill chunk (no
-    stall, no time-slicing); alone, prefill chunks are full; a short suffix gets full chunks even with decodes."""
+    stall, no time-slicing); alone, prefill chunks are full; a short suffix gets full chunks even with decodes (the
+    old policy, MG_MIX_MS=0; test_sched_mix: the new one)."""
+    monkeypatch.setattr(S, 'MIX_MS', 0.0)
     eng = engine(tok, chunk=16, mix_chunk=4)
     res, reqs = run(tok, eng, [(0, 'dec', 16, 200, 0), (0.1, 'long', 160, 2, 0)])
     ch = [e for e in eng.log if e[0] == 'chunk' and e[1] == 'long']

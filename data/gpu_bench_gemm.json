@@ -3,160 +3,178 @@
   {
    "name": "gu 39936x6656 T=2040",
    "tflop": 1.0845,
-   "old_us": 2829.3,
-   "old_tflops": 383,
-   "new_us": 1524.4,
-   "new_tflops": 711,
-   "occ2_us": 1209.5,
-   "occ2_tflops": 897,
-   "v2_us": 982.9,
-   "v2_tflops": 1103,
-   "v2s6_us": 1028.0,
-   "v2s6_tflops": 1055,
-   "v2k2_us": 960.4,
-   "v2k2_tflops": 1129,
-   "v2mb4_us": 893.7,
-   "v2mb4_tflops": 1213,
-   "v2mb5_us": 878.1,
-   "v2mb5_tflops": 1235,
-   "x_new": 1.856,
-   "x_occ2": 2.339,
-   "x_v2_vs_occ2": 1.231,
-   "x_v2s6_vs_occ2": 1.177,
+   "old_us": 2820.1,
+   "old_tflops": 385,
+   "new_us": 1521.8,
+   "new_tflops": 713,
+   "occ2_us": 1203.2,
+   "occ2_tflops": 901,
+   "v2_us": 986.2,
+   "v2_tflops": 1100,
+   "v2s6_us": 1029.9,
+   "v2s6_tflops": 1053,
+   "v2k2_us": 963.6,
+   "v2k2_tflops": 1126,
+   "v2mb4_us": 892.1,
+   "v2mb4_tflops": 1216,
+   "v2mb5_us": 875.6,
+   "v2mb5_tflops": 1239,
+   "v2mb5h_us": 836.7,
+   "v2mb5h_tflops": 1296,
+   "v2p5_us": 858.0,
+   "v2p5_tflops": 1264,
+   "v2p6_us": 858.7,
+   "v2p6_tflops": 1263,
+   "x_new": 1.853,
+   "x_occ2": 2.344,
+   "x_v2_vs_occ2": 1.22,
+   "x_v2s6_vs_occ2": 1.168,
    "x_v2k2_vs_v2": 1.023,
-   "x_v2mb4_vs_v2": 1.1,
-   "x_v2mb5_vs_v2": 1.119
+   "x_v2mb4_vs_v2": 1.105,
+   "x_v2mb5_vs_v2": 1.126,
+   "x_v2mb5h_vs_v2mb5": 1.046,
+   "x_v2p5_vs_v2mb5": 1.021,
+   "x_v2p6_vs_v2mb5": 1.02
   },
   {
    "name": "down 6656x19968 T=2040",
    "tflop": 0.5423,
-   "old_us": 726.7,
+   "old_us": 726.9,
    "old_tflops": 746,
-   "new_us": 726.6,
-   "new_tflops": 746,
-   "occ2_us": 610.2,
-   "occ2_tflops": 889,
-   "v2_us": 541.5,
-   "v2_tflops": 1001,
-   "v2s6_us": 560.8,
-   "v2s6_tflops": 967,
-   "v2k2_us": 528.6,
-   "v2k2_tflops": 1026,
-   "v2mb4_us": 476.2,
-   "v2mb4_tflops": 1139,
-   "v2mb5_us": 469.5,
-   "v2mb5_tflops": 1155,
-   "x_new": 1.0,
-   "x_occ2": 1.191,
-   "x_v2_vs_occ2": 1.127,
-   "x_v2s6_vs_occ2": 1.088,
-   "x_v2k2_vs_v2": 1.024,
-   "x_v2mb4_vs_v2": 1.137,
-   "x_v2mb5_vs_v2": 1.153
+   "new_us": 727.8,
+   "new_tflops": 745,
+   "occ2_us": 609.0,
+   "occ2_tflops": 890,
+   "v2_us": 544.3,
+   "v2_tflops": 996,
+   "v2s6_us": 561.6,
+   "v2s6_tflops": 966,
+   "v2k2_us": 530.9,
+   "v2k2_tflops": 1021,
+   "v2mb4_us": 473.4,
+   "v2mb4_tflops": 1145,
+   "v2mb5_us": 468.6,
+   "v2mb5_tflops": 1157,
+   "v2mb5h_us": 448.9,
+   "v2mb5h_tflops": 1208,
+   "v2p5_us": 455.3,
+   "v2p5_tflops": 1191,
+   "v2p6_us": 452.4,
+   "v2p6_tflops": 1199,
+   "x_new": 0.999,
+   "x_occ2": 1.194,
+   "x_v2_vs_occ2": 1.119,
+   "x_v2s6_vs_occ2": 1.084,
+   "x_v2k2_vs_v2": 1.025,
+   "x_v2mb4_vs_v2": 1.15,
+   "x_v2mb5_vs_v2": 1.162,
+   "x_v2mb5h_vs_v2mb5": 1.044,
+   "x_v2p5_vs_v2mb5": 1.029,
+   "x_v2p6_vs_v2mb5": 1.036
   },
   {
    "name": "qkvg 8704x6656 T=2040",
    "tflop": 0.2364,
-   "old_us": 1104.2,
+   "old_us": 1105.9,
    "old_tflops": 214,
-   "new_us": 1106.9,
+   "new_us": 1103.7,
    "new_tflops": 214,
-   "x_new": 0.998,
-   "x8_quant_us": 27.1,
-   "x8_gemm_us": 757.1,
-   "x8_us": 784.2,
-   "x8_tflops": 312,
-   "x_x8": 1.412
+   "x_new": 1.002,
+   "x8_quant_us": 26.1,
+   "x8_gemm_us": 760.6,
+   "x8_us": 786.7,
+   "x8_tflops": 311,
+   "x_x8": 1.403
   },
   {
    "name": "o 6656x4096 T=2040",
    "tflop": 0.1112,
-   "old_us": 525.9,
+   "old_us": 526.9,
    "old_tflops": 211,
-   "new_us": 525.1,
+   "new_us": 524.6,
    "new_tflops": 212,
-   "x_new": 1.002,
-   "x8_quant_us": 16.0,
-   "x8_gemm_us": 345.1,
-   "x8_us": 361.1,
-   "x8_tflops": 322,
-   "x_x8": 1.454
+   "x_new": 1.004,
+   "x8_quant_us": 15.9,
+   "x8_gemm_us": 346.5,
+   "x8_us": 362.4,
+   "x8_tflops": 321,
+   "x_x8": 1.448
   }
  ],
  "suggested_occ2": 3,
- "suggested_v2": 5,
+ "suggested_v2": 6,
  "v2_sweep": [
   {
    "name": "gu",
    "T": 64,
-   "occ2_us": 105.1,
-   "v2_us": 338.7
+   "occ2_us": 108.8,
+   "v2_us": 338.3
   },
   {
    "name": "gu",
    "T": 128,
-   "occ2_us": 105.5,
-   "v2_us": 104.5
+   "occ2_us": 104.7,
+   "v2_us": 101.4
   },
   {
    "name": "gu",
    "T": 256,
-   "occ2_us": 170.1,
-   "v2_us": 130.5
+   "occ2_us": 168.8,
+   "v2_us": 123.3
   },
   {
    "name": "gu",
    "T": 512,
-   "occ2_us": 322.1,
-   "v2_us": 239.5
+   "occ2_us": 320.3,
+   "v2_us": 227.6
   },
   {
    "name": "gu",
    "T": 1024,
-   "occ2_us": 607.4,
-   "v2_us": 463.6
+   "occ2_us": 603.9,
+   "v2_us": 439.2
   },
   {
    "name": "gu",
    "T": 2040,
-   "occ2_us": 1215.0,
-   "v2_us": 884.7
+   "occ2_us": 1207.2,
+   "v2_us": 841.7
   },
   {
    "name": "down",
    "T": 64,
-   "occ2_us": 130.5,
-   "v2_us": 156.5
+   "occ2_us": 129.3,
+   "v2_us": 151.0
   },
   {
    "name": "down",
    "T": 128,
-   "occ2_us": 135.9,
-   "v2_us": 115.1
+   "occ2_us": 128.7,
+   "v2_us": 102.5
   },
   {
    "name": "down",
    "T": 256,
-   "occ2_us": 143.1,
-   "v2_us": 115.7
+   "occ2_us": 135.9,
+   "v2_us": 103.9
   },
   {
    "name": "down",
    "T": 512,
-   "occ2_us": 223.8,
-   "v2_us": 129.4
+   "occ2_us": 225.7,
+   "v2_us": 118.0
   },
   {
    "name": "down",
    "T": 1024,
-   "occ2_us": 367.3,
-   "v2_us": 288.5
+   "occ2_us": 368.1,
+   "v2_us": 272.2
   },
   {
    "name": "down",
    "T": 2040,
-   "occ2_us": 610.0,
-   "v2_us": 471.9
+   "occ2_us": 611.4,
+   "v2_us": 450.6
   }
  ],
  "suggested_v2_from_gu": 128,
@@ -233,6 +251,36 @@
    "detail": "bit-exact"
   },
   {
+   "label": "gu: v2mb5h == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "gu: v2mb5h == old (amax)",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "gu: v2p5 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "gu: v2p5 == old (amax)",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "gu: v2p6 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "gu: v2p6 == old (amax)",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
    "label": "down: new == old",
    "ok": true,
    "detail": "bit-exact"
@@ -268,12 +316,117 @@
    "detail": "bit-exact"
   },
   {
+   "label": "down: v2mb5h == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "down: v2p5 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "down: v2p6 == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
    "label": "qkvg: new == old",
    "ok": true,
    "detail": "bit-exact"
   },
   {
    "label": "o: new == old",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "gu T=512: v2mb5h == v2mb5",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "gu T=512: v2mb5h == v2mb5 (amax)",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "gu T=512: v2p5 == v2mb5",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "gu T=512: v2p5 == v2mb5 (amax)",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "gu T=512: v2p6 == v2mb5",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "gu T=512: v2p6 == v2mb5 (amax)",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "gu T=1337: v2mb5h == v2mb5",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "gu T=1337: v2mb5h == v2mb5 (amax)",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "gu T=1337: v2p5 == v2mb5",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "gu T=1337: v2p5 == v2mb5 (amax)",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "gu T=1337: v2p6 == v2mb5",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "gu T=1337: v2p6 == v2mb5 (amax)",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "down T=512: v2mb5h == v2mb5",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "down T=512: v2p5 == v2mb5",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "down T=512: v2p6 == v2mb5",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "down T=1337: v2mb5h == v2mb5",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "down T=1337: v2p5 == v2mb5",
+   "ok": true,
+   "detail": "bit-exact"
+  },
+  {
+   "label": "down T=1337: v2p6 == v2mb5",
    "ok": true,
    "detail": "bit-exact"
   },

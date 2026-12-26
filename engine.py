@@ -39,7 +39,7 @@ device drafter rings, the target forward writes every row's taps into a device b
 selection and the context extend are graphed per bucket.
 
     eng = Engine()   # env: MG_MODEL, MG_EDIT, MG_DRAFTER, MG_SPEC, MG_CACHE_DIR, MG_POOL_TOKENS, MG_SLOTS, MG_THREADS,
-                     #      MG_CHUNK, MG_DEVICE, MG_GRAPHS, MG_VRAM_MARGIN_GB, MG_GEMM_CC, MG_PDL
+                     #      MG_CHUNK, MG_MIX_CHUNK, MG_DEVICE, MG_GRAPHS, MG_VRAM_MARGIN_GB, MG_GEMM_CC, MG_PDL
 """
 import ctypes
 import os
@@ -69,6 +69,7 @@ MODEL_DIR = os.environ.get('MG_MODEL', os.path.expanduser('~/llm/models/Muse-Gli
 SPEC = os.environ.get('MG_SPEC', '1') != '0'
 DEVICE = os.environ.get('MG_DEVICE', 'auto')
 CHUNK = int(os.environ.get('MG_CHUNK', 2040))  # window P3: prefill attention 1.29-1.31x vs 2048 (3 full waves on 170 SMs)
+MIX_CHUNK = int(os.environ.get('MG_MIX_CHUNK', 680))  # rows while decodes ride along: 1 attention wave (sched.MIX_MS)
 POOL_DEFAULT = 1 << 21                                  # 2M tokens (§4) when MG_POOL_TOKENS is unset on the GPU
 VRAM_MARGIN = float(os.environ.get('MG_VRAM_MARGIN_GB', 2.0)) * 2 ** 30   # left free after the pool (§4 headroom:
 #                                                         parks, allocator slack; qwengine runs with >= 2 GiB free)
@@ -559,7 +560,7 @@ def _ext_key(items):
 
 class Engine(ea.Engine):
     def __init__(self, model_dir=MODEL_DIR, edit=None, pool_tokens=None, slots=None, cache_dir=kvpool.CACHE_DIR,
-                 chunk=None, mix_chunk=512, snap_min=kvpool.SNAP_MIN, snap_every=kvpool.SNAP_EVERY, threads=None,
+                 chunk=None, mix_chunk=None, snap_min=kvpool.SNAP_MIN, snap_every=kvpool.SNAP_EVERY, threads=None,
                  drafter=None, spec=None, device=None):
         """drafter: the DFlash-2 directory (default MG_DRAFTER, else `<model_dir>-assistant` if it exists; '' = none:
         copy drafts only). spec: speculate at all (default MG_SPEC). device: 'cpu' (the kref torch path), 'cuda',
@@ -595,7 +596,7 @@ class Engine(ea.Engine):
         wid = kvpool.weights_id([model_dir] + ([dpath] if dpath else []), cache_dir) if cache_dir else 'no-cache'
         # prefill chunk rows (MG_CHUNK; perf round 3: 2,040 = 510 attention CTAs = 3 full waves on 170 SMs, window P3
         # measures it vs 2,048 = 3.01 waves); nothing assumes a page multiple (chunks start at any cached prefix)
-        chunk = chunk or CHUNK
+        chunk, mix_chunk = chunk or CHUNK, mix_chunk or MIX_CHUNK
         self.chunk, self.mix_chunk = chunk, mix_chunk
         W = DecodeBuf.W
         wide = DecodeBuf.WIDE if self.m.cuda is not None and self.m.cuda.tree and model.wide_on() else 0

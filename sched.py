@@ -9,8 +9,12 @@ Each iteration:
     an uncached suffix <= MG_SHORT_MAX parks a running prefill with > 4x that left, once that prefill has run a chunk
     since its (re)start;
   - one mixed step (ARCHITECTURE §3.7): the prefill's next chunk (eng.chunk rows alone, eng.mix_chunk while decodes
-    ride along, full chunks for a short suffix) plus a row group for every decoding request, in one forward. Every
-    decoding request gets a row every step.
+    ride along) plus a row group for every decoding request, in one forward. Every decoding request gets a row every
+    step. Decode during prefill (ARCHITECTURE "scheduler: decode during prefill"): MG_MIX_MS is the target ms between
+    decode steps while a prefill runs; when measured steps run behind it (long context: one attention wave of a
+    mix_chunk costs more than the budget), the next step leaves the prefill out (a decode-only step, never two in a
+    row). MG_MIX_MS_VIP: the budget while a decoding request outranks the prefill. MG_MIX_MS=0: the old policy (no
+    decode-only steps; a suffix < MG_SHORT_MIX gets full chunks while decodes ride along).
 The engine feeds sampled tokens to Request.feed; this thread ends requests that are done and reports errors.
 Outbox carries the requests' events to the event loop: one loop wake per burst, held during a decode step until the
 engine's next graph launch (Outbox.flush; a woken loop would take the GIL while the GPU waits on host prep)."""
@@ -29,12 +33,14 @@ SHORT_FIRST = os.environ.get('MG_SHORT_FIRST', '1') == '1'
 SHORT_MAX = int(os.environ.get('MG_SHORT_MAX', 16384))
 SHORT_MIX = int(os.environ.get('MG_SHORT_MIX', 8192))  # a suffix this short gets full chunks while decodes run
 SLOW_S = float(os.environ.get('MG_SLOW_STEP_S', 0.5))   # a step this long is counted (and logged, first 100)
+MIX_MS = float(os.environ.get('MG_MIX_MS', 100))       # decode during prefill: target ms a decode step (0: off)
+MIX_MS_VIP = float(os.environ.get('MG_MIX_MS_VIP', 50))  # ... while a decoding request outranks the prefill
 PRIORITY = os.environ.get('MG_PRIORITY', '1') == '1'    # 0: request priority ignored, arrival order (qwengine prod's
 #                                                         QW_PRIORITY=0 since 2026-12-05; deploy/compose sets it)
 
 M = dict(requests=0, preemptions=0, short_preemptions=0, prompt_tokens=0, cached_tokens=0, completion_tokens=0,
-         steps=0, decode_rows=0, prefill_rows=0, step_s=0.0, slow_steps=0, errors=0, ooms=0, cancelled=0,
-         last_ttft_s=0.0, last_queue_s=0.0)
+         steps=0, decode_rows=0, prefill_rows=0, decode_only_steps=0, step_s=0.0, slow_steps=0, errors=0, ooms=0,
+         cancelled=0, last_ttft_s=0.0, last_queue_s=0.0)
 
 
 class Outbox:
@@ -93,6 +99,7 @@ class Scheduler:
         self.eng, self.cv, self.heap, self.n = eng, threading.Condition(), [], itertools.count()
         self.prefill, self.decoding = None, []
         self.retry, self.stopped = 0.0, False
+        self.late, self.solo = 0.0, False  # decode during prefill: ms behind MIX_MS; the last step left the prefill out
         if getattr(eng, 'on_launch', False) is None:
             eng.on_launch = Outbox.flush
         self.thread = threading.Thread(target=self._worker, daemon=True, name='sched') if start else None
@@ -249,11 +256,17 @@ class Scheduler:
     # ------------------------------------------------------------------ steps
     def _step(self):
         pf, dec = self.prefill, list(self.decoding)
-        n = 0
+        n, mix = 0, MIX_MS > 0 and pf is not None and dec
+        if mix and self.late > 0 and not self.solo:  # behind the decode budget: this step is decode-only
+            pf = None
+        self.solo = bool(mix) and pf is None
         if pf is not None:
-            small = self.eng.uncached(pf) < SHORT_MIX
+            small = MIX_MS <= 0 and self.eng.uncached(pf) < SHORT_MIX
             n = self.eng.chunk if not dec or small else self.eng.mix_chunk
-        Outbox.hold = bool(dec)
+        if dec:
+            Outbox.hold = True
+        else:  # (no decode step: nothing calls flush; a held wake would wait for the next one)
+            Outbox.release()
         t0 = time.time()
         try:
             self.eng.step(pf, n, dec)
@@ -263,6 +276,12 @@ class Scheduler:
                 self._fail(r, e)
             return
         dt = time.time() - t0
+        if mix:  # credit from cheap steps is capped at one budget (no bank of decode-only steps for later)
+            budget = MIX_MS_VIP if max(r.prio for r in dec) > self.prefill.prio else MIX_MS
+            self.late = max(-budget, self.late + dt * 1000 - budget)
+            M['decode_only_steps'] += self.solo
+        else:
+            self.late = 0.0
         M['steps'] += 1
         M['step_s'] += dt
         M['decode_rows'] += len(dec)

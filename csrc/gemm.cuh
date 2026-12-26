@@ -87,14 +87,38 @@ __device__ __forceinline__ float silu_f(float g) { return __fdiv_rn(g, __fadd_rn
 
 // --------------------------------------------------------------------------------------------- shared epilogue
 // acc in the m16n8 C layout: [r][j][0..3] = (row 16 rt + g, token 8 j + 2 t), (.., + 1), (row + 8, ..), (row + 8, +1)
-template <int EPI, bool W4A4, int RT, int NT>
+// prefill perf r4: HOIST (W4A4 only) computes the thread's 2 NT alphas once, up front, instead of per element: ncu of
+// w4a4_prefill2mb (gu, 2,040 rows) put 19.5% of all warp samples in this epilogue, 64 gs loads + 128 IEEE divides a
+// thread, each load re-issued after the previous element's store (may alias) and waited on (long scoreboard), so
+// ~13 us a CTA of serial L2 latency with the tensor pipe idle. Same __fdiv_rn on the same gs[tok]: same bits.
+template <int EPI, bool W4A4, int RT, int NT, bool HOIST = false>
 __device__ __forceinline__ void epilogue(const GemmArgs& p, float (&acc)[RT][NT][4], int64_t rt0, int tok0,
                                          float* red_smem, int warp, int nwarps, int part, int red_tid = -1,
                                          int red_n = 0) {
   const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  float al[HOIST ? NT : 1][2];
+  if constexpr (HOIST && W4A4) {
+    float gsv[NT][2];
+#pragma unroll
+    for (int j = 0; j < NT; ++j)
+#pragma unroll
+      for (int e = 0; e < 2; ++e) {
+        const int tok = tok0 + 8 * j + 2 * t + e;
+        gsv[j][e] = tok < p.T ? __ldg(p.gs + tok) : 1.f;  // (all loads in flight at once)
+      }
+#pragma unroll
+    for (int j = 0; j < NT; ++j)
+#pragma unroll
+      for (int e = 0; e < 2; ++e) al[j][e] = tok0 + 8 * j + 2 * t + e < p.T ? __fdiv_rn(p.ws2, gsv[j][e]) : 0.f;
+  }
   auto alpha_of = [&](int tok) -> float {
     if constexpr (W4A4) return tok < p.T ? __fdiv_rn(p.ws2, p.gs[tok]) : 0.f;
     else return p.ws2;
+  };
+  // the element's alpha: (j, e) is its n-tile and token parity, tok = tok0 + 8 j + 2 t + e
+  auto alpha_at = [&](int j, int e, int tok) -> float {
+    if constexpr (HOIST && W4A4) return al[j][e];
+    else return alpha_of(tok);
   };
   if constexpr (EPI == EPI_SWIGLU) {
     // tile rows 0..7 = gate of column 8 rt + g, rows 8..15 = up of the same column
@@ -111,8 +135,8 @@ __device__ __forceinline__ void epilogue(const GemmArgs& p, float (&acc)[RT][NT]
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
           int tok = tok0 + 8 * j + 2 * t + e;
-          const float al = alpha_of(tok);
-          float gg = __fmul_rn(acc[r][j][e], al), uu = __fmul_rn(acc[r][j][2 + e], al);
+          const float alv = alpha_at(j, e, tok);
+          float gg = __fmul_rn(acc[r][j][e], alv), uu = __fmul_rn(acc[r][j][2 + e], alv);
           __nv_bfloat16 mv = __float2bfloat16_rn(__fmul_rn(silu_f(gg), uu));
           if (tok < p.T) {
             m[int64_t(tok) * half + col] = mv;
@@ -157,8 +181,8 @@ __device__ __forceinline__ void epilogue(const GemmArgs& p, float (&acc)[RT][NT]
             int tok = tok0 + 8 * j + 2 * t + e;
             float a = acc[r][j][2 * h + e], v;
             if constexpr (EPI == EPI_SOFTCAP) v = __fmul_rn(p.softcap, tanhf(__fmul_rn(a, p.ws2)));
-            else if constexpr (EPI == EPI_BIAS) v = __fadd_rn(__fmul_rn(a, alpha_of(tok)), bias);
-            else v = __fmul_rn(a, alpha_of(tok));
+            else if constexpr (EPI == EPI_BIAS) v = __fadd_rn(__fmul_rn(a, alpha_at(j, e, tok)), bias);
+            else v = __fmul_rn(a, alpha_at(j, e, tok));
             if (tok < p.T) out[int64_t(tok) * p.N + row] = v;
           }
       }
@@ -756,7 +780,8 @@ __device__ __forceinline__ void mbar_arrive(uint64_t* bar) {
   asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(smem_u32(bar)) : "memory");
 }
 
-template <int WM, int WN, int RT, int EPI, int STAGES>
+// prefill perf r4: HOIST = the epilogue with the alphas computed once (MG_GEMM_V2 6; same bits).
+template <int WM, int WN, int RT, int EPI, int STAGES, bool HOIST = false>
 __global__ void __launch_bounds__(WM * WN * 32, 1) w4a4_prefill2mb(GemmArgs p) {
   constexpr int NT = 8, NTH = WM * WN * 32, TOK = 64 * WN, TILES = RT * WM, BSW = 8 * WN + 4, D = STAGES - 2;
   constexpr int A_BYTES = TILES * 512, AS_BYTES = TILES * 64, B_BYTES = TOK * 48, BS_BYTES = 8 * BSW * 4;
@@ -835,8 +860,140 @@ __global__ void __launch_bounds__(WM * WN * 32, 1) w4a4_prefill2mb(GemmArgs p) {
     mbar_arrive(&empty[st]);  // (release: this thread's fragment reads of the stage are done)
   }
   pdl_launch();
-  epilogue<EPI, true, RT, NT>(p, acc, cta_rt + wm * RT, tok0 + 64 * wn, red + wn * WM * NT * 8, wm, WM, rblk,
-                              wm * 32 + lane, WM * 32);
+  epilogue<EPI, true, RT, NT, HOIST>(p, acc, cta_rt + wm * RT, tok0 + 64 * wn, red + wn * WM * NT * 8, wm, WM, rblk,
+                                     wm * 32 + lane, WM * 32);
+}
+
+// ------------------------------------------- #6 v2p prefill W4A4, persistent mbarrier pipeline (prefill perf r4)
+// v2mb's protocol over one stream of (tile, k-step) pairs: a CTA owns tiles L = blockIdx.x, + gridDim.x, ... (L in
+// the grid order v2mb's blocks have: token tile fastest under p.tmaj), and its step g = i KS + s (i-th own tile)
+// lives in stage g % STAGES. Each thread copies step g + D while the warps compute step g, so the copies of a tile's
+// first D steps are in flight during the previous tile's last steps and its epilogue: no pipeline fill per tile, no
+// CTA launch / barrier-init / pointer setup per tile (one CTA per SM for the whole GEMM). The copy pointers follow
+// the tile being copied (re-derived when the copy stream enters a new tile); the stage / round counters run
+// incrementally (STAGES 5 made v2mb divide by 5 twice a step on the uniform pipe). The SwiGLU amax partials reuse
+// `red` every tile: a warp writes the next tile's partials only after its step D of that tile, which needs every
+// thread's copy of step D, issued only after that thread left this tile's epilogue (KS > D; shorter K gets a CTA
+// barrier per tile; tests/test_phase2_build.py replays both). Each element is still one warp's ascending k chain of v2_mma_step on the same bytes, and the
+// epilogue is HOIST's: v2p == v2mb == decode bit for bit.
+template <int WM, int WN, int RT, int EPI, int STAGES>
+__global__ void __launch_bounds__(WM * WN * 32, 1) w4a4_prefill2p(GemmArgs p) {
+  constexpr int NT = 8, NTH = WM * WN * 32, TOK = 64 * WN, TILES = RT * WM, BSW = 8 * WN + 4, D = STAGES - 2;
+  constexpr int A_BYTES = TILES * 512, AS_BYTES = TILES * 64, B_BYTES = TOK * 48, BS_BYTES = 8 * BSW * 4;
+  constexpr int STAGE = A_BYTES + AS_BYTES + B_BYTES + BS_BYTES, WCH = TILES * 32 / NTH, ACH = TOK * 2 / NTH;
+  static_assert(STAGE % 16 == 0 && TILES * 32 % NTH == 0 && TOK * 2 % NTH == 0 && TILES * 4 <= NTH && TOK <= NTH &&
+                    D >= 1, "w4a4_prefill2p layout");
+  extern __shared__ __align__(16) uint8_t smem[];
+  uint64_t* full = reinterpret_cast<uint64_t*>(smem + STAGES * STAGE);
+  uint64_t* empty = full + STAGES;
+  float* red = reinterpret_cast<float*>(empty + STAGES);
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, wm = warp / WN, wn = warp % WN;
+  const int KS = p.K / 64;
+  const int nrb = p.N / (16 * TILES), ntb = (p.T + TOK - 1) / TOK, ntiles = nrb * ntb;
+  const int my_tiles = (ntiles - int(blockIdx.x) + int(gridDim.x) - 1) / int(gridDim.x);  // (launcher: >= 1)
+  auto rblk_of = [&](int L) { return p.tmaj ? L / ntb : L % nrb; };
+  auto tok0_of = [&](int L) { return (p.tmaj ? L % ntb : L / nrb) * TOK; };
+  // copy sources of the tile being copied, at its k-step 0 (v2's per-thread copies)
+  const uint8_t* wsrc[WCH];
+  const uint8_t* asrc[ACH];
+  const uint8_t* ssrc;
+  const uint8_t* bsrc;
+  int wdst[WCH], adst[ACH];
+#pragma unroll
+  for (int q = 0; q < WCH; ++q) {
+    const int i = threadIdx.x + q * NTH;
+    wdst[q] = (i / 32) * 512 + (i % 32) * 16;
+  }
+#pragma unroll
+  for (int q = 0; q < ACH; ++q) {
+    const int i = threadIdx.x + q * NTH;
+    adst[q] = A_BYTES + AS_BYTES + (i / 2) * 48 + (i % 2) * 16;
+  }
+  auto set_src = [&](int L) {
+    const int64_t rt = int64_t(rblk_of(L)) * TILES;
+    const int t0 = tok0_of(L);
+#pragma unroll
+    for (int q = 0; q < WCH; ++q) {
+      const int i = threadIdx.x + q * NTH;
+      wsrc[q] = p.w + (rt + i / 32) * KS * 512 + (i % 32) * 16;
+    }
+#pragma unroll
+    for (int q = 0; q < ACH; ++q) {
+      const int i = threadIdx.x + q * NTH;
+      asrc[q] = reinterpret_cast<const uint8_t*>(p.a) + int64_t(min(t0 + i / 2, p.T - 1)) * (p.K / 2) + (i % 2) * 16;
+    }
+    ssrc = p.ws + (rt + threadIdx.x / 4) * KS * 64 + (threadIdx.x % 4) * 16;
+    bsrc = p.as + int64_t(min(t0 + int(threadIdx.x), p.T - 1)) * (p.K / 16);
+  };
+  const bool has_s = threadIdx.x < TILES * 4, has_bs = threadIdx.x < TOK;
+  const int sdst = A_BYTES + (threadIdx.x / 4) * 64 + (threadIdx.x % 4) * 16;
+  const int bdst = A_BYTES + AS_BYTES + B_BYTES + ((threadIdx.x % 8) * BSW + threadIdx.x / 8) * 4;
+  const uint32_t sm0 = smem_u32(smem), full0 = smem_u32(full), empty0 = smem_u32(empty);
+  auto load = [&](int s, int st) {  // k-step s of the copy tile into stage st, then this thread's full arrive
+    const uint32_t base = sm0 + st * STAGE;
+#pragma unroll
+    for (int q = 0; q < WCH; ++q)
+      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(base + wdst[q]), "l"(wsrc[q] + s * 512));
+#pragma unroll
+    for (int q = 0; q < ACH; ++q)
+      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(base + adst[q]), "l"(asrc[q] + s * 32));
+    if (has_s) asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(base + sdst), "l"(ssrc + s * 64));
+    if (has_bs) asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(base + bdst), "l"(bsrc + s * 4));
+    asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(full0 + 8 * st) : "memory");
+  };
+  auto wait = [&](uint32_t bar, uint32_t parity) {
+    uint32_t done = 0;
+    while (!done)
+      asm volatile("{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }"
+                   : "=r"(done) : "r"(bar), "r"(parity) : "memory");
+  };
+  if (threadIdx.x == 0) {
+#pragma unroll
+    for (int st = 0; st < STAGES; ++st) mbar_init(&full[st], NTH), mbar_init(&empty[st], NTH);
+    mbar_init_fence();
+  }
+  __syncthreads();
+  pdl_wait();
+  const int total = my_tiles * KS;  // steps of the stream
+  // copy cursor: stream step gc = ic KS + sc (tile ic of this CTA), stage stc = gc % STAGES, round rc = gc / STAGES
+  int ic = 0, sc = 0, stc = 0, rc = 0;
+  set_src(int(blockIdx.x));
+  auto copy_next = [&] {  // copy stream step gc, then advance the cursor
+    load(sc, stc);
+    if (++stc == STAGES) stc = 0, ++rc;
+    if (++sc == KS) {
+      sc = 0;
+      if (++ic < my_tiles) set_src(int(blockIdx.x) + ic * int(gridDim.x));
+    }
+  };
+  for (int g = 0; g < D && g < total; ++g) copy_next();
+  const int b_lane = A_BYTES + AS_BYTES + (64 * wn + 8 * (lane >> 4) + (lane & 7)) * 48 + ((lane >> 3) & 1) * 16;
+  const int sb_lane = A_BYTES + AS_BYTES + B_BYTES + ((lane >> 2) * BSW + 8 * wn) * 4;
+  const int a_lane = wm * RT * 512 + lane * 16, sa_lane = A_BYTES + wm * RT * 64 + sfa_row(lane) * 4;
+  int g = 0, st = 0, r = 0;  // compute cursor: step g in stage st, round r
+  for (int i = 0; i < my_tiles; ++i) {
+    const int L = int(blockIdx.x) + i * int(gridDim.x);
+    float acc[RT][NT][4];
+#pragma unroll
+    for (int q = 0; q < RT; ++q)
+#pragma unroll
+      for (int j = 0; j < NT; ++j) acc[q][j][0] = acc[q][j][1] = acc[q][j][2] = acc[q][j][3] = 0.f;
+    for (int s = 0; s < KS; ++s, ++g) {
+      if (g + D < total) {  // copy step g + D into the stage of step g + D - STAGES = g - 2 once every thread left it
+        if (g + D >= STAGES) wait(empty0 + 8 * stc, (rc + 1) & 1);
+        copy_next();
+      }
+      wait(full0 + 8 * st, r & 1);
+      v2_mma_step<RT, NT>(acc, smem + st * STAGE, b_lane, sb_lane, a_lane, sa_lane);
+      mbar_arrive(&empty[st]);  // (release: this thread's fragment reads of the stage are done)
+      if (++st == STAGES) st = 0, ++r;
+    }
+    if (i + 1 == my_tiles) pdl_launch();
+    const int rb = rblk_of(L);
+    epilogue<EPI, true, RT, NT, true>(p, acc, int64_t(rb) * TILES + wm * RT, tok0_of(L) + 64 * wn,
+                                      red + wn * WM * NT * 8, wm, WM, rb, wm * 32 + lane, WM * 32);
+    if (KS <= D) __syncthreads();  // (else the next tile's step D orders `red`: its copies follow every epilogue)
+  }
 }
 
 // ------------------------------------------------------------------------------ #7 prefill W4A16 (smem staged)

@@ -444,9 +444,14 @@ def vip():
     def go(name, n, pr, delay):
         time.sleep(delay)
         doc, _ = codes_doc(name + tag, n, 0)
-        st = chat(doc + '\n\nReply OK.', mt=256, priority=pr)[0]
+        t0 = time.time()
+        st, js, _ = chat(doc + '\n\nReply OK.', mt=256, priority=pr)
         done[name] = time.time()
+        u = js.get('usage', {}) if isinstance(js, dict) else {}
+        log(f'  {name}: start +{t0 - T0:.1f} s, done +{done[name] - T0:.1f} s, '
+            f'prompt {u.get("prompt_tokens")}, out {u.get("completion_tokens")}')
         return st
+    T0 = time.time()
     sts = parallel([lambda: go('long', 61440, 0, 0), lambda: go('wait', 20480, 0, 0.5),
                     lambda: go('vip', 200, 10, 1.0)])
     check(all(s == 200 for s in sts), f'statuses {sts}')

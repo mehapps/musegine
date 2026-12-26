@@ -19,6 +19,11 @@ same top-5 logprobs, bit for bit):
                prompt with spec on == off.
   cold         cold prompts at 64k / 256k / 512k / ~1M (MG_COLD_SIZES), kept chats: TTFT -> data/window_cold.json
                (window_cold.sh runs it alone; cold prefill in ARCHITECTURE §6).
+  mix          decode during prefill (ARCHITECTURE "scheduler: decode during prefill"): cold 64k / 256k prompts alone,
+               then while a short greedy stream decodes, old policy (MG_MIX_MS 0, 512-row mixed chunks) vs new
+               (MG_MIX_MS 100, 680 rows), stream spec on and (new policy) off: TTFT, the stream's tok/s and per-step
+               token gaps (p50 / p90 / max) during the prefill, decode-only steps; every run's prompt tokens +
+               logprobs == alone and the stream's tokens == across runs. -> data/window_sched.json
 HTTP steps (uvicorn on 127.0.0.1:MG_B_PORT, default 30199; never 30000 / 4000):
   priority     a 60k cold prefill runs, a 20k request waits (> MG_SHORT_MAX: no short-first), a short VIP (priority
                10) arrives: the VIP ends before the 20k waiter, the 60k prefill is never preempted.
@@ -28,8 +33,8 @@ HTTP steps (uvicorn on 127.0.0.1:MG_B_PORT, default 30199; never 30000 / 4000):
                its park): both answers carry their code word.
   soak         MG_B_SOAK_S (default 1800) s of mixed traffic from 8 clients (short / long-restore / json / image /
                spec off / VIP): 0 errors, 0 OOM; slow steps and the free-VRAM floor reported.
-Estimates at the §9 targets: load + warm-up 3 min, concurrency 1, restore 4, agent 1, spec 3, cold 16, priority 1,
-gates 3, needle 17 (the cold 1M prefill, decision 14.2), soak 30: ~79 min.
+Estimates at the §9 targets: load + warm-up 3 min, concurrency 1, restore 4, agent 1, spec 3, cold 16, mix 6,
+priority 1, gates 3, needle 17 (the cold 1M prefill, decision 14.2), soak 30: ~85 min.
 
     python tests/gpu_window_b.py --list          # the steps (CPU, no CUDA context)
     python tests/gpu_window_b.py                 # the window (GPU); without one: prints 'skipped' and exits 0
@@ -61,10 +66,11 @@ sys.path.insert(0, ROOT)
 FULL = dict(B=(1, 2, 4, 8), gen=256, plen=2048, restore=(61440, 256000), new=2048, agent0=61440, turns=6, tool=1536,
             spec_gen=256, long_spec=131072, prio=(61440, 20480, 200), image=1792, video_s=300, queue=(178000, 20000),
             needle=1_000_000, needle_mt=256, soak=int(os.environ.get('MG_B_SOAK_S', 1800)), slots=8,
-            cold=(65536, 262144, 524288, 1_040_000), agentlong=(131072, 262144), suffix=(1, 64, 300, 1500))
+            cold=(65536, 262144, 524288, 1_040_000), agentlong=(131072, 262144), suffix=(1, 64, 300, 1500),
+            mix=(65536, 262144), mix_gen=1 << 14)
 TINY = dict(B=(1, 2, 4), gen=6, plen=200, restore=(600, 1300), new=60, agent0=500, turns=3, tool=40, spec_gen=10,
             long_spec=900, prio=(900, 300, 30), image=112, video_s=2, queue=(900, 200), needle=2600, needle_mt=6, soak=20, slots=4,
-            cold=(600, 1300), agentlong=(900,), suffix=(1, 30))
+            cold=(600, 1300), agentlong=(900,), suffix=(1, 30), mix=(600, 1300), mix_gen=2000)
 TARGET = {'B4': 380, 'B8': 700, 'code': 200, 'prose': 145, 'tools': 450, 'reasoning': 440}
 WORDS = ('amber basalt cedar delta ember fjord granite harbor iris juniper kelp lumen meadow nectar onyx prairie quartz '
          'river sierra tundra umber valley willow xenon yarrow zephyr').split()
@@ -387,6 +393,85 @@ def spec_step(ctx):
     stats(f'{len(long)} context on:')
     same(got, drive(ctx, [a])[a], 'long-context spec')
     log(f'  {len(long)} context: spec on {rate([b]):.1f} tok/s, off {rate([a]):.1f}')
+
+
+@step('mix', 6)
+def mix(ctx):
+    """Decode during prefill: cold 64k / 256k alone and under a short stream, old vs new policy."""
+    import sched
+    S, eng, tok = ctx.S, ctx.eng, ctx.tok
+    stream_p = chats(tok)['prose']
+    pols = {'old': (0.0, 512), 'new': (sched.MIX_MS or 100.0, eng.mix_chunk)}
+    keep, out, ref = (sched.MIX_MS, eng.mix_chunk), {}, None
+
+    def run(n, seed, pol, spec):
+        """-> (long result, stream result or None, stats): the long prompt runs alone (pol None) or after the stream
+        has started decoding; the stream is cancelled at the long one's first token."""
+        sched.MIX_MS, eng.mix_chunk = pols[pol or 'new']
+        s = sched.Scheduler(eng, start=False)
+        lp, rs = {}, []
+
+        def emit(r, kind, ev):
+            if kind == 'event' and ev[0] == 'text':
+                lp.setdefault(r, []).append(ev[3])
+        long = requests_for(ctx, [filler(tok, n, seed)], 2, spec=False)[0]
+        st = requests_for(ctx, [stream_p], S['mix_gen'], spec=spec, min_tokens=S['mix_gen'])[0] if pol else None
+        for r in (st, long):
+            if r is not None:
+                r.emit = lambda kind, ev, r=r: emit(r, kind, ev)
+        solo0, marks = sched.M['decode_only_steps'], []
+        if st is not None:
+            s.submit(st)
+            while len(st.out) < 2 and not st.done:
+                s.iterate(wait=False)
+        s.submit(long)
+        while long.t_first is None and not long.done:
+            s.iterate(wait=False)
+            if st is not None:
+                marks.append((time.time(), len(st.out)))
+        if st is not None:
+            st.cancel.set()
+        while s.running() or s.depth():
+            s.iterate(wait=False)
+        check(long.t_first is not None and long.err is None, f'{n}: the prompt ended without a token: {long.err}')
+        check(st is None or (marks and marks[-1][1] < S['mix_gen']), f'{n}: the stream ended before the prefill did')
+        ttft = long.t_first - long.t_start
+        res = dict(ttft_s=round(ttft, 3), prefill_tok_s=round(len(long.ids) / ttft))
+        if st is not None:
+            t = [m for i, m in enumerate(marks) if i == 0 or m[1] > marks[i - 1][1]]  # steps that fed the stream
+            gaps = sorted(b[0] - a[0] for a, b in zip(t, t[1:]))
+            q = lambda f: round(gaps[min(len(gaps) - 1, int(f * len(gaps)))] * 1000, 1) if gaps else None  # noqa
+            span = marks[-1][0] - marks[0][0] if marks else 0
+            res.update(stream_tok_s=round((marks[-1][1] - marks[0][1]) / max(span, 1e-9), 1) if marks else 0,
+                       gap_ms_p50=q(0.5), gap_ms_p90=q(0.9), gap_ms_max=q(1.0),
+                       decode_only_steps=sched.M['decode_only_steps'] - solo0)
+        return (list(long.out), lp.get(long, [])), (list(st.out), lp.get(st, [])) if st else None, res
+    try:
+        with cold(eng):
+            for i, n in enumerate(S['mix']):
+                alone, _, base = run(n, 8000 + i, None, True)
+                out[str(n)] = {'alone': base}
+                log(f'  {n} alone: TTFT {base["ttft_s"]:.2f} s ({base["prefill_tok_s"]} tok/s)')
+                for pol, spec in (('old', True), ('new', True), ('new', False)):
+                    got, stream, r = run(n, 8000 + i, pol, spec)
+                    same(got, alone, f'{n} {pol} spec {spec}: prompt under a stream vs alone')
+                    ref = ref or stream[0]  # (greedy, spec == plain: the stream's tokens whatever rides with them)
+                    k = min(len(ref), len(stream[0]))
+                    check(ref[:k] == stream[0][:k], f'{n} {pol} spec {spec}: the stream\'s tokens differ')
+                    r['ttft_vs_alone'] = round(r['ttft_s'] / base['ttft_s'], 3)
+                    out[str(n)][f'{pol} spec={int(spec)}'] = r
+                    log(f'  {n} {pol} policy, stream spec {spec}: TTFT {r["ttft_s"]:.2f} s (x{r["ttft_vs_alone"]:.3f} '
+                        f'alone), stream {r["stream_tok_s"]} tok/s, gaps p50 / p90 / max {r["gap_ms_p50"]} / '
+                        f'{r["gap_ms_p90"]} / {r["gap_ms_max"]} ms, decode-only steps {r["decode_only_steps"]}')
+                    if not ctx.tiny and pol == 'new' and not spec and r['stream_tok_s'] < 10:
+                        ctx.misses.append(f'{n}: plain stream {r["stream_tok_s"]} tok/s < 10 during the prefill')
+    finally:
+        sched.MIX_MS, eng.mix_chunk = keep
+    if not ctx.tiny:
+        path = os.path.join(ROOT, 'data', 'window_sched.json')
+        with open(path, 'w') as f:
+            json.dump(out, f, indent=1)
+        log(f'  -> {os.path.relpath(path, ROOT)}')
 
 
 # ---------------------------------------------------------------------------------------------- HTTP

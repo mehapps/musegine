@@ -174,7 +174,9 @@ PF_SWITCHES = (dict(MG_GEMM_RASTER=0), dict(MG_GEMM_OCC2=3), dict(MG_GEMM_RASTER
                # prefill perf r2: w4a4_prefill2 (256 x 128 CTA tiles), 4 / 6 stages, both grid orders
                dict(MG_GEMM_V2=1), dict(MG_GEMM_V2=2), dict(MG_GEMM_RASTER=0, MG_GEMM_V2=1),
                # prefill perf r3: two k-steps per stage, mbarrier pipeline 4 / 5 stages
-               dict(MG_GEMM_V2=3), dict(MG_GEMM_V2=4), dict(MG_GEMM_V2=5), dict(MG_GEMM_RASTER=0, MG_GEMM_V2=4))
+               dict(MG_GEMM_V2=3), dict(MG_GEMM_V2=4), dict(MG_GEMM_V2=5), dict(MG_GEMM_RASTER=0, MG_GEMM_V2=4),
+               # prefill perf r4: hoisted-alpha epilogue (6), persistent v2p 5 / 6 stages (7 / 8), both grid orders
+               dict(MG_GEMM_V2=6), dict(MG_GEMM_V2=7), dict(MG_GEMM_V2=8), dict(MG_GEMM_RASTER=0, MG_GEMM_V2=7))
 # (prefill perf r3: v2 forms run only from MG_GEMM_V2_FROM_* rows; the matrix forces them at every T)
 V2_ALL_T = dict(MG_GEMM_V2_FROM_GU=0, MG_GEMM_V2_FROM_DOWN=0)
 PF_SWITCHES = tuple(dict(kv, **V2_ALL_T) if kv.get('MG_GEMM_V2') else kv for kv in PF_SWITCHES)
@@ -4975,11 +4977,16 @@ GEMM_CFGS = (('old', dict(MG_GEMM_RASTER=0, MG_GEMM_OCC2=0, MG_GEMM_V2=0)),
              ('v2', dict(MG_GEMM_RASTER=1, MG_GEMM_V2=1)), ('v2s6', dict(MG_GEMM_RASTER=1, MG_GEMM_V2=2)),
              # prefill perf r3: two k-steps per stage x 2 stages, mbarrier pipeline 4 / 5 stages (all == v2)
              ('v2k2', dict(MG_GEMM_RASTER=1, MG_GEMM_V2=3)), ('v2mb4', dict(MG_GEMM_RASTER=1, MG_GEMM_V2=4)),
-             ('v2mb5', dict(MG_GEMM_RASTER=1, MG_GEMM_V2=5)))
+             ('v2mb5', dict(MG_GEMM_RASTER=1, MG_GEMM_V2=5)),
+             # prefill perf r4: v2mb5 + hoisted-alpha epilogue, persistent v2p 5 / 6 stages (all == v2mb5)
+             ('v2mb5h', dict(MG_GEMM_RASTER=1, MG_GEMM_V2=6)), ('v2p5', dict(MG_GEMM_RASTER=1, MG_GEMM_V2=7)),
+             ('v2p6', dict(MG_GEMM_RASTER=1, MG_GEMM_V2=8)))
 GEMM_CFGS = tuple((n, dict(kv, **V2_ALL_T) if kv.get('MG_GEMM_V2') else kv) for n, kv in GEMM_CFGS)
-A4_ONLY = ('occ2', 'v2', 'v2s6', 'v2k2', 'v2mb4', 'v2mb5')
+A4_ONLY = ('occ2', 'v2', 'v2s6', 'v2k2', 'v2mb4', 'v2mb5', 'v2mb5h', 'v2p5', 'v2p6')
 V2_SWEEP_T = (64, 128, 256, 512, 1024, 2040)  # prefill perf r3: occ2 vs v2 by rows -> MG_GEMM_V2_FROM_GU / _DOWN
-V2_OF = {'occ2': 0, 'v2': 1, 'v2s6': 2, 'v2k2': 3, 'v2mb4': 4, 'v2mb5': 5}
+V2_OF = {'occ2': 0, 'v2': 1, 'v2s6': 2, 'v2k2': 3, 'v2mb4': 4, 'v2mb5': 5, 'v2mb5h': 6, 'v2p5': 7, 'v2p6': 8}
+R4_CFGS = ('v2mb5h', 'v2p5', 'v2p6')  # prefill perf r4
+R4_EQ_T = (512, 1337)  # prefill perf r4: r4 forms == v2mb5 on the real gu / down shapes at these rows too
 
 
 def bench_gemm(dev, out_path=BENCH_GEMM_OUT, T=2040):
@@ -5037,6 +5044,9 @@ def bench_gemm(dev, out_path=BENCH_GEMM_OUT, T=2040):
             for c in ('v2k2', 'v2mb4', 'v2mb5'):  # prefill perf r3: speedup over v2 (r2's default)
                 if c + '_us' in r:
                     r['x_' + c + '_vs_v2'] = round(r['v2_us'] / r[c + '_us'], 3)
+            for c in R4_CFGS:  # prefill perf r4: speedup over v2mb5 (r3's default)
+                if c + '_us' in r:
+                    r['x_' + c + '_vs_v2mb5'] = round(r['v2mb5_us'] / r[c + '_us'], 3)
             if not a4:  # prefill perf r3: MG_PROJ_FP8 (act_quant8 + gemm_w4a16_x8; new numerics, not compared)
                 x8, g8 = torch.empty(T, K, dtype=U8, device=dev), torch.empty(T, device=dev)
                 fq = lambda: ops.act_quant8(X, x8, g8)  # noqa: E731
@@ -5055,6 +5065,31 @@ def bench_gemm(dev, out_path=BENCH_GEMM_OUT, T=2040):
     occ = (1 if best['gu'] == 'occ2' else 0) | (2 if best['down'] == 'occ2' else 0)
     print(f'  layer GEMMs old {sum(r["old_us"] for r in rows):.0f} us, new {sum(r["new_us"] for r in rows):.0f} us; '
           f'suggested MG_GEMM_OCC2={occ} (occ2 only where >= 2% faster)', flush=True)
+    # prefill perf r4: the r4 forms == v2mb5 at 512 and ragged rows on the real shapes (2,040 is checked above)
+    with torch.no_grad():
+        for name, N, K, epi in (('gu', 2 * F, H, me.EPI_SWIGLU), ('down', H, F, me.EPI_PLAIN)):
+            pc, ps = _rand_w(dev, N, K, True, epi == me.EPI_SWIGLU, ops=ops)
+            for t in R4_EQ_T:
+                A = torch.randint(0, 256, (t, K // 2), dtype=U8, device=dev)
+                AS = torch.randint(0x30, 0x40, (t, K // 16), dtype=U8, device=dev)
+                GS = torch.rand(t, device=dev) + 0.5  # (per-row alphas: the hoisted epilogue's input)
+                outs = {}
+                for cfg in ('v2mb5',) + R4_CFGS:
+                    out = torch.zeros(t, N // 2, dtype=BF, device=dev) if epi == me.EPI_SWIGLU else torch.zeros(t, N, device=dev)
+                    amax = torch.zeros(t, N // 256, device=dev) if epi == me.EPI_SWIGLU else None
+                    with env(**dict(GEMM_CFGS)[cfg]):
+                        ops.gemm_w4a4(pc, ps, A, AS, GS, 0.01, epi, out, amax, me.GEMM_PREFILL)
+                    outs[cfg] = (out, amax)
+                for cfg in R4_CFGS:
+                    checks.append(exact(f'{name} T={t}: {cfg} == v2mb5', outs[cfg][0], outs['v2mb5'][0]))
+                    if epi == me.EPI_SWIGLU:
+                        checks.append(exact(f'{name} T={t}: {cfg} == v2mb5 (amax)', outs[cfg][1], outs['v2mb5'][1]))
+                del outs
+            del pc, ps
+            torch.cuda.empty_cache()
+    for r in rows[2:]:
+        print(f'  {r["name"].split()[0]}: W4A16 {r["new_us"]} us, MG_PROJ_FP8 {r["x8_us"]} us (quant '
+              f'{r["x8_quant_us"]} + gemm {r["x8_gemm_us"]} = {r["x8_tflops"]} TF): x{r["x_x8"]}', flush=True)
     # prefill perf r3: the fastest gu + down config among v1-occ2 and every v2 form (a config that failed its
     # bit check is never suggested)
     bad_cfg = {lab.split(': ')[1].split(' ==')[0] for lab, ok, _ in checks if not ok}
@@ -5062,9 +5097,9 @@ def bench_gemm(dev, out_path=BENCH_GEMM_OUT, T=2040):
     v2 = V2_OF[v2best]
     print('  prefill perf r3: gu+down ' + ', '.join(f'{c} {sum(r[c + "_us"] for r in rows[:2]):.0f} us' for c in V2_OF)
           + f'; suggested MG_GEMM_V2={v2}', flush=True)
-    for r in rows[2:]:
-        print(f'  {r["name"].split()[0]}: W4A16 {r["new_us"]} us, MG_PROJ_FP8 {r["x8_us"]} us (quant '
-              f'{r["x8_quant_us"]} + gemm {r["x8_gemm_us"]} = {r["x8_tflops"]} TF): x{r["x_x8"]}', flush=True)
+    for r in rows[:2]:  # prefill perf r4: achieved TFLOPS of the r4 forms next to v2mb5
+        print(f'  prefill perf r4: {r["name"]}: ' + ', '.join(f'{c} {r[c + "_us"]} us = {r[c + "_tflops"]} TF'
+                                                              for c in ('v2mb5',) + R4_CFGS), flush=True)
     # prefill perf r3: v1 + OCC2 vs the suggested v2 form by rows (decode buckets <= 256 rows, mixed 512, chunks 2040)
     sweep, v2_from, kv2 = [], {}, dict(GEMM_CFGS)[[c for c, n in V2_OF.items() if n == max(v2, 1)][0]]
     with torch.no_grad():

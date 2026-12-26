@@ -334,7 +334,7 @@ engine_api.py     the engine contract: Request (feed: parser, grammar, stops, lo
                   calls, search injection), Engine step API, PrefixCache view of kvpool
 fake_engine.py    FakeEngine: scripted tokens, pages, parks, disk restores, for the CPU suites (phase 1)
 sched.py          priority queue, admission by pool pages, mixed-step budget,          (ported: qwengine Scheduler)
-                  short-first between chunks, NoRoom requeue, preemption
+                  short-first between chunks, NoRoom requeue, preemption, decode budget (MG_MIX_MS)
 engine.py         Request steps: start / step / preempt / finish, park/restore,        (rewritten around the new model)
                   snapshots, OOM recovery, warm-up of every kernel variant
 chat.py           template-exact renderer to token ids, channel/atem output parser     (new)
@@ -1278,6 +1278,89 @@ in `__host__ __device__` functions so CPU tests cover it. Startup captures every
     (its bf16 reference forces the flag off), kl8long 16k / 64k / 128k (8 seeds) scoring `10` and `10p` (= fp8x10 +
     MG_PROJ_FP8=1; the base and band force the flag off) against the same band. fp8x10 alone already failed kl8 short
     license at 1.06x (r7), so mode 0 is the clean read on the projections.
+
+- **Prefill perf r4** (W4A4 prefill GEMMs, exact; CPU-built, gate clean, not yet timed; window: `window_prefill4.sh`).
+  - Where they stand: a 2,040-row chunk at 0 spends ~46 ms in gate|up (52 x 1.085 TFLOP: ~885 us a layer = ~1,226
+    TFLOPS, 60% of the 2,036 measured peak) and ~24 ms in down (52 x 0.542 TFLOP: ~462 us = ~1,174 TF), MG_GEMM_V2=5.
+  - Limiter (logs/ncu_gu.ncu-rep, w4a4_prefill2mb<.., 5> at 2,040 rows, read CPU-side with `ncu --import --page
+    source`): warp samples are 46% on the 32 OMMAs, **19.5% in the epilogue**, 14% issuing the k-step's copies, 11%
+    in the two mbarrier waits, 6% on fragment loads. The epilogue is the hole: per thread 64 (SwiGLU) / 128 (plain)
+    elements each reload gs[tok] (64 LDG a warp: the compiler re-issues the load after the previous element's bf16 /
+    fp32 store, which may alias) and wait on it (MUFU.RCP long-scoreboard), then an IEEE divide, so ~13 us of serial
+    L2 latency per CTA (19.5% of 14.68 waves x 69 us) with the tensor pipe idle: one CTA per SM, all 8 warps in the
+    epilogue at once. Inside the mainloop the tensor pipe is ~92% busy (74% overall / ~80% of the time); L2 at 64% of
+    its sector rate (lts throughput 74.5%) with 12% of the reads excess on the activation-code copies (1.5 sectors per
+    32 B row per ncu's theoretical sectors; cause not found: rows are 32 B-aligned in the tensor). Not the limit: issue
+    (22%), smem (29% of wavefronts), registers (no spill), scale handling (one LDS each).
+  - Change (`MG_GEMM_V2`, 5 stays the default until the window picks): 6 = v2mb 5 stages with `epilogue<.., HOIST>`:
+    the thread's 2 NT alphas = `__fdiv_rn(ws2, gs[tok])` computed once up front (16 loads in flight together, 16
+    divides instead of 64 / 128), the element math and stores unchanged. 7 / 8 = `w4a4_prefill2p`, persistent v2mb
+    (5 / 6 stages, min(tiles, SMs) CTAs, tiles L = blockIdx.x + i gridDim.x in v2mb's block order): one copy stream
+    over a CTA's tiles (step g = i KS + s in stage g % STAGES), so the next tile's first D steps are in flight during
+    this tile's last steps and its epilogue (no per-tile pipeline fill, CTA launch, barrier init, pointer setup), with
+    incremental stage / round counters (STAGES 5 cost v2mb two divides by 5 a step on the uniform pipe) and the HOIST
+    epilogue. `red` (SwiGLU amax partials) is reused every tile without a barrier: a warp writes tile i + 1's partials
+    only after its step D of i + 1, whose copies every thread issues only after leaving tile i's epilogue (KS > D;
+    shorter K takes a CTA barrier per tile). 254 / 230 registers (plain / SwiGLU), no spill; 6 stages = 98,144 B smem.
+  - Bits: per element the same warp, the same ascending chain of v2_mma_step over k-steps 0..KS-1 on the same stage
+    bytes, the same alpha (`__fdiv_rn` of the same operands) and the same epilogue rounding, so 6 / 7 / 8 == 5 == decode
+    bit for bit: chunked == whole and batched == alone hold. CPU: tests/test_phase2_build.py::test_w4a4_prefill2p_
+    stream_schedule replays the stream under random interleavings (exact mbarrier parity semantics, the kernel's
+    incremental cursors, red reuse across tiles; it catches the race when KS <= D without the extra barrier) and checks
+    the tile walk covers v2mb's grid once for both orders. GPU: the w4a4 matrix runs 6 / 7 / 8 (and 7 on the old grid)
+    == default at T 1..257 incl. ragged rows; --bench-gemm checks each == old at 2,040 and == v2mb5 on the real gu /
+    down shapes at 512 / 1,337 rows (random gs); compute-sanitizer memcheck + racecheck over the small cases on v2p.
+  - Not done, and why: CUTLASS 4.9's SM120 block-scaled GEMM (TMA + warp-specialized ping-pong) would overlap one
+    warpgroup's epilogue with the other's mainloop, but its 128 x 128 per-warpgroup tiles move 33% more L2 bytes per
+    FLOP (227 vs 303) with L2 already at 64-75%, and once the epilogue is ~1-2 us a tile there is little left to
+    overlap; same MMA, so a port could be exact, but its scale layout differs from the act-quant contract. 2-CTA /
+    multicast: no cluster multicast on SM120 GeForce (r3). Down's wave tail (416 tiles = 2.45 waves) stays: splitting
+    K changes bits, half-height last-wave tiles run one warp per scheduler.
+  - Expected (not measured; the epilogue time is inferred from samples, the prod clock ratio not profiled): gu ~885 ->
+    ~720-750 us (6), ~700-730 (7), ~1,450-1,550 TF; down ~462 -> ~390-400 us (~1,360-1,400 TF). Per 2,040-row chunk
+    ~-11 to -13 ms: ~0.193 -> ~0.181 s at 0 (~11.3k tok/s), every chunk at any context the same ~-12 ms (cold 256k
+    ~-1.5 s); agent-turn suffixes >= 128 rows take the same per-row cut.
+  - Gate (window_prefill4.sh): w4a4 matrix -> sanitizer on v2p -> --bench-gemm (picks among 5 / 6 / 7 / 8 only forms
+    that passed every bit check) -> prefill profile 0 / 32k / 128k old vs suggested -> cold TTFT 64k / 256k old vs
+    suggested -> window A tokens / batched / prefill on the suggested form; `sudo bash window_prefill4.sh ncu` profiles
+    gu v2mb5 vs v2p5.
+- **Scheduler: decode during prefill** (sched.py `MG_MIX_MS`; CPU-built and tested, not yet timed; window:
+  `window_sched.sh`; exact: scheduling only, chunked == whole and batched == alone already hold).
+  - *What window C showed* (vip step, 2026-12-26): a 62k prompt, a 20k one and a 331-token priority request, all
+    finished at +12.4 s. The cause was not the mixed steps but Outbox: `_step` set `hold = bool(dec)` and cleared it
+    for a step with no decodes without a flush, so the events held from the last decode step (the 20k and VIP
+    requests' whole responses) waited for the next decode step or idle, i.e. the 62k prefill's end. Fix: a step with no
+    decodes calls `Outbox.release()` (qwengine releases before every prefill chunk). CPU:
+    `test_sched_mix.py::test_events_flow_while_a_prefill_runs_alone` (fails on the old code).
+  - *Cost model* (prefill4 profile: 2,040-row chunk 192 / 220 / 318 ms at 0 / 32k / 128k; ksplit bench: prefill
+    attention takes ceil(rows / 680) waves, 680 rows = 85 8-row CTAs x 2 KV heads = 170 CTAs = one wave on 170 SMs, so
+    512 rows cost a full wave): step ~= 5 ms + 0.085 ms x rows + waves x A(C), A = 4.8 / 14.1 / 46.8 ms at 0 / 32k /
+    128k (~89 at 256k), a decode-only graph step ~11-14 ms. Per-row cost vs 2,040-row chunks [e]: 512 rows -9 / -12 /
+    -16% (a wave 3/4 used, 4/3 the GEMM tiles' overhead), 680 rows -5 / -4 / -3%. Mixed step at 680 rows: 67 / 77 / 109
+    / ~153 ms at 0 / 32k / 128k / 256k: >= 10 plain tokens/s up to ~100k, under it past that (one attention wave
+    alone exceeds 100 ms). Smaller chunks can't help there (one wave either way; r12b: no ksplit gain at 512-1,512).
+  - *Policy*: while decodes ride along, the prefill takes `mix_chunk` = `MG_MIX_CHUNK` 680 rows (engine; was 512) and
+    the old full-chunk rule for a suffix < `MG_SHORT_MIX` is dropped (an 8k suffix: 12 x 67 ms ~= 4 x 192 ms, and its
+    full chunks stalled streams 0.2-0.45 s a step). The scheduler keeps `late` += step ms - `MG_MIX_MS` (100) over the
+    steps with a prefill and decodes, credit capped at one budget; when `late` > 0 the next step leaves the prefill out
+    (decode-only: a graph replay), never two in a row, so the prefill moves at least every other step and the decode
+    every step. A decoding request with a higher priority than the prefill gets `MG_MIX_MS_VIP` (50; prod runs
+    `MG_PRIORITY=0`, so all equal). No cost tables: the measured step times drive it, so B, spec and context are in it.
+    `MG_MIX_MS=0` restores the old policy (with `MG_MIX_CHUNK=512`: the old engine too). Metric `decode_only_steps`.
+  - *Modeled trade-off* (cold prompt under one plain stream vs the same prompt alone in 2,040-row chunks [e]): 64k
+    old +13% TTFT, 15.9 tok/s; new +4.8%, 13.0 tok/s, no decode-only steps. 128k old +16%, new +4.3%, 11.5 tok/s.
+    256k old +19%, 10.5 tok/s; new +6.0%, 10.6 tok/s (decode-only steps past ~110k). ~1M: new +21%, 10.1 tok/s
+    (budget-bound; the alternation cap keeps it to at most every other step). Spec streams get tau tokens a step, so
+    ~2-4x these rates. Nothing changes when no request decodes (2,040-row chunks).
+  - *Checks*: `test_sched_mix.py` (FakeEngine: alternation with no two decode-only steps in a row, decode every step,
+    mean decode gap under the budget, prefill finishes in mix_chunk chunks; cheap steps: no decode-only steps;
+    VIP budget only when the decoder outranks the prefill; MG_MIX_MS=0 = old chunks; the Outbox fix);
+    `test_phase3_sched.py::test_mixed_spec_and_n_choices` runs the real tiny engine with MG_MIX_MS 1 ms (every other
+    step decode-only, spec rounds) and every output == alone. Window: `window_sched.sh` = window B `mix` (cold 64k /
+    256k alone, then under a greedy stream: old vs new policy, stream spec on / off; TTFT, stream tok/s, per-step gaps
+    p50 / p90 / max, decode-only steps; prompt tokens + logprobs == alone, stream tokens equal across runs ->
+    data/window_sched.json) + window B `priority`; then window C `vip` on a rebuilt image (expected [e]: the VIP and
+    the 20k request end seconds before the 62k one, not with it).
 - **Decode r4** (plain decode step; CPU-built, gate clean, not yet timed; window: `window_decode.sh`; exact).
   - *Where the step goes* (logs/gpu_profile_trace.json, graph replay at 128k B = 1, each kernel's end minus the
     previous end, i.e. its share of the critical path; per sliding layer, us): q|k|v|gate 21.6, qkvg_post 4.3-5.5,
@@ -2677,7 +2760,7 @@ per task of Qwen4-35B-A3B (66.2K vs 205.1K, AA) [card], so 100 tok/s here ≈ 31
 | cold 128k / 1M | 9 s / 71–78 s | 35 s / 16 min | ≤ 45 s / ≤ 18 min (**known regression**, below) | 30 s / 10 min |
 | max image (4,096 tokens) TTFT | 5.1–5.4 s (16.7 MP) | ~1 s | ≤ 1.5 s | |
 | 5-min video (600 frames, ~79k tokens) TTFT | n/a | decode 3–5 s (NVDEC) + ViT 0.78 PFLOP ≈ 5 s + LM 18 s | ≤ 35 s | 25 s |
-| decode while another request runs a long prefill | ~3 tok/s [e] (interleaved 4k chunks) | – | ≥ 15 tok/s (mixed steps, 60 ms budget) | 25 |
+| decode while another request runs a long prefill | ~3 tok/s [e] (interleaved 4k chunks) | – | ≥ 10 tok/s plain to 256k (mixed steps, MG_MIX_MS 100: §6 "decode during prefill") | 25 |
 
 **Spec targets (phase 2, from §8's offline acceptance).** Speed = plain × τ / round cost, where a 16-wide round
 costs ≈ 1.36 plain steps [e]: a 1.2 verify plus a 0.16 drafter round (§8). Target = 0.85 × 95 tok/s × τ_low / 1.36.
@@ -2878,7 +2961,7 @@ pi: chat with tools, reasoning_effort, stream + usage; Claude Code through that 
 | errors | 400 invalid_request_error, 503 on OOM, mid-stream error chunk / response.failed | same (+ `param`; Anthropic 529) | have |
 | scheduling | continuous batching ≤ 4, short-first, VIP rule, NoRoom head of line, disconnect cancel | mixed steps, 8 slots in compose (window B soak), same rules | have |
 | context / cache | 1M, SSD prefix cache keyed by weights + edit + FORMAT | 1M (pool 2M), same keying, 512 GB / 30 GB floor | have |
-| env knobs | QW_MAX_CTX, QW_MIX_CHUNK, QW_DECODE_SHARE, QW_PARK_AUTO, KV formats, QW_WARMUP, debug traces | no MG_MAX_CTX (min(1M, pool)), mix_chunk not an env knob, park cap by bytes, KV format fixed, capture always on | diff (none set by prod except MAX_CTX = 1M = musegine's) |
+| env knobs | QW_MAX_CTX, QW_MIX_CHUNK, QW_DECODE_SHARE, QW_PARK_AUTO, KV formats, QW_WARMUP, debug traces | no MG_MAX_CTX (min(1M, pool)), MG_MIX_CHUNK + MG_MIX_MS (decode budget, not a time share), park cap by bytes, KV format fixed, capture always on | diff (none set by prod except MAX_CTX = 1M = musegine's) |
 | speed (B = 1, HTTP / engine) | plain 310 tok/s, spec code 981, B4 763; 962k prefill 71 s | plain 92, spec code 178, B4 288; 997k prefill 921 s (decision 14.2) | **diff, decision**: 3-13x slower, not a small loss |
 
 Native Anthropic: server tools other than tool search (e.g. `web_search_20250305`) are a 400; once the gateway passes

@@ -185,13 +185,26 @@ void w4a4_pre2_run(const GemmArgs& q) {
 }
 
 // prefill perf r3: v2 with per-stage full / empty mbarriers instead of the CTA barrier (gemm.cuh w4a4_prefill2mb)
-template <int EPI, int ST>
+template <int EPI, int ST, bool HOIST = false>
 void w4a4_pre2mb_run(const GemmArgs& q) {
   constexpr int WM = 4, WN = 2, RT = 4, SM = w4a4_prefill2mb_smem(WM, WN, RT, ST);
   static_assert(SM <= SMEM_LIMIT, "smem");
   const GemmArgs p = raster(q);
-  MG_ALLOW_SMEM((w4a4_prefill2mb<WM, WN, RT, EPI, ST>), SM);
-  launch(w4a4_prefill2mb<WM, WN, RT, EPI, ST>, pre_grid(p, 16 * RT * WM, 64 * WN), dim3(WM * WN * 32), SM, p);
+  MG_ALLOW_SMEM((w4a4_prefill2mb<WM, WN, RT, EPI, ST, HOIST>), SM);
+  launch(w4a4_prefill2mb<WM, WN, RT, EPI, ST, HOIST>, pre_grid(p, 16 * RT * WM, 64 * WN), dim3(WM * WN * 32), SM, p);
+}
+
+// prefill perf r4: v2mb as a persistent kernel (gemm.cuh w4a4_prefill2p): min(tiles, SMs) CTAs, each walks tiles
+// blockIdx.x, + gridDim.x, ... in v2mb's grid order with one copy stream across its tiles (same smem as v2mb)
+int sk_sms();
+template <int EPI, int ST>
+void w4a4_pre2p_run(const GemmArgs& q) {
+  constexpr int WM = 4, WN = 2, RT = 4, SM = w4a4_prefill2mb_smem(WM, WN, RT, ST);
+  static_assert(SM <= SMEM_LIMIT, "smem");
+  const GemmArgs p = raster(q);
+  const int tiles = (p.N / (16 * RT * WM)) * ((p.T + 64 * WN - 1) / (64 * WN));
+  MG_ALLOW_SMEM((w4a4_prefill2p<WM, WN, RT, EPI, ST>), SM);
+  launch(w4a4_prefill2p<WM, WN, RT, EPI, ST>, dim3(std::min(tiles, sk_sms())), dim3(WM * WN * 32), SM, p);
 }
 
 // MG_GEMM_V2: 1 = v2 (4 stages, default), 2 = v2 6 stages, 0 = v1 (OCC2 applies); prefill perf r3 (all == v2 bit for
@@ -203,12 +216,17 @@ void w4a4_pre2mb_run(const GemmArgs& q) {
 template <int EPI>
 void w4a4_pre(const GemmArgs& p) {
   const int from = EPI == EPI_SWIGLU ? env_int("MG_GEMM_V2_FROM_GU", 128) : env_int("MG_GEMM_V2_FROM_DOWN", 128);  // window g5b: mbarrier v2 from 128 rows, spec B=8 539 -> 590
-  const int v2 = p.T >= from ? env_int("MG_GEMM_V2", 5) : 0;  // window gemm5: mbarrier 5-stage gu+down 1348 us (v2 1524, occ2 1820), bit-exact
+  const int v2 = p.T >= from ? env_int("MG_GEMM_V2", 6) : 0;  // window gemm5: mbarrier 5-stage gu+down 1348 us (v2 1524, occ2 1820), bit-exact; window prefill4: 6 (hoisted alphas) gu 876->837, down 469->449 us
   if (v2 == 1) return w4a4_pre2_run<EPI, 4>(p);
   if (v2 == 2) return w4a4_pre2_run<EPI, 6>(p);
   if (v2 == 3) return (p.K / 64) % 2 ? w4a4_pre2_run<EPI, 4>(p) : w4a4_pre2_run<EPI, 2, 2>(p);
   if (v2 == 4) return w4a4_pre2mb_run<EPI, 4>(p);
   if (v2 == 5) return w4a4_pre2mb_run<EPI, 5>(p);
+  // prefill perf r4 (all == v2mb bit for bit): 6 = v2mb 5 stages + the hoisted-alpha epilogue; 7 / 8 = persistent
+  // v2p (one copy stream across a CTA's tiles + that epilogue), 5 / 6 stages
+  if (v2 == 6) return w4a4_pre2mb_run<EPI, 5, true>(p);
+  if (v2 == 7) return w4a4_pre2p_run<EPI, 5>(p);
+  if (v2 == 8) return w4a4_pre2p_run<EPI, 6>(p);
   if (env_int("MG_GEMM_OCC2", 3) & (EPI == EPI_SWIGLU ? 1 : 2)) w4a4_pre_run<EPI, 3, 2>(p);
   else w4a4_pre_run<EPI, 4, 1>(p);
 }

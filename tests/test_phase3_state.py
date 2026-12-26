@@ -196,10 +196,13 @@ def drive(eng, reqs):
     return kinds, seen
 
 
-def test_oom_recovery(ck):
+def test_oom_recovery(ck, monkeypatch):
     """Scheduler-driven: a decodes, b's prefill chunk rides in the same step and hits OOM (call 2): every park is
     pushed out, b restarts from its restore point, a's row re-runs: both outputs == no OOM. With a second OOM on b's
-    restarted chunk (call 4): b alone ends 'oom', a is unchanged."""
+    restarted chunk (call 4): b alone ends 'oom', a is unchanged. (MG_MIX_MS 0: no decode-only steps, which would
+    move the counted calls; CPU steps run past the budget.)"""
+    import sched
+    monkeypatch.setattr(sched, 'MIX_MS', 0.0)
     p_dec, p_pf = ids(70, 50), ids(500, 51)
     want = {k: plain(ck, p, mt=8, seed=1) for k, p in (('a', p_dec), ('b', p_pf))}
     for at, pf_fails in (({2}, False), ({2, 4}, True)):

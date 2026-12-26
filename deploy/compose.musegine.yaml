@@ -13,10 +13,11 @@
 #   MG_DEVICE auto (cuda when the extension loads on sm_120, else cpu) | MG_EXT_SO (set by the image)
 #   MG_MODEL ~/llm/models/Muse-Glimmer-1.5-30B-NVFP4 | MG_EDIT unset = STOCK weights (path = the uncensored edit)
 #   MG_DRAFTER <MG_MODEL>-assistant | MG_SPEC 1 | MG_SLOTS 4 | MG_POOL_TOKENS 0 (= 2M on the GPU)
-#   MG_CHUNK 2040 (window P3) | MG_VRAM_MARGIN_GB 2.0 | MG_PARK_FREE_GB 1.5 | MG_GRAPHS 1 | MG_THREADS 4
+#   MG_CHUNK 2040 (window P3) | MG_MIX_CHUNK 680 | MG_VRAM_MARGIN_GB 2.0 | MG_PARK_FREE_GB 1.5 | MG_GRAPHS 1 | MG_THREADS 4
 #   MG_CACHE_DIR ~/llm/musecache | MG_CACHE_GB 512 | MG_CACHE_MIN_FREE_GB 30 | MG_CACHE_PIN_MB 512 (decision 14.10)
 #   MG_DISK_MIN 2048 | MG_SNAP_MIN 2048 | MG_SNAP_EVERY 16384 | MG_DEFAULT_MAX_TOKENS 131072
-#   MG_PRIORITY 1 | MG_SHORT_FIRST 1 | MG_SHORT_MAX 16384 | MG_SHORT_MIX 8192 | MG_NOROOM_S 30 | MG_SLOW_STEP_S 0.5
+#   MG_PRIORITY 1 | MG_SHORT_FIRST 1 | MG_SHORT_MAX 16384 | MG_SHORT_MIX 8192 (MG_MIX_MS 0 only) | MG_NOROOM_S 30
+#     | MG_SLOW_STEP_S 0.5 | MG_MIX_MS 100 | MG_MIX_MS_VIP 50 (decode during prefill)
 #   kernels: MG_ATTN_PREFILL_V2 1 | MG_ATTN_FP8 0 | MG_VERIFY_CTA 1 | MG_VERIFY_MMA_FROM (data/verify_cost.json)
 #     | MG_GEMM_CC 0 | MG_GLUE_V1 0; measured tables read from /app/data: gemm_variants.json, attn_variants.json,
 #     verify_cost.json (windows A / P3 / spec #3)
